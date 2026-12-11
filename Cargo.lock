@@ -4008,6 +4008,7 @@ version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "chrono",
  "keyring",
  "objc2",
  "objc2-foundation",

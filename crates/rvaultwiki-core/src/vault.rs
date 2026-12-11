@@ -1484,9 +1484,8 @@ impl Vault {
 
     pub fn set_ui_state(&mut self, ui: &UiState) -> Result<()> {
         let mut ui = ui.clone();
-        ui.auto_lock_minutes = ui
-            .auto_lock_minutes
-            .clamp(crate::autolock::MIN_MINUTES, crate::autolock::MAX_MINUTES);
+        ui.auto_lock_minutes = crate::autolock::clamp_minutes(ui.auto_lock_minutes);
+        ui.secret_unlock_minutes = crate::autolock::clamp_minutes(ui.secret_unlock_minutes);
         self.set_local_encrypted("ui_state", UI_STATE_AAD_ID, &ui)
     }
 

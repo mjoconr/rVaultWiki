@@ -171,11 +171,29 @@ export interface SearchHit {
   modified_at: number;
 }
 
+/** "daily": lock when the app restarts or a new local calendar day starts; "idle": after `auto_lock_minutes`. */
+export type LockMode = "daily" | "idle";
+
 export interface UiState {
   open_tab_page_ids: Uuid[];
   active_tab_page_id: Uuid | null;
+  lock_mode: LockMode;
+  /** Idle minutes (1–240), used when `lock_mode` is "idle". */
   auto_lock_minutes: number;
+  /** Minutes secrets stay available after the master password (1–240), on devices without Face ID / Touch ID / PIN. */
+  secret_unlock_minutes: number;
   auto_sync: boolean;
+}
+
+/** How Show / Copy / Edit on secrets is confirmed on this device. */
+export interface SecretAuthStatus {
+  mode: "biometric" | "pin" | "password";
+  fast_unlock_available: boolean;
+  /** Seconds left in the master-password window (password mode). */
+  unlocked_remaining_secs: number | null;
+  secret_unlock_minutes: number;
+  /** "Face ID", "Touch ID", "Apple Watch" or "Passcode" in biometric mode. */
+  label: string | null;
 }
 
 export interface SyncConfigView {

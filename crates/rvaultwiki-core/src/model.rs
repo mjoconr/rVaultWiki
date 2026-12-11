@@ -306,9 +306,19 @@ pub struct UiState {
     pub open_tab_page_ids: Vec<Uuid>,
     #[serde(default)]
     pub active_tab_page_id: Option<Uuid>,
-    /// Idle minutes before the app locks itself (1..=240).
+    /// When the whole vault locks itself: once per app launch / calendar day
+    /// (the default, also for older vault files) or after an idle timeout.
+    #[serde(default = "default_lock_mode")]
+    pub lock_mode: LockMode,
+    /// Idle minutes before the app locks itself when `lock_mode` is
+    /// [`LockMode::Idle`] (1..=240).
     #[serde(default = "default_auto_lock")]
     pub auto_lock_minutes: u32,
+    /// Minutes that Show / Copy / Edit on secrets stay allowed after typing
+    /// the master password, on devices without Face ID / Touch ID / an app PIN
+    /// (1..=240). Devices with one of those confirm every secret access.
+    #[serde(default = "default_secret_unlock_minutes")]
+    pub secret_unlock_minutes: u32,
     /// Kept for older vault files. Sync is always automatic once configured,
     /// so this no longer gates anything.
     #[serde(default = "default_true")]
@@ -319,12 +329,33 @@ fn default_auto_lock() -> u32 {
     10
 }
 
+fn default_lock_mode() -> LockMode {
+    LockMode::Daily
+}
+
+fn default_secret_unlock_minutes() -> u32 {
+    30
+}
+
+/// How the whole vault locks itself (see [`UiState::lock_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LockMode {
+    /// Stay unlocked until the app quits or a new local calendar day starts.
+    #[default]
+    Daily,
+    /// Lock after `auto_lock_minutes` without activity.
+    Idle,
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
             open_tab_page_ids: Vec::new(),
             active_tab_page_id: None,
+            lock_mode: default_lock_mode(),
             auto_lock_minutes: default_auto_lock(),
+            secret_unlock_minutes: default_secret_unlock_minutes(),
             auto_sync: true,
         }
     }
@@ -449,5 +480,34 @@ mod tests {
         let back: PageSecret = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
         assert_eq!(back, s2);
         assert!(!format!("{back:?}").contains("example-pass-1234"));
+    }
+
+    #[test]
+    fn ui_state_defaults_and_old_files() {
+        let d = UiState::default();
+        assert_eq!(d.lock_mode, LockMode::Daily);
+        assert_eq!(d.secret_unlock_minutes, 30);
+        assert_eq!(d.auto_lock_minutes, 10);
+        // A vault written before lock modes existed (it had picked 10 idle
+        // minutes) now locks daily and gets the 30-minute secret window.
+        let old = r#"{"open_tab_page_ids":[],"active_tab_page_id":null,"auto_lock_minutes":15,"auto_sync":false}"#;
+        let u: UiState = serde_json::from_str(old).unwrap();
+        assert_eq!(u.lock_mode, LockMode::Daily);
+        assert_eq!(u.auto_lock_minutes, 15);
+        assert_eq!(u.secret_unlock_minutes, 30);
+        let empty: UiState = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, UiState::default());
+        // Round trip with the lowercase wire names the UI uses.
+        let idle = UiState {
+            lock_mode: LockMode::Idle,
+            secret_unlock_minutes: 5,
+            ..Default::default()
+        };
+        let j = serde_json::to_string(&idle).unwrap();
+        assert!(j.contains(r#""lock_mode":"idle""#), "{j}");
+        assert_eq!(serde_json::from_str::<UiState>(&j).unwrap(), idle);
+        assert!(serde_json::to_string(&d)
+            .unwrap()
+            .contains(r#""lock_mode":"daily""#));
     }
 }

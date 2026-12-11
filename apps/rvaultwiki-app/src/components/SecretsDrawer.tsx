@@ -5,6 +5,7 @@ import type { AttachmentInfo, SecretCandidate, SecretKind, SecretMeta, SecretVie
 import type { EditorSelection } from "./Editor";
 import { SECRET_KINDS } from "../types";
 import { formatBytes } from "../hooks";
+import { withSecretAuth } from "../secretAuth";
 
 /** A request to open the review form for one detected secret. */
 export interface CandidateReview {
@@ -206,7 +207,8 @@ export function SecretsDrawer(props: Props) {
       return;
     }
     try {
-      const v = await backend.revealSecret(s.id);
+      const v = await withSecretAuth(s.id, "show", () => backend.revealSecret(s.id));
+      if (v === null) return;
       setRevealed((r) => ({ ...r, [s.id]: v }));
       window.setTimeout(() => setRevealed(({ [s.id]: _gone, ...rest }) => rest), REVEAL_MS);
     } catch (e) {
@@ -216,7 +218,8 @@ export function SecretsDrawer(props: Props) {
 
   const copy = async (s: SecretView) => {
     try {
-      await backend.copySecret(s.id, 30);
+      const done = await withSecretAuth(s.id, "copy", () => backend.copySecret(s.id, 30));
+      if (done === null) return;
       props.toast(`Copied “${s.label}” — the clipboard clears in 30 s.`);
     } catch (e) {
       props.toast(errorText(e));
@@ -472,7 +475,9 @@ function SecretEditor(props: {
   const loadCurrent = async () => {
     if (!s) return;
     try {
-      setValue(await backend.revealSecret(s.id));
+      const v = await withSecretAuth(s.id, "edit", () => backend.revealSecret(s.id));
+      if (v === null) return;
+      setValue(v);
       setChangeValue(true);
     } catch (e) {
       setErr(errorText(e));

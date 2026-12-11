@@ -4,6 +4,15 @@
 //! locking drops it, which zeroizes the vault key. Secret values never travel
 //! to the web view unless the user explicitly presses **Show** or **Edit**;
 //! **Copy** is done entirely on the Rust side.
+//!
+//! Locking has two tiers:
+//! * **The vault** locks when the app quits and, by default, when a new local
+//!   calendar day starts (or, if the user picks it, after an idle timeout).
+//! * **Secrets** (Show / Copy / Edit) need a fresh Face ID / Touch ID / app PIN
+//!   confirmation every time on devices that have one, or the master password
+//!   at most every `secret_unlock_minutes` elsewhere. Enforced here in Rust:
+//!   `reveal_secret` / `copy_secret` fail with [`SECRET_AUTH_REQUIRED`] until
+//!   `authorize_secret_access` succeeds.
 
 mod live_sync;
 mod pairing;
@@ -11,13 +20,15 @@ mod quick_unlock;
 mod updater;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use chrono::Datelike as _;
+use rvaultwiki_core::autolock::{self, LocalDay};
 use rvaultwiki_core::invite::{self, parse_sync_invite};
-use rvaultwiki_core::model::{AttachmentInfo, Page, PageSecret, SecretKind, UiState};
+use rvaultwiki_core::model::{AttachmentInfo, LockMode, Page, PageSecret, SecretKind, UiState};
 use rvaultwiki_core::pairing::PairingPayload;
 use rvaultwiki_core::secrets::{self, SecretCandidate};
 use rvaultwiki_core::sync::{self, SyncClient, SyncReport};
@@ -39,14 +50,103 @@ const MIN_NEW_PASSWORD_CHARS: usize = 8;
 /// Default seconds before a copied secret is wiped from the clipboard.
 const DEFAULT_CLIPBOARD_SECS: u64 = 30;
 const MAX_CLIPBOARD_SECS: u64 = 120;
+/// Error returned by `reveal_secret` / `copy_secret` until the user confirms
+/// with Face ID / Touch ID / PIN / master password (`authorize_secret_access`).
+const SECRET_AUTH_REQUIRED: &str = "SECRET_AUTH_REQUIRED";
+/// A Face ID / Touch ID / PIN confirmation allows one Show / Copy / Edit of
+/// one secret, used within this time.
+const SECRET_PERMIT_TTL: Duration = Duration::from_secs(15);
 
 type CmdResult<T> = Result<T, String>;
+
+/// How secret access is confirmed on this device for the open vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SecretAuthMode {
+    /// An interactive OS prompt: Touch ID / Apple Watch on a Mac, Face ID /
+    /// device passcode on iPhone. Every access is confirmed.
+    Biometric,
+    /// The app PIN for this vault on this device. Every access is confirmed.
+    Pin,
+    /// No interactive fast unlock (Windows / Linux without a PIN, a Mac
+    /// without Touch ID or Watch): the master password opens a time window.
+    Password,
+}
+
+impl SecretAuthMode {
+    fn fast(self) -> bool {
+        self != SecretAuthMode::Password
+    }
+}
+
+/// Who may see secret values right now. Cleared whenever the vault locks.
+#[derive(Debug, Default)]
+struct SecretAuth {
+    /// One-shot permit for one secret (fast unlock tier).
+    permit: Option<(Uuid, Instant)>,
+    /// Master-password window (password tier).
+    unlocked_until: Option<Instant>,
+}
+
+impl SecretAuth {
+    fn grant_permit(&mut self, id: Uuid, now: Instant) {
+        self.permit = Some((id, now + SECRET_PERMIT_TTL));
+    }
+
+    fn grant_window(&mut self, now: Instant, minutes: u32) {
+        let mins = u64::from(autolock::clamp_minutes(minutes));
+        self.unlocked_until = Some(now + Duration::from_secs(mins * 60));
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Time left in the master-password window, if it is open.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.unlocked_until
+            .and_then(|t| t.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+    }
+
+    /// May secret `id` be shown / copied now? A matching, unexpired permit is
+    /// used up. With fast unlock (`fast`) only a permit counts; otherwise an
+    /// open master-password window does too.
+    fn allow(&mut self, id: Uuid, fast: bool, now: Instant) -> bool {
+        match self.permit {
+            Some((_, exp)) if now >= exp => self.permit = None,
+            Some((pid, _)) if pid == id => {
+                self.permit = None;
+                return true;
+            }
+            _ => {}
+        }
+        !fast && self.remaining(now).is_some()
+    }
+}
+
+/// Today's local calendar date.
+fn local_day_at(t: chrono::DateTime<chrono::Local>) -> LocalDay {
+    let d = t.date_naive();
+    (d.year(), d.month(), d.day())
+}
+
+fn today() -> LocalDay {
+    local_day_at(chrono::Local::now())
+}
 
 struct AppState {
     vault: Mutex<Option<Vault>>,
     last_activity: StdMutex<Instant>,
     /// Idle minutes before auto-lock (from the vault's UI state).
     auto_lock_minutes: AtomicU32,
+    /// `true` = lock on a new calendar day (default); `false` = idle timeout.
+    lock_daily: AtomicBool,
+    /// Local date the open vault was unlocked on.
+    unlocked_on: StdMutex<Option<LocalDay>>,
+    /// Master-password window for secrets, in minutes (from the UI state).
+    secret_unlock_minutes: AtomicU32,
+    secret_auth: StdMutex<SecretAuth>,
     clipboard_secret: StdMutex<Option<Zeroizing<String>>>,
     /// The live-sync (SSE) watcher for the open vault.
     live: live_sync::LiveSync,
@@ -60,6 +160,10 @@ impl Default for AppState {
             vault: Mutex::new(None),
             last_activity: StdMutex::new(Instant::now()),
             auto_lock_minutes: AtomicU32::new(10),
+            lock_daily: AtomicBool::new(true),
+            unlocked_on: StdMutex::new(None),
+            secret_unlock_minutes: AtomicU32::new(30),
+            secret_auth: StdMutex::new(SecretAuth::default()),
             clipboard_secret: StdMutex::new(None),
             live: live_sync::LiveSync::default(),
             app: OnceLock::new(),
@@ -69,10 +173,14 @@ impl Default for AppState {
 
 impl AppState {
     async fn set_vault(&self, v: Vault) {
-        let minutes = v.ui_state().map(|u| u.auto_lock_minutes).unwrap_or(10);
-        self.set_auto_lock_minutes(minutes);
+        let ui = v.ui_state().unwrap_or_default();
+        self.apply_lock_settings(&ui);
+        self.with_secret_auth(SecretAuth::clear);
         *self.vault.lock().await = Some(v);
         self.touch();
+        if let Ok(mut d) = self.unlocked_on.lock() {
+            *d = Some(today());
+        }
         // Start listening for live updates if this vault syncs.
         if let Some(app) = self.app.get() {
             live_sync::restart(app).await;
@@ -84,11 +192,45 @@ impl AppState {
     async fn lock_all(&self) {
         self.live.stop();
         *self.vault.lock().await = None;
+        self.with_secret_auth(SecretAuth::clear);
+        if let Ok(mut d) = self.unlocked_on.lock() {
+            *d = None;
+        }
     }
 
     fn set_auto_lock_minutes(&self, m: u32) {
         self.auto_lock_minutes
-            .store(m.clamp(1, 240), Ordering::Relaxed);
+            .store(autolock::clamp_minutes(m), Ordering::Relaxed);
+    }
+
+    /// Lock mode, idle minutes and the secret window from the vault's UI state.
+    fn apply_lock_settings(&self, ui: &UiState) {
+        self.set_auto_lock_minutes(ui.auto_lock_minutes);
+        self.lock_daily
+            .store(ui.lock_mode == LockMode::Daily, Ordering::Relaxed);
+        self.secret_unlock_minutes.store(
+            autolock::clamp_minutes(ui.secret_unlock_minutes),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn with_secret_auth<T>(&self, f: impl FnOnce(&mut SecretAuth) -> T) -> T {
+        match self.secret_auth.lock() {
+            Ok(mut a) => f(&mut a),
+            Err(poisoned) => f(&mut poisoned.into_inner()),
+        }
+    }
+
+    /// Why the open vault should lock now, if it should. `day_ago_grace` is
+    /// the local date [`BACKEND_GRACE`] ago, so the web view gets a minute to
+    /// save and lock cleanly after midnight before the backend steps in.
+    fn lock_due(&self, day_ago_grace: LocalDay) -> Option<&'static str> {
+        if self.lock_daily.load(Ordering::Relaxed) {
+            let unlocked_on = self.unlocked_on.lock().ok().and_then(|d| *d)?;
+            autolock::is_new_day(unlocked_on, day_ago_grace).then_some("new-day")
+        } else {
+            idle_expired(self.idle_for(), self.backend_limit()).then_some("idle")
+        }
     }
 
     fn backend_limit(&self) -> Duration {
@@ -152,13 +294,14 @@ fn spawn_auto_lock(app: AppHandle) {
         loop {
             tokio::time::sleep(AUTO_LOCK_TICK).await;
             let state = app.state::<AppState>();
-            if !idle_expired(state.idle_for(), state.backend_limit()) {
+            let grace = chrono::Duration::from_std(BACKEND_GRACE).unwrap_or_default();
+            let Some(reason) = state.lock_due(local_day_at(chrono::Local::now() - grace)) else {
                 continue;
-            }
+            };
             let was_open = state.vault.lock().await.is_some();
             if was_open {
                 lock_and_wipe(&app, &state).await;
-                let _ = app.emit("vault-locked", "idle");
+                let _ = app.emit("vault-locked", reason);
             }
         }
     });
@@ -441,6 +584,7 @@ async fn create_vault(
     .map_err(friendly)?;
     let i = info(&v);
     state.set_vault(v).await;
+    after_password_unlock(&app, &state).await;
     Ok(i)
 }
 
@@ -463,6 +607,7 @@ async fn open_vault(
     .map_err(friendly)?;
     let i = info(&v);
     state.set_vault(v).await;
+    after_password_unlock(&app, &state).await;
     Ok(i)
 }
 
@@ -757,8 +902,13 @@ async fn list_secrets(state: State<'_, AppState>, page_id: String) -> CmdResult<
 
 /// Explicit **Show**: the only path that sends a secret value to the UI.
 #[tauri::command]
-async fn reveal_secret(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+async fn reveal_secret(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<String> {
     let id = parse_id(&id)?;
+    require_secret_access(&app, &state, id).await?;
     with_vault!(state, v => v.secret(id).map(|s| s.value.to_string()).ok_or_else(|| "Secret not found".to_string()))
 }
 
@@ -866,6 +1016,7 @@ async fn copy_secret(
     clear_after_secs: Option<u64>,
 ) -> CmdResult<()> {
     let id = parse_id(&id)?;
+    require_secret_access(&app, &state, id).await?;
     let value = with_vault!(state, v => v.secret(id).map(|s| s.value.clone()).ok_or_else(|| "Secret not found".to_string()))?;
     put_secret_on_clipboard(&app, &state, value, clear_after_secs)
 }
@@ -979,7 +1130,7 @@ async fn get_ui_state(state: State<'_, AppState>) -> CmdResult<UiState> {
 
 #[tauri::command]
 async fn set_ui_state(state: State<'_, AppState>, ui: UiState) -> CmdResult<()> {
-    state.set_auto_lock_minutes(ui.auto_lock_minutes);
+    state.apply_lock_settings(&ui);
     with_vault!(state, v => v.set_ui_state(&ui).map_err(friendly))
 }
 
@@ -1203,17 +1354,32 @@ async fn pin_unlock_vault(
     if !quick_unlock::pin_enabled(&dir, &id) {
         return Err("PIN unlock is not turned on for this vault.".into());
     }
-    let id2 = id.clone();
+    let key = check_app_pin(&dir, &id, pin).await?;
+    state.lock_all().await;
+    let v = blocking(move || open_with_stored_key(&p, &key)).await??;
+    let i = info(&v);
+    state.set_vault(v).await;
+    Ok(i)
+}
+
+/// Unwrap the stored PIN bundle with `pin`. Wrong PINs are counted; too many
+/// delete the PIN (the master password is needed again).
+async fn check_app_pin(
+    dir: &Path,
+    vault_id: &str,
+    pin: Zeroizing<String>,
+) -> CmdResult<Zeroizing<Vec<u8>>> {
+    let id2 = vault_id.to_string();
     let key = blocking(move || -> CmdResult<_> {
         let bundle = quick_unlock::load_pin_bundle(&id2)?;
         quick_unlock::unwrap_with_pin(&id2, &pin, &bundle)
     })
     .await??;
     let Some(key) = key else {
-        let used = quick_unlock::record_pin_failure(&dir, &id)?;
+        let used = quick_unlock::record_pin_failure(dir, vault_id)?;
         if used >= quick_unlock::PIN_MAX_ATTEMPTS {
-            quick_unlock::set_pin_marker(&dir, &id, false)?;
-            quick_unlock::delete_pin(&id)?;
+            quick_unlock::set_pin_marker(dir, vault_id, false)?;
+            quick_unlock::delete_pin(vault_id)?;
             return Err(
                 "Too many wrong PINs — PIN unlock was turned off. Please use your master password."
                     .into(),
@@ -1225,12 +1391,170 @@ async fn pin_unlock_vault(
             if left == 1 { "" } else { "s" }
         ));
     };
-    quick_unlock::reset_pin_failures(&dir, &id)?;
-    state.lock_all().await;
-    let v = blocking(move || open_with_stored_key(&p, &key)).await??;
-    let i = info(&v);
-    state.set_vault(v).await;
-    Ok(i)
+    quick_unlock::reset_pin_failures(dir, vault_id)?;
+    Ok(key)
+}
+
+// ------------------------------------------------------------------ secret access
+
+/// The Touch ID / Face ID label when this device can show an interactive
+/// biometric / device-owner prompt for secrets. A Mac that can only ask for
+/// its login password doesn't count, and Windows / Linux Quick Unlock never
+/// prompts, so those fall back to the app PIN or the master password.
+#[cfg(mobile)]
+fn interactive_biometric_label(app: &AppHandle) -> Option<String> {
+    device_auth_label(app)
+}
+
+#[cfg(target_os = "macos")]
+fn interactive_biometric_label(app: &AppHandle) -> Option<String> {
+    device_auth_label(app).filter(|l| l == "Touch ID" || l == "Apple Watch")
+}
+
+#[cfg(not(any(mobile, target_os = "macos")))]
+fn interactive_biometric_label(_app: &AppHandle) -> Option<String> {
+    None
+}
+
+/// How secret access is confirmed for the open vault on this device, the
+/// prompt's name (biometric mode) and the vault id.
+async fn secret_auth_mode(
+    app: &AppHandle,
+    state: &AppState,
+) -> CmdResult<(SecretAuthMode, Option<String>, String)> {
+    let id = state
+        .vault
+        .lock()
+        .await
+        .as_ref()
+        .map(|v| v.vault_id().to_string())
+        .ok_or("Vault is locked")?;
+    let a = app.clone();
+    if let Some(label) = blocking(move || interactive_biometric_label(&a)).await? {
+        return Ok((SecretAuthMode::Biometric, Some(label), id));
+    }
+    let mode = if quick_unlock::pin_enabled(&app_data(app)?, &id) {
+        SecretAuthMode::Pin
+    } else {
+        SecretAuthMode::Password
+    };
+    Ok((mode, None, id))
+}
+
+/// The master password was just typed to open the vault: on devices without
+/// fast unlock, secrets stay available for the configured window.
+async fn after_password_unlock(app: &AppHandle, state: &AppState) {
+    if let Ok((SecretAuthMode::Password, _, _)) = secret_auth_mode(app, state).await {
+        let minutes = state.secret_unlock_minutes.load(Ordering::Relaxed);
+        state.with_secret_auth(|a| a.grant_window(Instant::now(), minutes));
+    }
+}
+
+/// Gate for `reveal_secret` / `copy_secret`.
+async fn require_secret_access(app: &AppHandle, state: &AppState, id: Uuid) -> CmdResult<()> {
+    let (mode, _, _) = secret_auth_mode(app, state).await?;
+    if state.with_secret_auth(|a| a.allow(id, mode.fast(), Instant::now())) {
+        Ok(())
+    } else {
+        Err(SECRET_AUTH_REQUIRED.into())
+    }
+}
+
+#[derive(Serialize)]
+struct SecretAuthStatus {
+    mode: SecretAuthMode,
+    fast_unlock_available: bool,
+    /// Seconds left in the master-password window (password mode only).
+    unlocked_remaining_secs: Option<u64>,
+    secret_unlock_minutes: u32,
+    /// "Face ID", "Touch ID", "Apple Watch" or "Passcode" in biometric mode.
+    label: Option<String>,
+}
+
+async fn secret_auth_status_inner(
+    app: &AppHandle,
+    state: &AppState,
+) -> CmdResult<SecretAuthStatus> {
+    let (mode, label, _) = secret_auth_mode(app, state).await?;
+    let remaining = if mode.fast() {
+        None
+    } else {
+        state
+            .with_secret_auth(|a| a.remaining(Instant::now()))
+            .map(|d| d.as_secs().max(1))
+    };
+    Ok(SecretAuthStatus {
+        mode,
+        fast_unlock_available: mode.fast(),
+        unlocked_remaining_secs: remaining,
+        secret_unlock_minutes: state.secret_unlock_minutes.load(Ordering::Relaxed),
+        label,
+    })
+}
+
+#[tauri::command]
+async fn get_secret_auth_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> CmdResult<SecretAuthStatus> {
+    secret_auth_status_inner(&app, &state).await
+}
+
+/// Confirm secret access before Show / Copy / Edit of secret `id`.
+///
+/// * Biometric mode, no password: shows the Touch ID / Face ID prompt.
+/// * PIN mode: checks `pin` (wrong PINs count towards turning the PIN off).
+/// * Any mode with `password`: checks the master password. In password mode
+///   this opens the `secret_unlock_minutes` window; otherwise it allows this
+///   one access (a fallback when the prompt or PIN can't be used).
+///
+/// Fast modes grant a one-shot permit for `id`, valid for 15 s.
+#[tauri::command]
+async fn authorize_secret_access(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    action: Option<String>,
+    password: Option<String>,
+    pin: Option<String>,
+) -> CmdResult<SecretAuthStatus> {
+    let secret_id = parse_id(&id)?;
+    let (mode, _, vault_id) = secret_auth_mode(&app, &state).await?;
+    if let Some(password) = password.filter(|p| !p.is_empty()).map(Zeroizing::new) {
+        with_vault!(state, v => v.key_bundle().unlock(&password).map(|_| ()).map_err(friendly))?;
+        let minutes = state.secret_unlock_minutes.load(Ordering::Relaxed);
+        state.with_secret_auth(|a| {
+            if mode.fast() {
+                a.grant_permit(secret_id, Instant::now());
+            } else {
+                a.grant_window(Instant::now(), minutes);
+            }
+        });
+    } else {
+        match mode {
+            SecretAuthMode::Biometric => {
+                let reason = match action.as_deref() {
+                    Some("copy") => "Copy a secret from rVaultWiki",
+                    Some("edit") => "Edit a secret in rVaultWiki",
+                    _ => "Show a secret in rVaultWiki",
+                };
+                device_auth(&app, reason).await?;
+            }
+            SecretAuthMode::Pin => {
+                let pin = Zeroizing::new(pin.unwrap_or_default());
+                if pin.is_empty() {
+                    return Err("Please enter your PIN.".into());
+                }
+                check_app_pin(&app_data(&app)?, &vault_id, pin).await?;
+            }
+            SecretAuthMode::Password => {
+                return Err("Please enter your master password.".into());
+            }
+        }
+        state.with_secret_auth(|a| a.grant_permit(secret_id, Instant::now()));
+    }
+    state.touch();
+    secret_auth_status_inner(&app, &state).await
 }
 
 // ------------------------------------------------------------------ import
@@ -1284,6 +1608,7 @@ async fn import_vpdoc(
     .await??;
     let vault = info(&v);
     state.set_vault(v).await;
+    after_password_unlock(&app, &state).await;
     Ok(ImportOutcome { summary, vault })
 }
 
@@ -1433,6 +1758,7 @@ async fn join_remote(
             v.ensure_default_page().map_err(friendly)?;
             let i = info(&v);
             state.set_vault(v).await;
+            after_password_unlock(app, state).await;
             Ok(i)
         }
         Err(e) => {
@@ -1839,6 +2165,8 @@ pub fn run() {
             search,
             list_secrets,
             reveal_secret,
+            get_secret_auth_status,
+            authorize_secret_access,
             add_secret,
             update_secret,
             delete_secret,
@@ -1933,6 +2261,97 @@ mod tests {
         assert_eq!(s.backend_limit(), Duration::from_secs(241 * 60));
         assert!(!idle_expired(Duration::from_secs(60), s.backend_limit()));
         assert!(idle_expired(Duration::MAX, s.backend_limit()));
+    }
+
+    #[test]
+    fn daily_mode_locks_on_a_new_day_not_when_idle() {
+        let s = AppState::default();
+        assert!(s.lock_daily.load(Ordering::Relaxed), "daily is the default");
+        assert_eq!(s.lock_due((2026, 12, 12)), None, "nothing unlocked yet");
+        *s.unlocked_on.lock().unwrap() = Some((2026, 12, 12));
+        *s.last_activity.lock().unwrap() = Instant::now() - Duration::from_secs(5 * 3600);
+        assert_eq!(
+            s.lock_due((2026, 12, 12)),
+            None,
+            "same day: idle never locks"
+        );
+        assert_eq!(s.lock_due((2026, 12, 13)), Some("new-day"));
+        // Idle mode uses the timer instead.
+        let ui = UiState {
+            lock_mode: LockMode::Idle,
+            auto_lock_minutes: 5,
+            secret_unlock_minutes: 0,
+            ..Default::default()
+        };
+        s.apply_lock_settings(&ui);
+        assert_eq!(s.lock_due((2026, 12, 12)), Some("idle"));
+        assert_eq!(
+            s.secret_unlock_minutes.load(Ordering::Relaxed),
+            1,
+            "clamped"
+        );
+        s.touch();
+        assert_eq!(s.lock_due((2026, 12, 13)), None);
+    }
+
+    #[test]
+    fn fast_unlock_permit_is_single_use_and_per_secret() {
+        let mut a = SecretAuth::default();
+        let (x, y) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = Instant::now();
+        assert!(!a.allow(x, true, now), "nothing granted");
+        a.grant_permit(x, now);
+        assert!(!a.allow(y, true, now), "permit is for one secret only");
+        assert!(a.allow(x, true, now));
+        assert!(!a.allow(x, true, now), "used up");
+        a.grant_permit(x, now);
+        assert!(!a.allow(x, true, now + SECRET_PERMIT_TTL), "expired");
+        // A master-password window never counts while fast unlock exists.
+        a.grant_window(now, 30);
+        assert!(!a.allow(x, true, now));
+    }
+
+    #[test]
+    fn master_password_window_grants_and_expires() {
+        let mut a = SecretAuth::default();
+        let id = Uuid::new_v4();
+        let now = Instant::now();
+        assert!(!a.allow(id, false, now));
+        a.grant_window(now, 30);
+        assert!(a.allow(id, false, now));
+        assert!(
+            a.allow(id, false, now + Duration::from_secs(29 * 60)),
+            "reusable"
+        );
+        assert!(
+            !a.allow(id, false, now + Duration::from_secs(30 * 60)),
+            "expired"
+        );
+        assert_eq!(a.remaining(now + Duration::from_secs(31 * 60)), None);
+        assert_eq!(
+            a.remaining(now + Duration::from_secs(60)),
+            Some(Duration::from_secs(29 * 60))
+        );
+        a.grant_window(now, 10_000);
+        assert!(
+            a.allow(id, false, now + Duration::from_secs(239 * 60)),
+            "clamped to 240"
+        );
+        assert!(!a.allow(id, false, now + Duration::from_secs(240 * 60)));
+    }
+
+    #[test]
+    fn locking_clears_secret_access_and_unlock_day() {
+        let s = AppState::default();
+        let id = Uuid::new_v4();
+        s.with_secret_auth(|a| {
+            a.grant_window(Instant::now(), 30);
+            a.grant_permit(id, Instant::now());
+        });
+        *s.unlocked_on.lock().unwrap() = Some(today());
+        tauri::async_runtime::block_on(s.lock_all());
+        assert!(!s.with_secret_auth(|a| a.allow(id, false, Instant::now())));
+        assert!(s.unlocked_on.lock().unwrap().is_none());
     }
 
     #[test]

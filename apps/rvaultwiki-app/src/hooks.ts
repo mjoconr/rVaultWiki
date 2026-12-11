@@ -92,6 +92,44 @@ export function useIdleTimer(minutes: number, enabled: boolean, onIdle: () => vo
   }, [minutes, enabled]);
 }
 
+/** Local calendar date as `YYYY-M-D`. */
+export function localDay(d = new Date()): string {
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+
+/** How often the daily lock re-checks the date while the app is visible. */
+const DAILY_CHECK_MS = 30_000;
+
+/**
+ * Daily lock: calls `onNewDay` once the local calendar date differs from the
+ * date when `enabled` became true. Checked every 30 s and the moment the app
+ * comes back to the foreground (a phone or laptop may have slept overnight).
+ * The backend enforces the same rule a minute later as a backstop.
+ */
+export function useDailyLock(enabled: boolean, onNewDay: () => void) {
+  const cb = useRef(onNewDay);
+  cb.current = onNewDay;
+  useEffect(() => {
+    if (!enabled) return;
+    const day = localDay();
+    let fired = false;
+    const check = () => {
+      if (fired || localDay() === day) return;
+      fired = true;
+      cb.current();
+    };
+    const onVisible = () => document.visibilityState === "visible" && check();
+    const every = window.setInterval(check, DAILY_CHECK_MS);
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", check);
+    return () => {
+      window.clearInterval(every);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", check);
+    };
+  }, [enabled]);
+}
+
 /** `value`, updated only after it has been stable for `ms`. */
 export function useDebounced<T>(value: T, ms: number): T {
   const [v, setV] = useState(value);

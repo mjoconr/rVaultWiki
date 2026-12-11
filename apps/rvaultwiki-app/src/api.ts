@@ -16,6 +16,7 @@ import type {
   PlatformInfo,
   QuickUnlockStatus,
   SearchHit,
+  SecretAuthStatus,
   SecretCandidate,
   SecretKind,
   SecretMeta,
@@ -102,7 +103,12 @@ export const backend = {
 
   // secrets
   listSecrets: (pageId: Uuid) => invoke<SecretView[]>("list_secrets", { pageId }),
+  /** Fails with "SECRET_AUTH_REQUIRED" until access is confirmed — use `withSecretAuth`. */
   revealSecret: (id: Uuid) => invoke<string>("reveal_secret", { id }),
+  getSecretAuthStatus: () => invoke<SecretAuthStatus>("get_secret_auth_status"),
+  /** Face ID / Touch ID prompt (no password / pin), or check the PIN / master password. */
+  authorizeSecretAccess: (id: Uuid, action: "show" | "copy" | "edit", password?: string, pin?: string) =>
+    invoke<SecretAuthStatus>("authorize_secret_access", { id, action, password, pin }),
   addSecret: (pageId: Uuid, label: string, kind: SecretKind, value: string, notes: string, username: string, url: string) =>
     mutates(invoke<SecretView>("add_secret", { pageId, label, kind, value, notes, username, url })),
   updateSecret: (id: Uuid, label: string, kind: SecretKind, value: string | null, notes: string, username: string, url: string) =>

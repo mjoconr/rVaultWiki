@@ -181,6 +181,10 @@ mark.hl-secret { background: #ffe1cc; }
 .settings-pane { display: flex; flex-direction: column; gap: 6px; }
 .settings-pane h4 { margin: 12px 0 2px; }
 .settings-pane > button { align-self: flex-start; }
+.settings-pane fieldset.lock-mode { border: 1px solid var(--border); border-radius: var(--radius); padding: 6px 10px 8px; margin: 4px 0; display: flex; flex-direction: column; gap: 4px; }
+.settings-pane fieldset.lock-mode legend { padding: 0 4px; }
+.secret-auth { display: flex; flex-direction: column; gap: 8px; min-width: min(320px, 80vw); }
+.secret-auth p { margin: 0; }
 .switcher { width: 560px; max-width: 94vw; background: var(--panel); border-radius: 10px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25); overflow: hidden; }
 .switcher input { border: none; border-bottom: 1px solid var(--border); border-radius: 0; font-size: 16px; padding: 12px 14px; }
 .switcher ul { max-height: 50vh; overflow: auto; }

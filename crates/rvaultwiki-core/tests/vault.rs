@@ -226,6 +226,7 @@ fn open_tabs_are_remembered_per_vault() {
         active_tab_page_id: Some(b.id),
         auto_lock_minutes: 0,
         auto_sync: true,
+        ..Default::default()
     })
     .unwrap();
     let path = v.path().to_path_buf();
@@ -584,6 +585,7 @@ fn adopting_an_invite_rehomes_the_whole_vault_and_survives_reopen() {
         active_tab_page_id: Some(keep.id),
         auto_lock_minutes: 7,
         auto_sync: true,
+        ..Default::default()
     };
     v.set_ui_state(&ui).unwrap();
     let old_id = v.vault_id().to_string();

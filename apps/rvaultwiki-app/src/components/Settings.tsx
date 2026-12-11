@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
-import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UpdateStatus, VaultInfo } from "../types";
+import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UpdateStatus, VaultInfo } from "../types";
 import { Modal } from "./Modal";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
@@ -65,6 +65,9 @@ function Msg({ ok, err }: { ok: string; err: string }) {
 function General(p: Props) {
   const [name, setName] = useState(p.vault.name);
   const [minutes, setMinutes] = useState(p.ui.auto_lock_minutes);
+  const [lockMode, setLockMode] = useState<LockMode>(p.ui.lock_mode ?? "daily");
+  const [secretMinutes, setSecretMinutes] = useState(p.ui.secret_unlock_minutes ?? 30);
+  const clampMinutes = (n: number, fallback: number) => Math.max(1, Math.min(240, Math.round(n || fallback)));
   const [ok, setOk] = useState("");
   const [err, setErr] = useState("");
   const run = async (f: () => Promise<void>, msg: string) => {
@@ -86,19 +89,60 @@ function General(p: Props) {
           <button onClick={() => void run(async () => p.onVault(await backend.renameVault(name)), "Vault renamed.")}>Rename</button>
         </span>
       </label>
+      <fieldset className="lock-mode">
+        <legend>Vault lock</legend>
+        <label className="check">
+          <input
+            type="radio"
+            name="lock-mode"
+            checked={lockMode === "daily"}
+            onChange={() => {
+              setLockMode("daily");
+              void run(async () => p.onUi({ ...p.ui, lock_mode: "daily" }), "The vault now locks on a new day or when the app restarts.");
+            }}
+          />{" "}
+          Daily (lock on a new day or app restart)
+        </label>
+        <label className="check">
+          <input
+            type="radio"
+            name="lock-mode"
+            checked={lockMode === "idle"}
+            onChange={() => {
+              setLockMode("idle");
+              void run(
+                async () => p.onUi({ ...p.ui, lock_mode: "idle", auto_lock_minutes: clampMinutes(minutes, 10) }),
+                "The vault now locks after the idle timeout.",
+              );
+            }}
+          />{" "}
+          After idle timeout
+        </label>
+        {lockMode === "idle" && (
+          <label>
+            Lock automatically after (minutes idle)
+            <span className="row">
+              <input type="number" min={1} max={240} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} />
+              <button onClick={() => void run(async () => p.onUi({ ...p.ui, lock_mode: "idle", auto_lock_minutes: clampMinutes(minutes, 10) }), "Saved.")}>
+                Save
+              </button>
+            </span>
+          </label>
+        )}
+      </fieldset>
       <label>
-        Lock automatically after (minutes idle)
+        Secret access timeout (without Face ID / Touch ID / PIN), minutes
         <span className="row">
-          <input type="number" min={1} max={240} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} />
-          <button
-            onClick={() =>
-              void run(async () => p.onUi({ ...p.ui, auto_lock_minutes: Math.max(1, Math.min(240, Math.round(minutes || 10))) }), "Saved.")
-            }
-          >
+          <input type="number" min={1} max={240} value={secretMinutes} onChange={(e) => setSecretMinutes(Number(e.target.value))} />
+          <button onClick={() => void run(async () => p.onUi({ ...p.ui, secret_unlock_minutes: clampMinutes(secretMinutes, 30) }), "Saved.")}>
             Save
           </button>
         </span>
       </label>
+      <p className="muted small">
+        After you type the master password, secrets can be shown and copied for this long. Devices with Face ID, Touch ID or an app PIN confirm
+        every secret instead.
+      </p>
       {p.activePageId && (
         <button
           onClick={() => void run(async () => p.onVault(await backend.setDefaultPage(p.activePageId!)), "This page is now the home page.")}

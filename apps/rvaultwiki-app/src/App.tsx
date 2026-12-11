@@ -27,7 +27,8 @@ import { QuickSwitcher } from "./components/QuickSwitcher";
 import { SettingsModal } from "./components/Settings";
 import { InsertTableDialog } from "./components/InsertTable";
 import { ImportSummaryText } from "./components/InspectTable";
-import { altKey, hasMod, isMac, modKey, platformInfo, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
+import { altKey, hasMod, isMac, modKey, platformInfo, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
+import { SecretAuthPrompt } from "./secretAuth";
 import { logDumpSnippet, tableSnippet } from "./lib/markdown";
 
 interface Draft {
@@ -40,7 +41,14 @@ interface Draft {
   saved: { title: string; body: string; aliases: string; categories: string };
 }
 
-const DEFAULT_UI: UiState = { open_tab_page_ids: [], active_tab_page_id: null, auto_lock_minutes: 10, auto_sync: true };
+const DEFAULT_UI: UiState = {
+  open_tab_page_ids: [],
+  active_tab_page_id: null,
+  lock_mode: "daily",
+  auto_lock_minutes: 10,
+  secret_unlock_minutes: 30,
+  auto_sync: true,
+};
 // New key so everyone starts with the sidebar hidden (the old key defaulted to open).
 const SIDEBAR_KEY = "rvw.sidebar.v2";
 const AUTOSAVE_MS = 700;
@@ -458,16 +466,22 @@ export default function App() {
   }, [flush, resetToLocked]);
 
   useEffect(() => {
-    const un = listen("vault-locked", () => {
+    const un = listen<string>("vault-locked", (e) => {
       resetToLocked();
-      toast("Locked after inactivity.");
+      toast(e.payload === "new-day" ? "Locked for the new day." : "Locked after inactivity.");
     });
     return () => {
       void un.then((f) => f());
     };
   }, [resetToLocked, toast]);
 
-  useIdleTimer(ui.auto_lock_minutes, !!vault, () => void lock());
+  // Whole-vault lock: once per app launch / calendar day (default), or after
+  // the idle timeout when the user picked that in Settings → General.
+  const idleMode = ui.lock_mode === "idle";
+  useIdleTimer(ui.auto_lock_minutes, !!vault && idleMode, () => void lock());
+  useDailyLock(!!vault && !idleMode, () => {
+    void lock().then(() => toast("Locked for the new day."));
+  });
 
   // ---------------------------------------------------------------- persistence
 
@@ -1570,6 +1584,7 @@ export default function App() {
           onClose={() => setTableDialog(false)}
         />
       )}
+      <SecretAuthPrompt />
       {toastMsg && (
         <div className="toast" role="status" onClick={() => setToastMsg(null)}>
           {toastMsg}

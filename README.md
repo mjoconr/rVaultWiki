@@ -48,8 +48,12 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
   on the computer, *Connect to Existing Vault → Scan Setup QR* on the iPhone. The code holds the sync server address,
   vault ID and sync token — never the master password. See [docs/IOS_BUILD.md](docs/IOS_BUILD.md).
 - **Updates before login:** the desktop lock screen offers a newer signed release (*Update & Restart*).
-  Other features: idle auto-lock (1–240 min, with a backend backstop), password change,
-  encrypted backups and a signed auto-updater.
+- **Two-tier locking:** the vault unlocks once per app launch and locks on a new local calendar day
+  (or after an idle timeout of 1–240 min, if you prefer; both with a backend backstop). Showing, copying
+  or editing a secret asks for Face ID / Touch ID / the app PIN every time, or — on devices without
+  those — the master password, which then lasts for a configurable window (30 min by default).
+  Enforced in Rust, so the web view can't skip it.
+  Other features: password change, encrypted backups and a signed auto-updater.
 
 ## Repository layout
 

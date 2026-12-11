@@ -29,6 +29,8 @@ zeroize.workspace = true
 uuid.workspace = true
 url.workspace = true
 base64.workspace = true
+# Local calendar date for the "lock on a new day" rule.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Pairing QR code (rendered locally as SVG; no JavaScript QR library).
 qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 
