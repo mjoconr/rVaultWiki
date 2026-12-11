@@ -182,12 +182,85 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
             )
             .await
             .map_err(|e| format!("The update failed: {e}"))?;
-        app.restart();
+        relaunch(&app);
     }
     #[cfg(not(desktop))]
     {
         let _ = &app;
         Err("Updates for the iPhone app come through TestFlight / the App Store.".into())
+    }
+}
+
+/// Restart into the freshly installed version.
+///
+/// On macOS, Tauri's own restart() runs "open -n" from the *old* process while
+/// it is still alive. LaunchServices then has two instances at once (the old one
+/// now lives in a swapped-out temp bundle), and the Dock ends up with the pinned
+/// icon stripped of its running dot plus a second, unpinned icon. Instead, hand
+/// the relaunch to a detached helper that waits until this process has exited
+/// completely and only then opens the bundle (without -n), so the Dock sees one
+/// instance quit and the same app start again.
+#[cfg(desktop)]
+fn relaunch(app: &AppHandle) -> ! {
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = macos_bundle_path() {
+        if spawn_macos_relauncher(std::process::id(), &bundle) {
+            app.exit(0);
+            // exit() ends the process; never fall through to a second launch.
+            std::process::exit(0);
+        }
+    }
+    app.restart()
+}
+
+/// The .app bundle of the running executable, or None when not run from inside
+/// one (for example cargo run).
+#[cfg(target_os = "macos")]
+fn macos_bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    bundle_from_exe(&exe)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn bundle_from_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let named = |p: &std::path::Path, n: &str| p.file_name().is_some_and(|f| f == n);
+    (named(macos, "MacOS")
+        && named(contents, "Contents")
+        && bundle.extension().is_some_and(|e| e == "app"))
+    .then(|| bundle.to_path_buf())
+}
+
+/// Start a detached sh that waits for pid to exit, then opens the bundle.
+#[cfg(target_os = "macos")]
+fn spawn_macos_relauncher(pid: u32, bundle: &std::path::Path) -> bool {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    // Wait up to ~30 s for the old process to be gone, then a short grace period
+    // for LaunchServices/Dock to notice, then launch the (updated) bundle.
+    const SCRIPT: &str = r#"n=0
+while kill -0 "$1" 2>/dev/null && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n+1)); done
+sleep 0.5
+exec /usr/bin/open "$2""#;
+    match Command::new("/bin/sh")
+        .arg("-c")
+        .arg(SCRIPT)
+        .arg("rvaultwiki-relaunch")
+        .arg(pid.to_string())
+        .arg(bundle)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("could not start the relaunch helper: {e}");
+            false
+        }
     }
 }
 
@@ -205,6 +278,21 @@ mod tests {
         assert!(pubkey_configured(
             "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyMzQ="
         ));
+    }
+
+    #[test]
+    fn bundle_path_from_executable() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            bundle_from_exe(Path::new(
+                "/Applications/rVaultWiki.app/Contents/MacOS/rvaultwiki-app"
+            )),
+            Some(PathBuf::from("/Applications/rVaultWiki.app"))
+        );
+        assert_eq!(
+            bundle_from_exe(Path::new("/repo/target/debug/rvaultwiki-app")),
+            None
+        );
     }
 
     #[cfg(desktop)]
