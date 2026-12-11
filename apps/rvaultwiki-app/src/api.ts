@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AttachmentInfo,
   ImportOutcome,
+  InviteOutcome,
   LinkSettings,
   InspectReport,
   LinkSpan,
@@ -139,6 +140,9 @@ export const backend = {
     invoke<VaultInfo>("join_vault_from_code", { code, password, name }),
   /** Open vault: take the sync server address + token from a code for this vault. */
   applyPairingCode: (code: string) => invoke<void>("apply_pairing_code", { code }),
+  /** Open vault: connect it with a `rvault-invite:v1:…` server invite (needs the master password). */
+  applySyncInvite: (inviteCode: string, password: string) =>
+    invoke<InviteOutcome>("apply_sync_invite", { inviteCode, password }),
   /** iPhone/Android: open the camera and resolve with the scanned QR text. */
   scanSetupQr: async (): Promise<string> => {
     const scanner = await import("@tauri-apps/plugin-barcode-scanner");

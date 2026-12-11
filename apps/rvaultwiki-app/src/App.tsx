@@ -9,6 +9,7 @@ import type {
   Page,
   PageBundle,
   PageRef,
+  RemoteUpdate,
   SecretCandidate,
   SecretMeta,
   SyncReport,
@@ -493,6 +494,31 @@ export default function App() {
     const t = window.setInterval(() => void doSync(true).catch(() => {}), AUTO_SYNC_MS);
     return () => window.clearInterval(t);
   }, [vault?.has_sync, ui.auto_sync, doSync]);
+
+  // Live push (rVaultSync server-sent events): the backend has already pulled
+  // and merged what another device changed, so just refresh what is on screen.
+  // A page with unsaved edits is left alone (same rule as a normal sync).
+  useEffect(() => {
+    if (!vault) return;
+    const un = listen<RemoteUpdate>("sync-remote-updated", (ev) => {
+      void (async () => {
+        try {
+          await refreshPages();
+          const d = draftRef.current;
+          if (d && !isDirty(d)) await loadPage(d.id);
+          setSyncTitle(`Updated live ${new Date().toLocaleTimeString()}`);
+        } catch {
+          toast("This page was changed on another device.");
+        }
+        if (ev.payload.conflict_copies > 0) {
+          toast(`Sync kept both versions of ${ev.payload.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
+        }
+      })();
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [vault?.vault_id, refreshPages, loadPage, toast]);
 
   // Push edits shortly after they are saved when auto-sync is on.
   const savedBody = draft?.saved.body;

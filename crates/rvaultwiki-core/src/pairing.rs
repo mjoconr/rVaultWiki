@@ -121,6 +121,11 @@ impl PairingPayload {
         if code.len() > MAX_URI_CHARS {
             return Err(invalid("that setup code is too long"));
         }
+        if crate::invite::looks_like_invite(code) {
+            return Err(invalid(
+                "that's a server invite code, not a device setup code — use it on an existing vault under Settings → Sync",
+            ));
+        }
         let not_ours = || invalid("that isn't an rVaultWiki setup code");
         let u = url::Url::parse(code).map_err(|_| not_ours())?;
         if u.scheme() != "rvaultwiki"
@@ -299,5 +304,13 @@ mod tests {
         .unwrap();
         assert!(p.to_uri().len() < 1000);
         assert_eq!(PairingPayload::parse(&p.to_uri()).unwrap(), p);
+    }
+
+    #[test]
+    fn server_invite_codes_get_a_helpful_error_here() {
+        let e = PairingPayload::parse("rvault-invite:v1:eyJ2IjoxfQ")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("invite code") && e.contains("Settings"), "{e}");
     }
 }

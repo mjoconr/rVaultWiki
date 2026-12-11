@@ -160,6 +160,22 @@ Connecting computers:
 1. On the first computer, open **Settings → Sync**, enter the server URL and token, then press **Sync Now**.
 2. On the next computer, choose **Add Synced Vault** on the lock screen and enter the URL, vault ID, token and master password.
 
+**One-step invite code.** If the server admin gives you a code that starts with
+`rvault-invite:v1:` (made with `rvault-sync-server invite create --app rVaultWiki`),
+unlock the vault you want to sync, open **Settings → Sync → Paste Setup / Invite Code…**,
+paste it and type your master password. The vault takes the invite's vault ID, stores the
+server address and token, and uploads everything (still encrypted). The invite never
+contains a password or key; its token is a credential, so send it over a private channel.
+An invite made for another app (for example `--app rcontact`) is rejected. Touch ID / Face ID / PIN
+shortcuts are turned off for that vault (the vault ID is part of the encryption) and can be set up
+again under Security.
+
+**Live updates.** With rVaultSync v0.2.0 or newer the app keeps one server-sent-events connection
+(`GET /v1/vaults/{vault_id}/events`) open while a synced vault is unlocked. The stream only carries
+sequence numbers, never data; when another device pushes, this one syncs in the background and the
+open page, sidebar and secrets refresh within a second or two. It reconnects with backoff, stops when
+the vault locks, and is silently skipped on older servers (the normal 2-minute sync still runs).
+
 ## Releases and auto-update signing key
 
 Push a tag `vX.Y.Z` after bumping the version in `Cargo.toml`,

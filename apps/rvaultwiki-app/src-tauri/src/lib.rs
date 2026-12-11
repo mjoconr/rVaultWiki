@@ -5,16 +5,18 @@
 //! to the web view unless the user explicitly presses **Show** or **Edit**;
 //! **Copy** is done entirely on the Rust side.
 
+mod live_sync;
 mod pairing;
 mod quick_unlock;
 mod updater;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use rvaultwiki_core::invite::{self, parse_sync_invite};
 use rvaultwiki_core::model::{AttachmentInfo, Page, PageSecret, SecretKind, UiState};
 use rvaultwiki_core::pairing::PairingPayload;
 use rvaultwiki_core::secrets::{self, SecretCandidate};
@@ -46,6 +48,10 @@ struct AppState {
     /// Idle minutes before auto-lock (from the vault's UI state).
     auto_lock_minutes: AtomicU32,
     clipboard_secret: StdMutex<Option<Zeroizing<String>>>,
+    /// The live-sync (SSE) watcher for the open vault.
+    live: live_sync::LiveSync,
+    /// Set once in `setup`; lets `set_vault` (re)start the live-sync watcher.
+    app: OnceLock<AppHandle>,
 }
 
 impl Default for AppState {
@@ -55,6 +61,8 @@ impl Default for AppState {
             last_activity: StdMutex::new(Instant::now()),
             auto_lock_minutes: AtomicU32::new(10),
             clipboard_secret: StdMutex::new(None),
+            live: live_sync::LiveSync::default(),
+            app: OnceLock::new(),
         }
     }
 }
@@ -65,9 +73,16 @@ impl AppState {
         self.set_auto_lock_minutes(minutes);
         *self.vault.lock().await = Some(v);
         self.touch();
+        // Start listening for live updates if this vault syncs.
+        if let Some(app) = self.app.get() {
+            live_sync::restart(app).await;
+        }
     }
 
+    /// Lock / replace the open vault. The live-sync watcher is stopped first so
+    /// no background task outlives the vault it serves.
     async fn lock_all(&self) {
+        self.live.stop();
         *self.vault.lock().await = None;
     }
 
@@ -1312,6 +1327,7 @@ async fn get_sync_config(state: State<'_, AppState>) -> CmdResult<Option<SyncCon
 
 #[tauri::command]
 async fn set_sync_config(
+    app: AppHandle,
     state: State<'_, AppState>,
     server_url: String,
     token: String,
@@ -1329,21 +1345,31 @@ async fn set_sync_config(
         let cfg = SyncConfig { server_url: server_url.trim().trim_end_matches('/').to_string(), token };
         SyncClient::from_config(&cfg).map_err(friendly)?;
         v.set_sync_config(&cfg).map_err(friendly)
-    })
+    })?;
+    // New server / token: point the live-sync watcher at it.
+    live_sync::restart(&app).await;
+    Ok(())
 }
 
 #[tauri::command]
-async fn clear_sync_config(state: State<'_, AppState>) -> CmdResult<()> {
-    with_vault!(state, v => v.clear_sync_config().map_err(friendly))
+async fn clear_sync_config(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    with_vault!(state, v => v.clear_sync_config().map_err(friendly))?;
+    live_sync::restart(&app).await; // sync is off now: this just stops the watcher
+    Ok(())
 }
 
 #[tauri::command]
 async fn sync_now(state: State<'_, AppState>) -> CmdResult<SyncReport> {
-    with_vault!(state, v => {
+    // Visible to the live-sync watcher so it doesn't start a second sync.
+    let _running = state.live.begin_manual();
+    let report = with_vault!(state, v => {
         let cfg = v.sync_config().map_err(friendly)?.ok_or("Sync is not set up for this vault yet")?;
         let client = SyncClient::from_config(&cfg).map_err(friendly)?;
         sync::sync_vault(v, &client).await.map_err(friendly)
-    })
+    })?;
+    // The server accepted our token: a watcher parked after a 401 may retry.
+    state.live.wake();
+    Ok(report)
 }
 
 #[tauri::command]
@@ -1431,9 +1457,15 @@ struct PairingView {
 /// included; the Rust side re-parses the code itself when it is used.
 #[derive(Serialize)]
 struct PairingPreview {
+    /// `"setup"` for a device setup code (`rvaultwiki://pair?…`), `"invite"`
+    /// for a server invite code (`rvault-invite:v1:…`).
+    kind: &'static str,
     server_url: String,
     vault_id: String,
+    /// Vault name from a setup code; empty for an invite (see `label`).
     vault_name: String,
+    /// The invite's optional label (e.g. who it is for).
+    label: Option<String>,
 }
 
 /// Pairing payload of the open vault (needs sync to be set up first). Never
@@ -1474,11 +1506,23 @@ async fn copy_pairing_code(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 #[tauri::command]
 fn preview_pairing_code(code: String) -> CmdResult<PairingPreview> {
     let code = Zeroizing::new(code);
+    if invite::looks_like_invite(&code) {
+        let i = parse_sync_invite(&code).map_err(friendly)?;
+        return Ok(PairingPreview {
+            kind: "invite",
+            server_url: i.server_url.clone(),
+            vault_id: i.vault_id.clone(),
+            vault_name: String::new(),
+            label: i.label.clone(),
+        });
+    }
     let p = PairingPayload::parse(&code).map_err(friendly)?;
     Ok(PairingPreview {
+        kind: "setup",
         server_url: p.server_url.clone(),
         vault_id: p.vault_id.clone(),
         vault_name: p.vault_name.clone(),
+        label: None,
     })
 }
 
@@ -1517,7 +1561,11 @@ async fn join_vault_from_code(
 /// Existing vault: take the sync server address + token from a setup code
 /// (only if the code is for this very vault).
 #[tauri::command]
-async fn apply_pairing_code(state: State<'_, AppState>, code: String) -> CmdResult<()> {
+async fn apply_pairing_code(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+) -> CmdResult<()> {
     let code = Zeroizing::new(code);
     let p = PairingPayload::parse(&code).map_err(friendly)?;
     with_vault!(state, v => {
@@ -1530,6 +1578,107 @@ async fn apply_pairing_code(state: State<'_, AppState>, code: String) -> CmdResu
         };
         SyncClient::from_config(&cfg).map_err(friendly)?;
         v.set_sync_config(&cfg).map_err(friendly)
+    })?;
+    live_sync::restart(&app).await;
+    Ok(())
+}
+
+/// What an applied invite looks like to the UI (never includes the token).
+#[derive(Serialize)]
+struct AppliedInvite {
+    server_url: String,
+    vault_id: String,
+    label: Option<String>,
+}
+
+#[derive(Serialize)]
+struct InviteOutcome {
+    invite: AppliedInvite,
+    /// The vault as it is now (new `vault_id`, sync on).
+    vault: VaultInfo,
+    /// The first sync; `None` when it failed (see `sync_error`).
+    report: Option<SyncReport>,
+    /// Set when the invite was applied but the first sync could not finish —
+    /// the vault is connected and will keep retrying.
+    sync_error: Option<String>,
+    /// Touch ID / Face ID / PIN shortcuts were filed under the old vault id,
+    /// so they were turned off (turn them on again under Security).
+    shortcuts_cleared: bool,
+}
+
+/// One-step setup from a `rvault-invite:v1:…` code from a sync-server admin.
+///
+/// The open vault adopts the invite's vault id, stores the server address +
+/// token, and immediately pushes everything. The master password is needed
+/// because the vault id is bound into the encryption (see
+/// `Vault::adopt_sync_invite`). The invite never contains a password or key.
+#[tauri::command]
+async fn apply_sync_invite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    invite_code: String,
+    password: String,
+) -> CmdResult<InviteOutcome> {
+    let code = Zeroizing::new(invite_code);
+    let password = Zeroizing::new(password);
+    let invite = parse_sync_invite(&code).map_err(friendly)?;
+    if password.is_empty() {
+        return Err("Type your master password to connect this vault.".into());
+    }
+    let dir = app_data(&app)?;
+    {
+        // Another vault file on this device must not already hold that id.
+        let vaults = vault_dir(&app)?;
+        let current = with_vault!(state, v => Ok::<_, String>(v.path().to_path_buf()))?;
+        if let Some(other) = local_vault_with_id(&vaults, &invite.vault_id) {
+            if other != current {
+                return Err("This invite's vault is already on this device — lock this one and unlock the other from the vault list.".into());
+            }
+        }
+    }
+    let old_id = {
+        state.touch();
+        let mut guard = state.vault.lock().await;
+        let v = guard.as_mut().ok_or("Vault is locked")?;
+        let old_id = v.vault_id().to_string();
+        v.adopt_sync_invite(&invite, &password).map_err(friendly)?;
+        old_id
+    };
+    // Keychain shortcuts were filed under the old vault id: turn them off so
+    // nothing stale is left behind.
+    let shortcuts_cleared = quick_unlock::enabled_ids(&dir).contains(&old_id)
+        || quick_unlock::pin_enabled(&dir, &old_id);
+    let _ = quick_unlock::clear_all(&dir, &old_id);
+    // Point the live-sync watcher at the new vault id / server.
+    live_sync::restart(&app).await;
+
+    let (vault, report, sync_error) = {
+        let _running = state.live.begin_manual();
+        let mut guard = state.vault.lock().await;
+        let v = guard.as_mut().ok_or("Vault is locked")?;
+        let result = match SyncClient::from_config(&invite.sync_config()) {
+            Ok(client) => sync::sync_vault(v, &client).await,
+            Err(e) => Err(e),
+        };
+        let vault = info(v);
+        match result {
+            Ok(r) => {
+                state.live.wake();
+                (vault, Some(r), None)
+            }
+            Err(e) => (vault, None, Some(friendly(e))),
+        }
+    };
+    Ok(InviteOutcome {
+        invite: AppliedInvite {
+            server_url: invite.server_url.clone(),
+            vault_id: invite.vault_id.clone(),
+            label: invite.label.clone(),
+        },
+        vault,
+        report,
+        sync_error,
+        shortcuts_cleared,
     })
 }
 
@@ -1653,6 +1802,7 @@ pub fn run() {
     builder
         .manage(AppState::default())
         .setup(|app| {
+            let _ = app.state::<AppState>().app.set(app.handle().clone());
             spawn_auto_lock(app.handle().clone());
             Ok(())
         })
@@ -1721,6 +1871,7 @@ pub fn run() {
             preview_pairing_code,
             join_vault_from_code,
             apply_pairing_code,
+            apply_sync_invite,
             open_url,
             platform_info,
             updater::app_version,

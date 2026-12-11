@@ -562,3 +562,69 @@ async fn auth_and_concurrency_checks() {
     assert_eq!(page.envelopes.len(), 1, "older versions compacted");
     assert_eq!(page.envelopes[0].envelope.ciphertext, "BBBB");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_adoption_then_first_sync_lets_a_second_device_join() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use rvaultwiki_core::invite::parse_sync_invite;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = start_server(Auth::Vault).await;
+    // What `rvault-sync-server invite create --app rVaultWiki` would hand out
+    // (synthetic data; the mock accepts this token for the vault "vault-one").
+    let json = serde_json::json!({
+        "v": 1, "url": url, "vault_id": "vault-one",
+        "token": "vault-one-token-123456", "app": "rVaultWiki", "label": "Test Invite",
+    });
+    let code = format!(
+        "rvault-invite:v1:{}",
+        URL_SAFE_NO_PAD.encode(json.to_string())
+    );
+    let invite = parse_sync_invite(&code).unwrap();
+    assert_eq!(invite.label.as_deref(), Some("Test Invite"));
+
+    // A never-synced local vault with data adopts it and syncs for the first time.
+    let mut a = Vault::create_with_kdf(
+        dir.path().join("a.vault"),
+        "Invited Wiki",
+        PW,
+        KdfParams::insecure_for_tests(),
+    )
+    .unwrap();
+    let home = a.ensure_default_page().unwrap();
+    let page = a
+        .create_page("Quokka Notes", "invite-adoption plaintext marker")
+        .unwrap();
+    let gone = a.create_page("Gone", "bye").unwrap();
+    a.delete_page(gone.id).unwrap();
+    a.adopt_sync_invite(&invite, PW).unwrap();
+    assert_eq!(a.vault_id(), "vault-one");
+    let client = SyncClient::from_config(&invite.sync_config()).unwrap();
+    let r = sync_vault(&mut a, &client).await.unwrap();
+    assert!(r.pushed >= 5, "keyring + meta + pages + tombstone: {r:?}");
+    assert!(a.pending_envelopes().unwrap().is_empty());
+    {
+        let st = server.lock().unwrap();
+        assert!(!st.rows.is_empty());
+        assert!(st.rows.iter().all(|(v, _, _)| v == "vault-one"));
+    }
+    assert!(!stored_bytes(&server).contains("invite-adoption plaintext marker"));
+
+    // Another device joins with the same master password and sees everything.
+    let (b, _) = join_vault(
+        dir.path().join("b.vault"),
+        "vault-one",
+        PW,
+        &invite.sync_config(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot(&a), snapshot(&b));
+    assert_eq!(
+        b.page(page.id).unwrap().body_md,
+        "invite-adoption plaintext marker"
+    );
+    assert!(b.page(gone.id).is_none());
+    assert_eq!(b.default_page_id(), Some(home));
+    assert_eq!(b.meta().vault_name, "Invited Wiki");
+}

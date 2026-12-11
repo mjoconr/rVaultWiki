@@ -256,8 +256,8 @@ function Sync(p: Props) {
       <h4>{mobileApp ? "Setup code" : "Pair iPhone / Device"}</h4>
       <p className="hint">
         {mobileApp
-          ? "Scan or paste a setup code from your computer to update this vault's sync server and token."
-          : "Show a QR code your iPhone scans to download this vault (still encrypted) and keep it in sync. The code holds the server address, vault ID and sync token — never your master password."}
+          ? "Scan or paste a setup code from your computer to update this vault's sync server and token, or paste a server invite code (rvault-invite:v1:…) to connect this vault in one step."
+          : "Show a QR code your iPhone scans to download this vault (still encrypted) and keep it in sync. The code holds the server address, vault ID and sync token — never your master password. Got an invite code from your sync-server admin? Paste it with the button below."}
       </p>
       <div className="row wrap">
         {!mobileApp && (
@@ -265,7 +265,7 @@ function Sync(p: Props) {
             📱 Pair iPhone / Device (QR)
           </button>
         )}
-        <button onClick={() => setPairing("code")}>{mobileApp ? "📷 Scan / Paste Setup Code" : "Paste Setup Code…"}</button>
+        <button onClick={() => setPairing("code")}>{mobileApp ? "📷 Scan / Paste Setup or Invite Code" : "Paste Setup / Invite Code…"}</button>
       </div>
       {!cfg && !mobileApp && <p className="muted small">Save the sync server and token first, then pair a device.</p>}
       <Msg ok={ok} err={err} />
@@ -279,6 +279,18 @@ function Sync(p: Props) {
             void load();
             p.onVault({ ...p.vault, has_sync: true });
             setOk("Sync settings updated from the setup code.");
+          }}
+          onInviteApplied={(o) => {
+            setPairing(null);
+            void load();
+            p.onVault(o.vault);
+            const who = o.invite.label ? ` (${o.invite.label})` : "";
+            const keys = o.shortcuts_cleared ? " Touch ID / Face ID / PIN shortcuts were turned off — set them up again under Security." : "";
+            if (o.report) {
+              setOk(`Connected to ${o.invite.server_url}${who} — pushed ${o.report.pushed} item${o.report.pushed === 1 ? "" : "s"}. Vault ID updated.${keys}`);
+            } else {
+              setOk(`Connected to ${o.invite.server_url}${who}, but the first sync didn't finish: ${o.sync_error ?? "unknown error"} It will retry automatically.${keys}`);
+            }
           }}
         />
       )}

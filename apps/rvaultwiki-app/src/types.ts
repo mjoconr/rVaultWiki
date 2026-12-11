@@ -213,11 +213,37 @@ export interface PairingView {
   server_url: string;
 }
 
-/** What a scanned / pasted setup code says (without its token). */
+/** What a scanned / pasted setup code or server invite says (without its token). */
 export interface PairingPreview {
+  /** `setup`: device setup code (`rvaultwiki://pair?…`); `invite`: server invite (`rvault-invite:v1:…`). */
+  kind: "setup" | "invite";
   server_url: string;
   vault_id: string;
+  /** Vault name from a setup code (empty for an invite). */
   vault_name: string;
+  /** Optional label an admin put on an invite (e.g. who it is for). */
+  label: string | null;
+}
+
+/** Result of connecting the open vault with a server invite (the token is never sent back). */
+export interface InviteOutcome {
+  invite: { server_url: string; vault_id: string; label: string | null };
+  /** The vault as it is now (new vault id, sync on). */
+  vault: VaultInfo;
+  /** The first sync; null when it failed (see `sync_error`). */
+  report: SyncReport | null;
+  sync_error: string | null;
+  /** Touch ID / Face ID / PIN shortcuts were turned off (they were tied to the old vault id). */
+  shortcuts_cleared: boolean;
+}
+
+/** Payload of the `sync-remote-updated` event: a live push changed this vault. */
+export interface RemoteUpdate {
+  pulled: number;
+  pushed: number;
+  applied: number;
+  conflict_copies: number;
+  seq: number;
 }
 
 export interface InspectReport {

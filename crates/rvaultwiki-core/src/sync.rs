@@ -12,13 +12,17 @@
 //! * `POST /v1/vaults/{vault_id}/push` with [`PushRequest`] → [`PushResponse`],
 //!   or **409** if any pushed record changed on the server after `base_seq`
 //!   (optimistic concurrency — the client then pulls, merges and retries).
+//! * `GET  /v1/vaults/{vault_id}/events` (SSE, rVaultSync v0.2.0+): `ready` /
+//!   `update` events carrying only sequence numbers, see [`crate::sse`].
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{self, KeyBundle};
 use crate::model::KEYRING_RECORD_ID;
+use crate::sse::{SseParser, SyncEvent};
 use crate::vault::{ApplyReport, SyncConfig, Vault};
 use crate::{Error, Result};
 
@@ -77,6 +81,47 @@ pub struct SyncReport {
     pub rejected: usize,
     pub retries: usize,
     pub latest_seq: i64,
+}
+
+/// Why the live-sync event stream could not be opened.
+#[derive(Debug)]
+pub enum EventsError {
+    /// 404 / 405: an older server without `/events` (e.g. rVaultSync v0.1.0).
+    Unsupported,
+    /// 401 / 403: the token was rejected.
+    Unauthorized,
+    /// Network or other server problem; worth retrying with backoff.
+    Other(Error),
+}
+
+/// An open SSE connection to the server's live-sync endpoint.
+pub struct EventStream {
+    resp: reqwest::Response,
+    parser: SseParser,
+    queue: VecDeque<SyncEvent>,
+}
+
+impl EventStream {
+    /// The next `ready` / `update` event. Keepalives and unrecognised or
+    /// malformed frames are skipped. `Ok(None)` means the server closed the
+    /// stream; an `Err` (including an idle read timeout) means reconnect.
+    pub async fn next_event(&mut self) -> Result<Option<SyncEvent>> {
+        loop {
+            if let Some(ev) = self.queue.pop_front() {
+                return Ok(Some(ev));
+            }
+            match self.resp.chunk().await? {
+                None => return Ok(None),
+                Some(bytes) => {
+                    for frame in self.parser.feed(&bytes) {
+                        if let Some(ev) = SyncEvent::from_frame(&frame) {
+                            self.queue.push_back(ev);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum PushOutcome {
@@ -156,6 +201,47 @@ impl SyncClient {
             return Ok(PushOutcome::Conflict);
         }
         Ok(PushOutcome::Ok(check(resp).await?.json().await?))
+    }
+
+    /// Open the live-sync event stream (`GET /v1/vaults/{id}/events`, SSE).
+    ///
+    /// No overall request timeout (the stream is meant to stay open), but a
+    /// connect timeout and a per-read idle timeout of `idle`: the server sends
+    /// a keepalive comment about every 25 s, so a quiet connection that goes
+    /// longer than that is dead and the caller should reconnect.
+    pub async fn open_events(
+        &self,
+        vault_id: &str,
+        idle: std::time::Duration,
+    ) -> std::result::Result<EventStream, EventsError> {
+        check_vault_id(vault_id).map_err(EventsError::Other)?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .read_timeout(idle)
+            .user_agent(concat!("rvaultwiki/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| EventsError::Other(e.into()))?;
+        let resp = http
+            .get(format!("{}/v1/vaults/{}/events", self.base_url, vault_id))
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|e| EventsError::Other(e.into()))?;
+        let status = resp.status();
+        match status.as_u16() {
+            404 | 405 => Err(EventsError::Unsupported),
+            401 | 403 => Err(EventsError::Unauthorized),
+            _ if status.is_success() => Ok(EventStream {
+                resp,
+                parser: SseParser::new(),
+                queue: VecDeque::new(),
+            }),
+            _ => Err(EventsError::Other(Error::Sync(format!(
+                "events: server error {status}"
+            )))),
+        }
     }
 
     /// Download the password-wrapped key bundle for `vault_id` (to join on a new device).

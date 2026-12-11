@@ -542,3 +542,122 @@ fn camel_case_settings_persist_and_drive_links_and_backlinks() {
     assert_eq!(v.find_links("MyNewPage OtherNewPage", None).len(), 2);
     assert!(v.backlinks_for(target_id).len() == 1);
 }
+
+// ---------------------------------------------------------------- invite adoption
+
+mod invite {
+    use rvaultwiki_core::invite::{parse_sync_invite, SyncInvite};
+
+    pub const INVITE_VAULT: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    pub fn invite(label: &str) -> SyncInvite {
+        use base64::Engine as _;
+        let json = format!(
+            r#"{{"v":1,"url":"https://sync.example.com","vault_id":"{INVITE_VAULT}","token":"invite-token-0123456789","app":"rVaultWiki","label":"{label}"}}"#
+        );
+        let code = format!(
+            "rvault-invite:v1:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        );
+        parse_sync_invite(&code).unwrap()
+    }
+}
+
+#[test]
+fn adopting_an_invite_rehomes_the_whole_vault_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path(), "Adopt Me");
+    let home = v.ensure_default_page().unwrap();
+    let keep = v.create_page("Keep", "kept body").unwrap();
+    let gone = v.create_page("Gone", "to delete").unwrap();
+    v.add_secret(
+        keep.id,
+        "Router",
+        SecretKind::Password,
+        "hunter2-synthetic",
+        "",
+    )
+    .unwrap();
+    v.delete_page(gone.id).unwrap();
+    let ui = UiState {
+        open_tab_page_ids: vec![home, keep.id],
+        active_tab_page_id: Some(keep.id),
+        auto_lock_minutes: 7,
+        auto_sync: true,
+    };
+    v.set_ui_state(&ui).unwrap();
+    let old_id = v.vault_id().to_string();
+    let path = v.path().to_path_buf();
+    let inv = invite::invite("Brother");
+
+    v.adopt_sync_invite(&inv, PW).unwrap();
+    assert_eq!(v.vault_id(), invite::INVITE_VAULT);
+    assert_ne!(old_id, invite::INVITE_VAULT);
+    let cfg = v.sync_config().unwrap().unwrap();
+    assert_eq!(cfg.server_url, "https://sync.example.com");
+    assert_eq!(cfg.token, "invite-token-0123456789");
+    assert_eq!(v.last_seq().unwrap(), 0);
+    // key bundle + every record (live and tombstone) queued for the first push
+    let pending = v.pending_envelopes().unwrap();
+    assert!(pending.iter().any(|e| e.record_id == KEYRING_RECORD_ID));
+    assert!(pending
+        .iter()
+        .any(|e| e.record_id == gone.id.to_string() && e.deleted));
+    assert!(pending
+        .iter()
+        .any(|e| e.record_id == keep.id.to_string() && !e.deleted));
+    assert_eq!(v.ui_state().unwrap(), ui, "ui state re-sealed, not lost");
+
+    // …and the file on disk opens under the new id with the same password.
+    v.lock();
+    assert_eq!(Vault::peek_vault_id(&path).unwrap(), invite::INVITE_VAULT);
+    let v = Vault::open(&path, PW).unwrap();
+    assert_eq!(v.vault_id(), invite::INVITE_VAULT);
+    assert_eq!(v.page(keep.id).unwrap().body_md, "kept body");
+    assert!(v.page(gone.id).is_none());
+    assert_eq!(v.page_count(), 2);
+    assert_eq!(v.ui_state().unwrap(), ui);
+    assert_eq!(v.sync_config().unwrap().unwrap(), cfg);
+    let secrets: Vec<_> = v.secrets_for(keep.id);
+    assert_eq!(secrets.len(), 1);
+    assert_eq!(secrets[0].value.as_str(), "hunter2-synthetic");
+}
+
+#[test]
+fn adoption_needs_the_right_password_and_changes_nothing_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path(), "Wrong Pw");
+    let p = v.create_page("Page", "body").unwrap();
+    let old_id = v.vault_id().to_string();
+    let r = v.adopt_sync_invite(&invite::invite(""), "not the password");
+    assert!(matches!(r, Err(Error::WrongPassword)), "{r:?}");
+    assert_eq!(v.vault_id(), old_id);
+    assert!(v.sync_config().unwrap().is_none());
+    let path = v.path().to_path_buf();
+    v.lock();
+    let v = Vault::open(&path, PW).unwrap();
+    assert_eq!(v.vault_id(), old_id);
+    assert_eq!(v.page(p.id).unwrap().body_md, "body");
+}
+
+#[test]
+fn a_connected_vault_is_not_silently_rehomed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path(), "Already Synced");
+    v.set_sync_config(&rvaultwiki_core::vault::SyncConfig {
+        server_url: "https://other.example.com".into(),
+        token: "other-token-0123456789".into(),
+    })
+    .unwrap();
+    let old_id = v.vault_id().to_string();
+    let e = v
+        .adopt_sync_invite(&invite::invite(""), PW)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("already connected"), "{e}");
+    assert_eq!(v.vault_id(), old_id);
+    // after turning sync off, the invite can be used
+    v.clear_sync_config().unwrap();
+    v.adopt_sync_invite(&invite::invite(""), PW).unwrap();
+    assert_eq!(v.vault_id(), invite::INVITE_VAULT);
+}

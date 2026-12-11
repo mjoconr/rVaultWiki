@@ -6,14 +6,18 @@
 //! * [`secrets`] – automatic API key / token / password / private key detector
 //! * [`wiki`]    – VoodooPad-style auto-linker, backlinks and full-text search
 //! * [`autolock`] – idle auto-lock timer shared by the desktop app
+//! * [`invite`] – one-step rVaultSync server invite codes (`rvault-invite:v1:…`)
+//! * [`sse`]    – Server-Sent-Events parser for rVaultSync live updates
 //! * [`sync`]    – wire types + offline-first sync client for the shared rVaultSync server (`rvault-sync-server`)
 
 pub mod autolock;
 pub mod crypto;
 pub mod error;
+pub mod invite;
 pub mod model;
 pub mod pairing;
 pub mod secrets;
+pub mod sse;
 pub mod sync;
 pub mod tidy;
 pub mod vault;
