@@ -73,6 +73,13 @@ interface Scan {
   candidates: SecretCandidate[];
 }
 
+/** Drop detections that touch an already-extracted `[[secret:…]]` chip. */
+function withoutChipSpans(body: string, cands: SecretCandidate[]): SecretCandidate[] {
+  const chips = Array.from(body.matchAll(/\[\[secret:[^\]\n]*\]\]/g), (m): [number, number] => [m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  if (chips.length === 0) return cands;
+  return cands.filter((c) => !chips.some(([s, e]) => c.start_utf16 < e && s < c.end_utf16));
+}
+
 function scanFrom(b: PageBundle): Scan {
   return { id: b.page.id, body: b.page.body_md, links: b.links, candidates: b.candidates };
 }
@@ -133,6 +140,8 @@ export default function App() {
   const [lastSync, setLastSync] = useState<SyncReport | null>(null);
 
   const editor = useRef<EditorHandle>(null);
+  /** The editor selection captured when the 🔑 toolbar button was pressed. */
+  const pressedSelection = useRef<EditorSelection | null>(null);
   // Pending "jump to this secret" request from the Secrets drawer (nonce so repeats re-run).
   const [jump, setJump] = useState<EditorJump | null>(null);
   const jumpNonce = useRef(0);
@@ -1070,7 +1079,8 @@ export default function App() {
     dirty: id === draft?.id && isDirty(draft),
   }));
   const links = scanValid ? scan.links : [];
-  const candidates = scanValid ? scan.candidates : [];
+  // Text already moved into a `[[secret:…]]` chip is never offered again.
+  const candidates = scanValid ? withoutChipSpans(scan.body, scan.candidates) : [];
   const secretCount = bundle?.secrets.length ?? 0;
   const conflictOf = bundle?.page.conflict_of;
 
@@ -1089,7 +1099,16 @@ export default function App() {
         sidebar={sidebar}
         onSidebar={setSidebar}
         drawerOpen={drawer}
-        onDrawer={() => setDrawer((d) => !d)}
+        onDrawerPress={() => {
+          pressedSelection.current = editor.current?.selectionInfo() ?? null;
+        }}
+        onDrawer={() => {
+          // Text highlighted in the note when 🔑 was pressed → move it to Secrets.
+          const sel = pressedSelection.current;
+          pressedSelection.current = null;
+          if (sel && sel.text.trim() !== "") pickSelection(sel);
+          else setDrawer((d) => !d);
+        }}
         secretBadge={secretCount + candidates.length}
         warnBadge={candidates.length > 0}
         sync={sync}

@@ -21,6 +21,8 @@ interface ToolbarProps {
   onSidebar: (s: "pages" | "backlinks" | null) => void;
   drawerOpen: boolean;
   onDrawer: () => void;
+  /** Pointer pressed on the 🔑 button, before focus moves: lets the app capture the editor selection. */
+  onDrawerPress?: () => void;
   secretBadge: number;
   warnBadge: boolean;
   sync: SyncState;
@@ -147,6 +149,11 @@ export function Toolbar(p: ToolbarProps) {
       )}
       <button
         className={`icon-btn badge-host ${p.drawerOpen ? "active" : ""}`}
+        onMouseDown={(e) => {
+          // Keep focus (and the highlighted text) in the editor; capture it first.
+          p.onDrawerPress?.();
+          e.preventDefault();
+        }}
         onClick={p.onDrawer}
         aria-label="Secrets & attachments"
         title="Secrets & attachments"

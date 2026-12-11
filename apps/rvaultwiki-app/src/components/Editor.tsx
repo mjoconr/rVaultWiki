@@ -353,6 +353,27 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   const segs = useMemo(() => segments(props.value, props.links, props.candidates), [props.value, props.links, props.candidates]);
 
+  // The textarea can show a classic (non-overlay) scrollbar that narrows its
+  // text column; the highlight layer has none. Give the layer the same
+  // right-hand gutter so both wrap every line at exactly the same column.
+  const syncGutter = useCallback(() => {
+    const t = ta.current;
+    const b = back.current;
+    if (!t || !b) return;
+    const w = Math.max(0, t.offsetWidth - t.clientWidth);
+    if (b.style.getPropertyValue("--sbw") !== `${w}px`) b.style.setProperty("--sbw", `${w}px`);
+  }, []);
+  useLayoutEffect(() => {
+    syncGutter();
+  }, [props.value, syncGutter]);
+  useEffect(() => {
+    const t = ta.current;
+    if (!t || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncGutter);
+    ro.observe(t);
+    return () => ro.disconnect();
+  }, [syncGutter]);
+
   const syncScroll = () => {
     if (ta.current && back.current) {
       back.current.scrollTop = ta.current.scrollTop;

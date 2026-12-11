@@ -842,6 +842,9 @@ pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCa
         }
     }
     accepted.sort_by_key(|f| f.range.start);
+    // Whatever rule produced a span, an already-extracted `[[secret:…]]`
+    // placeholder (or any part of one) is never a new secret.
+    accepted.retain(|f| !placeholders.iter().any(|p| overlaps(p, &f.range)));
     accepted
         .into_iter()
         .filter_map(|f| {
@@ -1410,6 +1413,21 @@ mod tests {
         assert!(detect_secrets(t)
             .iter()
             .all(|c| c.suggested_label != "Password" || &t[c.start..c.end] != "Xy7#kLm2"));
+    }
+
+    #[test]
+    fn extracted_placeholders_are_never_redetected() {
+        for t in [
+            "10.0.0.1: root - [[secret:00000000-0000-0000-0000-000000000001|10.0.0.1]]",
+            "ExampleTelco: 0400123456 - [[secret:00000000-0000-0000-0000-000000000002|ExampleTelco]]",
+            "ExampleTelco: 0400123456  -  [[secret:00000000-0000-0000-0000-000000000002|Example Telco]]",
+            "ExampleTelco - 0400123456 - [[secret:00000000-0000-0000-0000-000000000002|ExampleTelco]]",
+            "ExampleTelco\n0400123456 - [[secret:00000000-0000-0000-0000-000000000002|ExampleTelco]]",
+            "ExampleTelco: user/[[secret:00000000-0000-0000-0000-000000000002|ExampleTelco]]",
+            "password: [[secret:00000000-0000-0000-0000-000000000002|x]]",
+        ] {
+            assert!(detect_secrets(t).is_empty(), "re-detected in {t:?}");
+        }
     }
 
     #[test]

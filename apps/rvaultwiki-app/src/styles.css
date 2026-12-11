@@ -122,7 +122,7 @@ button.subtle.active { background: var(--accent-soft); }
   font-family: var(--mono); font-size: 13px; line-height: 1.55; tab-size: 4;
   white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; letter-spacing: 0;
 }
-.editor-backdrop { overflow: hidden; color: var(--text); pointer-events: none; }
+.editor-backdrop { overflow: hidden; color: var(--text); pointer-events: none; border-right: var(--sbw, 0px) solid transparent; }
 .editor-input { background: transparent; color: transparent; resize: none; overflow: auto; outline: none !important; caret-color: var(--text); }
 .editor-input::placeholder { color: var(--muted); }
 .editor-backdrop mark { color: inherit; border-radius: 2px; }
@@ -151,7 +151,7 @@ mark.hl-secret { background: #ffe1cc; }
 .markdown summary { cursor: pointer; font-weight: 600; color: var(--muted); }
 
 /* drawer */
-.drawer { width: 330px; border-left: 1px solid var(--border); background: #fbfcfd; padding: 10px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.drawer { flex: 0 0 330px; width: 330px; border-left: 1px solid var(--border); background: #fbfcfd; padding: 10px; overflow: auto; display: flex; flex-direction: column; gap: 8px; }
 .drawer[hidden] { display: none; }
 /* The drawer docks beside the note (no backdrop), so the page stays selectable while a form is open. */
 .secret-editor .move-form { margin: 0; }
