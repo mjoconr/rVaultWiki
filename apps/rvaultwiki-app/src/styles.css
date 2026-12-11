@@ -267,15 +267,7 @@ label.check.remember-quick { margin: 4px 0 8px; }
 .link-btn { border: none; background: none; padding: 0; color: var(--accent); cursor: pointer; font-size: inherit; }
 .link-btn:hover:not(:disabled) { background: none; text-decoration: underline; }
 
-/* ---------- lock screen: pre-login app update (desktop) ---------- */
-.lock-update { position: relative; margin: -8px 0 18px; padding: 12px 36px 12px 14px; background: var(--accent-soft); border: 1px solid #a9c4f5; border-radius: 10px; }
-.lock-update-text { display: flex; flex-direction: column; gap: 2px; }
-.lock-update-text .muted { font-size: 0.85em; }
-.lock-update-close { position: absolute; top: 4px; right: 6px; border: none; background: none; font-size: 1.3em; line-height: 1; padding: 4px 8px; color: var(--muted); cursor: pointer; }
-.lock-update-close:hover:not(:disabled) { background: none; color: var(--text); }
-.lock-update-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
-.lock-update-actions .primary { flex: 1 1 auto; padding: 8px 14px; }
-.lock-update-error { margin: 8px 0 0; font-size: 0.9em; overflow-wrap: anywhere; }
+/* ---------- app update dialog (desktop): centered overlay, never shifts the layout ---------- */
 .lock-version { margin: 16px 0 0; text-align: center; color: var(--muted); font-size: 12px; }
 
 /* ---------- pairing (QR / setup code) ---------- */
@@ -370,7 +362,7 @@ html.scanning #root { visibility: hidden; }
   .switcher li { padding: 10px 14px; }
 }
 @media (max-width: 720px) {
-  .chip button, .tab-close, .lock-update-close, .link-btn, .toast-undo, .tab-new { min-height: 0; }
+  .chip button, .tab-close, .link-btn, .toast-undo, .tab-new { min-height: 0; }
 }
 
 /* ---------- phone landscape: reclaim vertical space (top bar, tabs, page header) ---------- */
@@ -388,4 +380,23 @@ html.scanning #root { visibility: hidden; }
   .app.phone .banner { padding: 4px 8px; }
   .app.phone .editor-backdrop, .app.phone .editor-input { padding: 8px 12px; }
   .app.phone .page-view { padding: 8px 12px; }
+}
+
+/* centered "Update Available" dialog */
+.modal-backdrop.centered { align-items: center; padding: 16px; z-index: 60; }
+.modal.update-modal { width: 420px; }
+.update-title { margin: 0 0 2px; }
+.update-version { margin: 0 0 10px; font-size: 0.9em; }
+.update-notes { margin: 0 0 12px; padding: 8px 10px; max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9em; background: var(--accent-soft); border-radius: 8px; }
+.update-error { margin: 0 0 10px; font-size: 0.9em; overflow-wrap: anywhere; }
+.update-progress { margin: 0 0 8px; }
+.update-bar { height: 8px; border-radius: 4px; background: var(--border); overflow: hidden; }
+.update-bar-fill { height: 100%; background: var(--accent); transition: width 0.2s ease; }
+.update-bar-fill.indeterminate { width: 35%; animation: update-slide 1.2s ease-in-out infinite; }
+@keyframes update-slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+.update-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+.update-actions .primary { padding: 8px 16px; }
+@media (max-width: 720px) {
+  .modal-backdrop.centered { align-items: center; padding: 16px; }
+  .modal.update-modal { width: 100%; max-width: 420px; height: auto; max-height: 84vh; border-radius: 10px; }
 }

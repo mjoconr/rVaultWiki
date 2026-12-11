@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
-import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UpdateStatus, VaultInfo } from "../types";
+import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, VaultInfo } from "../types";
 import { Modal } from "./Modal";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
 import { ConnectVaultDialog, InviteCard, PairDeviceDialog } from "./Pairing";
 import { useIsMobileApp } from "../hooks";
+import type { Updater } from "./UpdateDialog";
 
 type Tab = "general" | "sync" | "security" | "backup" | "about";
 
 interface Props {
+  updater: Updater;
   vault: VaultInfo;
   ui: UiState;
   activePageId: string | null;
@@ -48,7 +50,7 @@ export function SettingsModal(p: Props) {
       {tab === "sync" && <Sync {...p} />}
       {tab === "security" && <Security {...p} />}
       {tab === "backup" && <Backup {...p} />}
-      {tab === "about" && <About />}
+      {tab === "about" && <About updater={p.updater} />}
     </Modal>
   );
 }
@@ -609,54 +611,26 @@ function Backup(p: Props) {
   );
 }
 
-function About() {
+function About({ updater }: { updater: Updater }) {
   const mobileApp = useIsMobileApp();
   const [version, setVersion] = useState("");
-  const [status, setStatus] = useState<UpdateStatus | null>(null);
-  const [err, setErr] = useState("");
-  const [busy, setBusy] = useState(false);
   useEffect(() => {
     backend.appVersion().then(setVersion).catch(() => {});
   }, []);
-  const check = async () => {
-    setErr("");
-    setBusy(true);
-    try {
-      setStatus(await backend.checkForUpdate());
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  const install = async () => {
-    setBusy(true);
-    try {
-      await backend.installUpdate();
-    } catch (e) {
-      setErr(errorText(e));
-      setBusy(false);
-    }
-  };
+  const check = updater.manualCheck;
   return (
     <div className="settings-pane">
       <p>
-        <b>rVaultWiki</b> {version && `v${version}`} — encrypted, syncing personal wiki.
+        <b>rVaultWiki</b> {version && "v" + version} — encrypted, syncing personal wiki.
       </p>
       <p className="muted small">MIT licensed · Copyright © 2026 Michael O'Connor</p>
       {mobileApp && <p className="hint">Updates for the iPhone app come through TestFlight / the App Store.</p>}
       <div className="row" hidden={mobileApp}>
-        <button onClick={() => void check()} disabled={busy}>
-          Check for Updates
+        <button onClick={updater.checkNow} disabled={!!check?.busy || updater.installing}>
+          {check?.busy ? "Checking…" : "Check for Updates"}
         </button>
-        {status?.available && (
-          <button className="primary" onClick={() => void install()} disabled={busy}>
-            Install v{status.version} and restart
-          </button>
-        )}
       </div>
-      {status && !status.available && <p className="muted">{status.message ?? "You're up to date."}</p>}
-      {err && <p className="error">{err}</p>}
+      {check && !check.busy && <p className="muted">{check.text}</p>}
     </div>
   );
 }

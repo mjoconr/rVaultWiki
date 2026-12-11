@@ -14,8 +14,6 @@ import type {
   SecretMeta,
   SyncReport,
   UiState,
-  UpdateProgress,
-  UpdateStatus,
   VaultInfo,
 } from "./types";
 import { LockScreen, type LockScreenUpdate } from "./components/LockScreen";
@@ -25,9 +23,10 @@ import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./comp
 import { Sidebar, TabBar, Toolbar, type SyncState } from "./components/Chrome";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { SettingsModal } from "./components/Settings";
+import { UpdateDialog, useUpdater } from "./components/UpdateDialog";
 import { InsertTableDialog } from "./components/InsertTable";
 import { ImportSummaryText } from "./components/InspectTable";
-import { altKey, hasMod, isMac, modKey, platformInfo, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
+import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
 import { SecretAuthPrompt } from "./secretAuth";
 import { logDumpSnippet, tableSnippet } from "./lib/markdown";
 
@@ -248,68 +247,15 @@ export default function App() {
   }, [mobileApp]);
 
   // ---------------------------------------------------------------- updates (desktop only)
-  // One shared update state: the startup check runs straight away so its result
-  // is ready on the lock screen (before login). Background failures stay silent.
-  const [update, setUpdate] = useState<UpdateStatus | null>(null);
-  const [updateDismissed, setUpdateDismissed] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [updateError, setUpdateError] = useState("");
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
-  const [manualCheck, setManualCheck] = useState<{ busy: boolean; text: string } | null>(null);
-  useEffect(() => {
-    let alive = true;
-    void platformInfo().then((p) => {
-      if (p.mobile || !alive) return;
-      backend
-        .checkForUpdate()
-        .then((s) => alive && s.available && setUpdate(s))
-        .catch(() => {});
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
-  const installUpdate = useCallback(async () => {
-    setInstalling(true);
-    setUpdateError("");
-    setUpdateProgress(null);
-    let unlisten: (() => void) | null = null;
-    try {
-      unlisten = await backend.onUpdateProgress(setUpdateProgress).catch(() => null);
-      await backend.installUpdate(); // relaunches on success
-    } catch (e) {
-      setUpdateError(errorText(e));
-      setInstalling(false);
-    } finally {
-      unlisten?.();
-    }
-  }, []);
-  const checkForUpdateNow = useCallback(async () => {
-    setManualCheck({ busy: true, text: "" });
-    try {
-      const s = await backend.checkForUpdate();
-      if (s.available) {
-        setUpdate(s);
-        setUpdateDismissed(false);
-        setManualCheck(null);
-      } else {
-        setManualCheck({ busy: false, text: s.message ?? "You're on the latest version." });
-      }
-    } catch {
-      setManualCheck({ busy: false, text: "Couldn't check for updates right now." });
-    }
-  }, []);
+  // One shared updater: the startup check and manual checks (lock screen / Settings) all open the
+  // same centered "Update Available" dialog, rendered once for the locked and unlocked app.
+  const updater = useUpdater();
   const lockUpdate: LockScreenUpdate | undefined = mobileApp
     ? undefined
     : {
-        status: updateDismissed ? null : update,
-        installing,
-        error: updateError,
-        progress: updateProgress,
-        manualCheck,
-        onInstall: () => void installUpdate(),
-        onDismiss: () => setUpdateDismissed(true),
-        onCheck: () => void checkForUpdateNow(),
+        installing: updater.installing,
+        manualCheck: updater.manualCheck,
+        onCheck: updater.checkNow,
       };
 
   // ---------------------------------------------------------------- data loading
@@ -1248,7 +1194,14 @@ export default function App() {
 
   // ---------------------------------------------------------------- render
 
-  if (!vault) return <LockScreen preselect={lastPath} onUnlocked={(v, s) => void onUnlocked(v, s)} update={lockUpdate} />;
+  if (!vault) {
+    return (
+      <>
+        <LockScreen preselect={lastPath} onUnlocked={(v, s) => void onUnlocked(v, s)} update={lockUpdate} />
+        {!mobileApp && <UpdateDialog updater={updater} />}
+      </>
+    );
+  }
 
   const tabs = ui.open_tab_page_ids.map((id) => ({
     id,
@@ -1555,6 +1508,7 @@ export default function App() {
       )}
       {settings && (
         <SettingsModal
+          updater={updater}
           vault={vault}
           ui={ui}
           activePageId={draft?.id ?? null}

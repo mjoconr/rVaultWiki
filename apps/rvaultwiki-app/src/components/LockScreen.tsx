@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
-import type { ImportSummary, InspectReport, QuickUnlockStatus, UpdateProgress, UpdateStatus, VaultFile, VaultInfo } from "../types";
-import { platformInfo, updateProgressText, useIsMobileApp } from "../hooks";
+import type { ImportSummary, InspectReport, QuickUnlockStatus, VaultFile, VaultInfo } from "../types";
+import { platformInfo, useIsMobileApp } from "../hooks";
 import { Modal } from "./Modal";
 import { InspectTable } from "./InspectTable";
 import { ConnectVaultDialog } from "./Pairing";
@@ -30,15 +30,10 @@ export function deviceAuthName(biometric: string | null, mobile: boolean): strin
   return biometric === "Touch ID" ? "Touch ID / Apple Watch" : biometric;
 }
 
+/** The lock screen only offers "Check for updates"; the update dialog itself lives in App. */
 export interface LockScreenUpdate {
-  /** Newer signed desktop version found by the shared background check (desktop only). */
-  status: UpdateStatus | null;
   installing: boolean;
-  error: string;
-  progress: UpdateProgress | null;
   manualCheck: { busy: boolean; text: string } | null;
-  onInstall: () => void;
-  onDismiss: () => void;
   onCheck: () => void;
 }
 
@@ -63,7 +58,6 @@ export function LockScreen(props: {
   // Desktop only: iPhone builds update through TestFlight / the App Store.
   const showUpdates = !mobileApp && !!props.update;
   const up = showUpdates ? props.update : undefined;
-  const update = up?.status?.available ? up.status : null;
 
   useEffect(() => {
     if (!showUpdates) return;
@@ -198,35 +192,6 @@ export function LockScreen(props: {
   return (
     <div className="lock-screen">
       <div className="lock-card">
-        {up && update && (
-          <div className="lock-update" role="status" aria-live="polite">
-            {!up.installing && (
-              <button type="button" className="lock-update-close" onClick={up.onDismiss} aria-label="Dismiss update" title="Later">
-                ×
-              </button>
-            )}
-            <div className="lock-update-text">
-              <strong>rVaultWiki v{update.version} is available</strong>
-              <span className="muted">
-                {update.current_version ? `v${update.current_version} → ` : ""}v{update.version}
-              </span>
-            </div>
-            {up.error && !up.installing && (
-              <p className="error lock-update-error">{/^(the )?update failed/i.test(up.error) ? up.error : `Update failed: ${up.error}`}</p>
-            )}
-            <div className="lock-update-actions">
-              <button type="button" className="primary" onClick={up.onInstall} disabled={up.installing}>
-                {up.installing ? updateProgressText(up.progress) : up.error ? "Retry Update & Restart" : "Update & Restart"}
-              </button>
-              {!up.installing && (
-                <button type="button" className="subtle" onClick={up.onDismiss}>
-                  Later
-                </button>
-              )}
-            </div>
-            {up.installing && <p className="hint">Keep rVaultWiki open — it restarts by itself, then you unlock once.</p>}
-          </div>
-        )}
         <div className="lock-brand">
           <span className="lock-logo">🔐</span>
           <div>
@@ -337,7 +302,7 @@ export function LockScreen(props: {
             <button type="button" className="link-btn" onClick={up.onCheck} disabled={!!up.manualCheck?.busy || up.installing}>
               {up.manualCheck?.busy ? "Checking…" : "Check for updates"}
             </button>
-            {up.manualCheck && !up.manualCheck.busy && !update && <span> — {up.manualCheck.text}</span>}
+            {up.manualCheck && !up.manualCheck.busy && <span> — {up.manualCheck.text}</span>}
           </p>
         )}
       </div>
