@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { backend, errorText } from "./api";
+import { backend, errorText, onVaultMutated } from "./api";
 import type {
   ImportSummary,
   LinkSettings,
@@ -40,11 +40,14 @@ interface Draft {
   saved: { title: string; body: string; aliases: string; categories: string };
 }
 
-const DEFAULT_UI: UiState = { open_tab_page_ids: [], active_tab_page_id: null, auto_lock_minutes: 10, auto_sync: false };
+const DEFAULT_UI: UiState = { open_tab_page_ids: [], active_tab_page_id: null, auto_lock_minutes: 10, auto_sync: true };
 // New key so everyone starts with the sidebar hidden (the old key defaulted to open).
 const SIDEBAR_KEY = "rvw.sidebar.v2";
 const AUTOSAVE_MS = 700;
 const AUTO_SYNC_MS = 120_000;
+const FIRST_SYNC_MS = 1_500;
+const EDIT_SYNC_MS = 3_000;
+const FOREGROUND_SYNC_MIN_MS = 5_000;
 
 const splitList = (s: string) =>
   s
@@ -215,6 +218,9 @@ export default function App() {
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
   const saving = useRef<Promise<void> | null>(null);
+  const syncing = useRef(false);
+  const quietWrites = useRef(false);
+  const syncDebounce = useRef<number>(0);
   const titleCache = useRef<Record<string, string>>({});
 
   const toast = useCallback((m: React.ReactNode) => {
@@ -423,7 +429,6 @@ export default function App() {
       setUi({ ...u, open_tab_page_ids: tabs, active_tab_page_id: active });
       if (active) await loadPage(active).catch((e) => toast(errorText(e)));
       if (imported) toast(<ImportSummaryText s={imported} />);
-      if (v.has_sync && u.auto_sync) void doSync(true);
     },
     [loadPage, toast],
   );
@@ -536,9 +541,17 @@ export default function App() {
         if (!quiet) setSettings(true);
         return;
       }
-      await flush();
-      setSync("syncing");
+      if (syncing.current) return;
+      syncing.current = true;
       try {
+        // The flush is part of this sync, so it must not schedule another.
+        quietWrites.current = true;
+        try {
+          await flush();
+        } finally {
+          quietWrites.current = false;
+        }
+        setSync("syncing");
         const r = await backend.syncNow();
         setLastSync(r);
         setSync("idle");
@@ -555,16 +568,76 @@ export default function App() {
         setSyncTitle(`Sync failed: ${errorText(e)}`);
         if (!quiet) toast(`Sync failed: ${errorText(e)}`);
         throw e;
+      } finally {
+        syncing.current = false;
       }
     },
     [flush, loadPage, refreshPages, toast],
   );
+  const syncRef = useRef(doSync);
+  syncRef.current = doSync;
+  const hasSync = !!vault?.has_sync;
+  const vaultPath = vault?.path;
 
+  // Debounced sync after any local change. Re-calling restarts the timer; a
+  // sync already in flight is never overlapped (the change is picked up by a
+  // follow-up run once it finishes).
+  const scheduleSync = useCallback(() => {
+    window.clearTimeout(syncDebounce.current);
+    syncDebounce.current = window.setTimeout(function run() {
+      if (syncing.current) {
+        syncDebounce.current = window.setTimeout(run, EDIT_SYNC_MS);
+        return;
+      }
+      void syncRef.current(true).catch(() => {});
+    }, EDIT_SYNC_MS);
+  }, []);
+
+  // Every local vault write (pages, secrets, attachments, links) syncs a few
+  // seconds later. Sync is always on once it is set up.
   useEffect(() => {
-    if (!vault?.has_sync || !ui.auto_sync) return;
-    const t = window.setInterval(() => void doSync(true).catch(() => {}), AUTO_SYNC_MS);
-    return () => window.clearInterval(t);
-  }, [vault?.has_sync, ui.auto_sync, doSync]);
+    if (!hasSync) return;
+    const un = onVaultMutated(() => {
+      if (!quietWrites.current) scheduleSync();
+    });
+    return () => {
+      un();
+      window.clearTimeout(syncDebounce.current);
+    };
+  }, [hasSync, vaultPath, scheduleSync]);
+
+  // Shortly after unlock, then every couple of minutes.
+  useEffect(() => {
+    if (!hasSync) return;
+    const first = window.setTimeout(() => void syncRef.current(true).catch(() => {}), FIRST_SYNC_MS);
+    const every = window.setInterval(() => void syncRef.current(true).catch(() => {}), AUTO_SYNC_MS);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(every);
+    };
+  }, [hasSync, vaultPath]);
+
+  // Foreground / resume: iOS freezes sockets in the background, and a desktop
+  // window may have been hidden for hours, so catch up the moment the app is
+  // visible again. At most once per 5 s (focus + visibilitychange often fire
+  // together) and never on top of a running sync.
+  const lastForegroundSync = useRef(0);
+  useEffect(() => {
+    if (!hasSync) return;
+    const catchUp = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (syncing.current || now - lastForegroundSync.current < FOREGROUND_SYNC_MIN_MS) return;
+      lastForegroundSync.current = now;
+      void syncRef.current(true).catch(() => {});
+    };
+    document.addEventListener("visibilitychange", catchUp);
+    window.addEventListener("focus", catchUp);
+    return () => {
+      document.removeEventListener("visibilitychange", catchUp);
+      window.removeEventListener("focus", catchUp);
+    };
+  }, [hasSync, vaultPath]);
 
   // Live push (rVaultSync server-sent events): the backend has already pulled
   // and merged what another device changed, so just refresh what is on screen.
@@ -590,13 +663,6 @@ export default function App() {
       void un.then((f) => f());
     };
   }, [vault?.vault_id, refreshPages, loadPage, toast]);
-
-  // Push edits shortly after they are saved when auto-sync is on.
-  const savedBody = draft?.saved.body;
-  const dSaved = useDebounced(savedBody, 5000);
-  useEffect(() => {
-    if (vault?.has_sync && ui.auto_sync && dSaved !== undefined) void doSync(true).catch(() => {});
-  }, [dSaved]);
 
   // ---------------------------------------------------------------- actions
 

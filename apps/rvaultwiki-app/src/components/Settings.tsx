@@ -201,7 +201,6 @@ function Sync(p: Props) {
     try {
       await backend.clearSyncConfig();
       p.onVault({ ...p.vault, has_sync: false });
-      p.onUi({ ...p.ui, auto_sync: false });
       await load();
       setOk("Sync turned off on this computer.");
     } catch (e) {
@@ -245,10 +244,7 @@ function Sync(p: Props) {
               Turn off sync
             </button>
           </div>
-          <label className="check">
-            <input type="checkbox" checked={p.ui.auto_sync} onChange={(e) => p.onUi({ ...p.ui, auto_sync: e.target.checked })} /> Sync
-            automatically (on unlock, after edits and every 2 minutes)
-          </label>
+          <p className="hint">Syncs automatically: shortly after unlocking, a few seconds after each change, when you return to the app, and every 2 minutes.</p>
         </div>
       ) : (
         <>

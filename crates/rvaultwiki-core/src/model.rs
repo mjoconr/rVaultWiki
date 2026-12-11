@@ -309,7 +309,9 @@ pub struct UiState {
     /// Idle minutes before the app locks itself (1..=240).
     #[serde(default = "default_auto_lock")]
     pub auto_lock_minutes: u32,
-    #[serde(default)]
+    /// Kept for older vault files. Sync is always automatic once configured,
+    /// so this no longer gates anything.
+    #[serde(default = "default_true")]
     pub auto_sync: bool,
 }
 
@@ -323,7 +325,7 @@ impl Default for UiState {
             open_tab_page_ids: Vec::new(),
             active_tab_page_id: None,
             auto_lock_minutes: default_auto_lock(),
-            auto_sync: false,
+            auto_sync: true,
         }
     }
 }

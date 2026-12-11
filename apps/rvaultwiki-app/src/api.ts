@@ -42,6 +42,23 @@ export function errorText(e: unknown): string {
   }
 }
 
+// Every command that writes to the vault goes through `mutates`, so the app can
+// schedule a background sync after any local change (pages, secrets,
+// attachments, links, settings) without each call site remembering to.
+const mutationListeners = new Set<() => void>();
+
+/** Run `cb` after every local vault write. Returns an unsubscribe function. */
+export function onVaultMutated(cb: () => void): () => void {
+  mutationListeners.add(cb);
+  return () => mutationListeners.delete(cb);
+}
+
+async function mutates<T>(p: Promise<T>): Promise<T> {
+  const r = await p;
+  mutationListeners.forEach((cb) => cb());
+  return r;
+}
+
 export const backend = {
   // vaults
   listVaults: () => invoke<VaultFile[]>("list_vaults"),
@@ -50,7 +67,7 @@ export const backend = {
   lockVault: () => invoke<void>("lock_vault"),
   touchActivity: () => invoke<void>("touch_activity"),
   vaultInfo: () => invoke<VaultInfo | null>("vault_info"),
-  renameVault: (name: string) => invoke<VaultInfo>("rename_vault", { name }),
+  renameVault: (name: string) => mutates(invoke<VaultInfo>("rename_vault", { name })),
   changePassword: (oldPassword: string, newPassword: string) =>
     invoke<void>("change_password", { oldPassword, newPassword }),
   exportVaultBackup: (destPath: string) => invoke<void>("export_vault_backup", { destPath }),
@@ -59,47 +76,51 @@ export const backend = {
   listPages: () => invoke<PageRef[]>("list_pages"),
   recentPages: (limit?: number) => invoke<PageRef[]>("recent_pages", { limit }),
   getPage: (id: Uuid) => invoke<PageBundle>("get_page", { id }),
-  openPageByName: (name: string, create: boolean) => invoke<Uuid | null>("open_page_by_name", { name, create }),
-  createPage: (name: string, bodyMd?: string) => invoke<Page>("create_page", { name, bodyMd }),
-  savePage: (update: PageUpdate) => invoke<PageBundle>("save_page", { update }),
-  deletePage: (id: Uuid) => invoke<VaultInfo>("delete_page", { id }),
-  setDefaultPage: (id: Uuid) => invoke<VaultInfo>("set_default_page", { id }),
+  openPageByName: async (name: string, create: boolean) => {
+    const id = await invoke<Uuid | null>("open_page_by_name", { name, create });
+    if (create && id) mutationListeners.forEach((cb) => cb()); // may have created the page
+    return id;
+  },
+  createPage: (name: string, bodyMd?: string) => mutates(invoke<Page>("create_page", { name, bodyMd })),
+  savePage: (update: PageUpdate) => mutates(invoke<PageBundle>("save_page", { update })),
+  deletePage: (id: Uuid) => mutates(invoke<VaultInfo>("delete_page", { id })),
+  setDefaultPage: (id: Uuid) => mutates(invoke<VaultInfo>("set_default_page", { id })),
   findLinks: (text: string, pageId: Uuid | null) => invoke<LinkSpan[]>("find_links", { text, pageId }),
   detectSecretsInText: (text: string, pageId: Uuid | null) =>
     invoke<SecretCandidate[]>("detect_secrets_in_text", { text, pageId }),
   suggestSecretFromSelection: (text: string) => invoke<SelectionSuggestion>("suggest_secret_from_selection", { text }),
-  setPageNoAutolink: (id: Uuid, noAutolink: boolean) => invoke<Page>("set_page_no_autolink", { id, noAutolink }),
-  unlinkWordOnPage: (pageId: Uuid, word: string) => invoke<Page>("unlink_word_on_page", { pageId, word }),
+  setPageNoAutolink: (id: Uuid, noAutolink: boolean) => mutates(invoke<Page>("set_page_no_autolink", { id, noAutolink })),
+  unlinkWordOnPage: (pageId: Uuid, word: string) => mutates(invoke<Page>("unlink_word_on_page", { pageId, word })),
   getLinkSettings: () => invoke<LinkSettings>("get_link_settings"),
-  setAutolinkCamelcase: (on: boolean) => invoke<LinkSettings>("set_autolink_camelcase", { on }),
-  setAutolinkWordIgnored: (word: string, ignore: boolean) => invoke<LinkSettings>("set_autolink_word_ignored", { word, ignore }),
-  relinkWordOnPage: (pageId: Uuid, word: string) => invoke<Page>("relink_word_on_page", { pageId, word }),
-  dismissSecret: (pageId: Uuid, fingerprint: string) => invoke<Page>("dismiss_secret", { pageId, fingerprint }),
-  undismissSecret: (pageId: Uuid, fingerprint: string) => invoke<Page>("undismiss_secret", { pageId, fingerprint }),
-  clearDismissedSecrets: (pageId: Uuid) => invoke<Page>("clear_dismissed_secrets", { pageId }),
+  setAutolinkCamelcase: (on: boolean) => mutates(invoke<LinkSettings>("set_autolink_camelcase", { on })),
+  setAutolinkWordIgnored: (word: string, ignore: boolean) => mutates(invoke<LinkSettings>("set_autolink_word_ignored", { word, ignore })),
+  relinkWordOnPage: (pageId: Uuid, word: string) => mutates(invoke<Page>("relink_word_on_page", { pageId, word })),
+  dismissSecret: (pageId: Uuid, fingerprint: string) => mutates(invoke<Page>("dismiss_secret", { pageId, fingerprint })),
+  undismissSecret: (pageId: Uuid, fingerprint: string) => mutates(invoke<Page>("undismiss_secret", { pageId, fingerprint })),
+  clearDismissedSecrets: (pageId: Uuid) => mutates(invoke<Page>("clear_dismissed_secrets", { pageId })),
   search: (query: string, limit?: number) => invoke<SearchHit[]>("search", { query, limit }),
 
   // secrets
   listSecrets: (pageId: Uuid) => invoke<SecretView[]>("list_secrets", { pageId }),
   revealSecret: (id: Uuid) => invoke<string>("reveal_secret", { id }),
   addSecret: (pageId: Uuid, label: string, kind: SecretKind, value: string, notes: string, username: string, url: string) =>
-    invoke<SecretView>("add_secret", { pageId, label, kind, value, notes, username, url }),
+    mutates(invoke<SecretView>("add_secret", { pageId, label, kind, value, notes, username, url })),
   updateSecret: (id: Uuid, label: string, kind: SecretKind, value: string | null, notes: string, username: string, url: string) =>
-    invoke<SecretView>("update_secret", { id, label, kind, value, notes, username, url }),
-  deleteSecret: (id: Uuid) => invoke<void>("delete_secret", { id }),
+    mutates(invoke<SecretView>("update_secret", { id, label, kind, value, notes, username, url })),
+  deleteSecret: (id: Uuid) => mutates(invoke<void>("delete_secret", { id })),
   extractSecret: (pageId: Uuid, candidate: SecretCandidate, label?: string, meta?: SecretMeta) =>
-    invoke<PageBundle>("extract_secret", { pageId, candidate, label, meta }),
-  extractAllSecrets: (pageId: Uuid) => invoke<PageBundle>("extract_all_secrets", { pageId }),
+    mutates(invoke<PageBundle>("extract_secret", { pageId, candidate, label, meta })),
+  extractAllSecrets: (pageId: Uuid) => mutates(invoke<PageBundle>("extract_all_secrets", { pageId })),
   copySecret: (id: Uuid, clearAfterSecs = 30) => invoke<void>("copy_secret", { id, clearAfterSecs }),
 
   // attachments
   attachmentDataUrl: (id: Uuid) => invoke<string>("attachment_data_url", { id }),
   addAttachmentFile: (pageId: Uuid, sourcePath: string) =>
-    invoke<AttachmentInfo>("add_attachment_file", { pageId, sourcePath }),
+    mutates(invoke<AttachmentInfo>("add_attachment_file", { pageId, sourcePath })),
   addAttachmentBytes: (pageId: Uuid, filename: string, dataB64: string) =>
-    invoke<AttachmentInfo>("add_attachment_bytes", { pageId, filename, dataB64 }),
+    mutates(invoke<AttachmentInfo>("add_attachment_bytes", { pageId, filename, dataB64 })),
   exportAttachment: (id: Uuid, destPath: string) => invoke<void>("export_attachment", { id, destPath }),
-  deleteAttachment: (id: Uuid) => invoke<void>("delete_attachment", { id }),
+  deleteAttachment: (id: Uuid) => mutates(invoke<void>("delete_attachment", { id })),
 
   // UI state
   tidyText: (text: string) => invoke<string>("tidy_text", { text }),
@@ -118,7 +139,7 @@ export const backend = {
   inspectVpdoc: (sourcePath: string) => invoke<InspectReport>("inspect_vpdoc", { sourcePath }),
   importVpdoc: (sourcePath: string, name: string, password: string) =>
     invoke<ImportOutcome>("import_vpdoc", { sourcePath, name, password }),
-  importVpdocIntoOpen: (sourcePath: string) => invoke<ImportOutcome>("import_vpdoc_into_open", { sourcePath }),
+  importVpdocIntoOpen: (sourcePath: string) => mutates(invoke<ImportOutcome>("import_vpdoc_into_open", { sourcePath })),
 
   // sync
   getSyncConfig: () => invoke<SyncConfigView | null>("get_sync_config"),
