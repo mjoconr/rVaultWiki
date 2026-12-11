@@ -1,0 +1,1393 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { backend, errorText } from "./api";
+import type {
+  ImportSummary,
+  LinkSettings,
+  LinkSpan,
+  Page,
+  PageBundle,
+  PageRef,
+  SecretCandidate,
+  SecretMeta,
+  SyncReport,
+  UiState,
+  UpdateProgress,
+  UpdateStatus,
+  VaultInfo,
+} from "./types";
+import { LockScreen, type LockScreenUpdate } from "./components/LockScreen";
+import { Editor, type EditorHandle, type EditorJump, type EditorSelection } from "./components/Editor";
+import { PageView } from "./components/PageView";
+import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./components/SecretsDrawer";
+import { Sidebar, TabBar, Toolbar, type SyncState } from "./components/Chrome";
+import { QuickSwitcher } from "./components/QuickSwitcher";
+import { SettingsModal } from "./components/Settings";
+import { InsertTableDialog } from "./components/InsertTable";
+import { ImportSummaryText } from "./components/InspectTable";
+import { altKey, hasMod, isMac, modKey, platformInfo, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
+import { logDumpSnippet, tableSnippet } from "./lib/markdown";
+
+interface Draft {
+  id: string;
+  title: string;
+  body: string;
+  aliases: string;
+  categories: string;
+  /** Version last written to / read from the vault. */
+  saved: { title: string; body: string; aliases: string; categories: string };
+}
+
+const DEFAULT_UI: UiState = { open_tab_page_ids: [], active_tab_page_id: null, auto_lock_minutes: 10, auto_sync: false };
+// New key so everyone starts with the sidebar hidden (the old key defaulted to open).
+const SIDEBAR_KEY = "rvw.sidebar.v2";
+const AUTOSAVE_MS = 700;
+const AUTO_SYNC_MS = 120_000;
+
+const splitList = (s: string) =>
+  s
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+
+function isDirty(d: Draft | null): boolean {
+  return !!d && (d.title !== d.saved.title || d.body !== d.saved.body || d.aliases !== d.saved.aliases || d.categories !== d.saved.categories);
+}
+
+function draftFrom(b: PageBundle): Draft {
+  const saved = {
+    title: b.page.display_name,
+    body: b.page.body_md,
+    aliases: b.page.aliases.join(", "),
+    categories: b.page.categories.join(", "),
+  };
+  return { id: b.page.id, ...saved, saved };
+}
+
+/** Links and secret detections computed for one exact (page, text) pair. */
+interface Scan {
+  id: string;
+  body: string;
+  links: LinkSpan[];
+  candidates: SecretCandidate[];
+}
+
+function scanFrom(b: PageBundle): Scan {
+  return { id: b.page.id, body: b.page.body_md, links: b.links, candidates: b.candidates };
+}
+
+function fileToBase64(f: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(f);
+  });
+}
+
+export default function App() {
+  const [vault, setVault] = useState<VaultInfo | null>(null);
+  const [lastPath, setLastPath] = useState<string | null>(null);
+  const [ui, setUi] = useState<UiState>(DEFAULT_UI);
+  const [pages, setPages] = useState<PageRef[]>([]);
+  const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
+  const [recent, setRecent] = useState<PageRef[]>([]);
+  const [bundle, setBundle] = useState<PageBundle | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(null);
+  // Only ever used while it matches the open page *and* its current text, so
+  // detections from the previous page can never show on a newly opened one.
+  const [scan, setScan] = useState<Scan | null>(null);
+  // Bumped to re-run the scan after a link/secret preference changes.
+  const [rescan, setRescan] = useState(0);
+  const [reviewTick, setReviewTick] = useState(0);
+  /** Right-click → "Move to Secrets…" on a detected secret: which one to review. */
+  const [reviewCandidate, setReviewCandidate] = useState<CandidateReview | null>(null);
+  const reviewCandidateHandled = useCallback(() => setReviewCandidate(null), []);
+  const moveCandidate = useCallback((c: SecretCandidate) => {
+    setPreview(false);
+    setDrawer(true);
+    setReviewCandidate((cur) => ({ fingerprint: c.fingerprint, start_utf16: c.start_utf16, nonce: (cur?.nonce ?? 0) + 1 }));
+  }, []);
+  const [moveSelection, setMoveSelection] = useState<EditorSelection | null>(null);
+  const [history, setHistory] = useState<{ back: string[]; fwd: string[] }>({ back: [], fwd: [] });
+  // One plain editor by default; Preview is an occasional, per-session peek at rendered Markdown.
+  const [preview, setPreview] = useState(false);
+  // The Pages/Backlinks sidebar starts hidden (VoodooPad-style) and only opens when asked.
+  const [sidebar, setSidebar] = useState<"pages" | "backlinks" | null>(() => {
+    const v = localStorage.getItem(SIDEBAR_KEY);
+    return v === "pages" || v === "backlinks" ? v : null;
+  });
+  const [drawer, setDrawer] = useState(false);
+  // Half-typed "Add Secret" forms, per page id. In memory only (they can hold a password).
+  const [secretDrafts, setSecretDrafts] = useState<Record<string, NewSecretDraft>>({});
+  const [highlightSecret, setHighlightSecret] = useState<string | null>(null);
+  const [switcher, setSwitcher] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [tableDialog, setTableDialog] = useState(false);
+  const [showProps, setShowProps] = useState(false);
+  const [toastMsg, setToastMsg] = useState<React.ReactNode>(null);
+  const [busy, setBusy] = useState(false);
+  const [sync, setSync] = useState<SyncState>("off");
+  const [syncTitle, setSyncTitle] = useState("Sync is not set up");
+  const [lastSync, setLastSync] = useState<SyncReport | null>(null);
+
+  const editor = useRef<EditorHandle>(null);
+  // Pending "jump to this secret" request from the Secrets drawer (nonce so repeats re-run).
+  const [jump, setJump] = useState<EditorJump | null>(null);
+  const jumpNonce = useRef(0);
+  const jumpToRange = useCallback((from: number, to: number) => {
+    jumpNonce.current += 1;
+    setPreview(false); // leave Preview so the highlighted line is visible in the editor
+    setJump({ from, to, nonce: jumpNonce.current });
+  }, []);
+  const jumpDone = useCallback((nonce: number) => setJump((cur) => (cur && cur.nonce === nonce ? null : cur)), []);
+  const draftRef = useRef<Draft | null>(null);
+  draftRef.current = draft;
+  const saving = useRef<Promise<void> | null>(null);
+  const titleCache = useRef<Record<string, string>>({});
+
+  const toast = useCallback((m: React.ReactNode) => {
+    setToastMsg(m);
+    window.setTimeout(() => setToastMsg((cur: React.ReactNode) => (cur === m ? null : cur)), 6000);
+  }, []);
+
+  useEffect(() => localStorage.setItem(SIDEBAR_KEY, sidebar ?? ""), [sidebar]);
+
+  // ---------------------------------------------------------------- phone layout
+  const mobileApp = useIsMobileApp();
+  const narrow = useIsNarrow();
+  const compactHead = useIsCompactHead();
+  const phone = mobileApp || narrow;
+  useEffect(() => {
+    document.documentElement.classList.toggle("mobile-app", mobileApp);
+  }, [mobileApp]);
+
+  // ---------------------------------------------------------------- updates (desktop only)
+  // One shared update state: the startup check runs straight away so its result
+  // is ready on the lock screen (before login). Background failures stay silent.
+  const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [updateError, setUpdateError] = useState("");
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [manualCheck, setManualCheck] = useState<{ busy: boolean; text: string } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void platformInfo().then((p) => {
+      if (p.mobile || !alive) return;
+      backend
+        .checkForUpdate()
+        .then((s) => alive && s.available && setUpdate(s))
+        .catch(() => {});
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const installUpdate = useCallback(async () => {
+    setInstalling(true);
+    setUpdateError("");
+    setUpdateProgress(null);
+    let unlisten: (() => void) | null = null;
+    try {
+      unlisten = await backend.onUpdateProgress(setUpdateProgress).catch(() => null);
+      await backend.installUpdate(); // relaunches on success
+    } catch (e) {
+      setUpdateError(errorText(e));
+      setInstalling(false);
+    } finally {
+      unlisten?.();
+    }
+  }, []);
+  const checkForUpdateNow = useCallback(async () => {
+    setManualCheck({ busy: true, text: "" });
+    try {
+      const s = await backend.checkForUpdate();
+      if (s.available) {
+        setUpdate(s);
+        setUpdateDismissed(false);
+        setManualCheck(null);
+      } else {
+        setManualCheck({ busy: false, text: s.message ?? "You're on the latest version." });
+      }
+    } catch {
+      setManualCheck({ busy: false, text: "Couldn't check for updates right now." });
+    }
+  }, []);
+  const lockUpdate: LockScreenUpdate | undefined = mobileApp
+    ? undefined
+    : {
+        status: updateDismissed ? null : update,
+        installing,
+        error: updateError,
+        progress: updateProgress,
+        manualCheck,
+        onInstall: () => void installUpdate(),
+        onDismiss: () => setUpdateDismissed(true),
+        onCheck: () => void checkForUpdateNow(),
+      };
+
+  // ---------------------------------------------------------------- data loading
+
+  const refreshPages = useCallback(async () => {
+    const [p, r] = await Promise.all([backend.listPages(), backend.recentPages(20)]);
+    setPages(p);
+    setRecent(r);
+    p.forEach((x) => (titleCache.current[x.id] = x.display_name));
+    backend
+      .vaultInfo()
+      .then((v) => v && setVault(v))
+      .catch(() => {});
+  }, []);
+
+  /** Write the draft if it changed. Serialised so saves never overlap. */
+  const flush = useCallback(async (): Promise<void> => {
+    if (saving.current) await saving.current;
+    const d = draftRef.current;
+    if (!d || !isDirty(d)) return;
+    const snapshot = { title: d.title, body: d.body, aliases: d.aliases, categories: d.categories };
+    const job = (async () => {
+      try {
+        const b = await backend.savePage({
+          id: d.id,
+          display_name: snapshot.title.trim() || d.saved.title,
+          body_md: snapshot.body,
+          aliases: splitList(snapshot.aliases),
+          categories: splitList(snapshot.categories),
+        });
+        setBundle((cur) => (cur && cur.page.id === b.page.id ? b : cur));
+        setDraft((cur) => (cur && cur.id === d.id ? { ...cur, saved: snapshot } : cur));
+        if (snapshot.title !== d.saved.title || snapshot.aliases !== d.saved.aliases) void refreshPages();
+        titleCache.current[d.id] = b.page.display_name;
+      } catch (e) {
+        toast(`Couldn't save: ${errorText(e)}`);
+        // Revert an invalid title so autosave doesn't loop.
+        setDraft((cur) => (cur && cur.id === d.id ? { ...cur, title: cur.saved.title } : cur));
+      }
+    })();
+    saving.current = job;
+    await job;
+    saving.current = null;
+  }, [refreshPages, toast]);
+
+  const loadPage = useCallback(async (id: string) => {
+    const b = await backend.getPage(id);
+    titleCache.current[id] = b.page.display_name;
+    setBundle(b);
+    setDraft(draftFrom(b));
+    setScan(scanFrom(b));
+    return b;
+  }, []);
+
+  /** Navigate to a page. `newTab` opens it beside the current tab. */
+  const openPage = useCallback(
+    async (id: string, opts: { newTab?: boolean; history?: boolean } = {}) => {
+      await flush();
+      const current = draftRef.current?.id ?? null;
+      if (current === id) return;
+      try {
+        await loadPage(id);
+      } catch (e) {
+        toast(errorText(e));
+        return;
+      }
+      if (opts.history !== false && current) setHistory((h) => ({ back: [...h.back, current].slice(-100), fwd: [] }));
+      setUi((u) => {
+        let tabs = [...u.open_tab_page_ids];
+        if (!tabs.includes(id)) {
+          const at = current ? tabs.indexOf(current) : -1;
+          if (opts.newTab || at < 0) tabs.splice(at + 1, 0, id);
+          else tabs[at] = id;
+        }
+        tabs = tabs.filter((t, i) => tabs.indexOf(t) === i);
+        return { ...u, open_tab_page_ids: tabs, active_tab_page_id: id };
+      });
+    },
+    [flush, loadPage, toast],
+  );
+
+  const openByName = useCallback(
+    async (name: string, newTab = false) => {
+      try {
+        const id = await backend.openPageByName(name, true);
+        if (id) {
+          await refreshPages();
+          await openPage(id, { newTab });
+        }
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [openPage, refreshPages, toast],
+  );
+
+  // ---------------------------------------------------------------- unlock / lock
+
+  const onUnlocked = useCallback(
+    async (v: VaultInfo, imported?: ImportSummary) => {
+      setVault(v);
+      setLastPath(v.path);
+      setHistory({ back: [], fwd: [] });
+      setSync(v.has_sync ? "idle" : "off");
+      setSyncTitle(v.has_sync ? "Sync now" : "Sync is not set up (Settings → Sync)");
+      backend
+        .getLinkSettings()
+        .then(setLinkSettings)
+        .catch(() => {});
+      let u = DEFAULT_UI;
+      try {
+        u = await backend.getUiState();
+      } catch {
+        /* defaults */
+      }
+      const p = await backend.listPages();
+      setPages(p);
+      backend.recentPages(20).then(setRecent).catch(() => {});
+      p.forEach((x) => (titleCache.current[x.id] = x.display_name));
+      const exists = new Set(p.map((x) => x.id));
+      const tabs = u.open_tab_page_ids.filter((id) => exists.has(id));
+      let active = u.active_tab_page_id && exists.has(u.active_tab_page_id) ? u.active_tab_page_id : (tabs[0] ?? v.default_page_id);
+      if (!active && p[0]) active = p[0].id;
+      if (active && !tabs.includes(active)) tabs.push(active);
+      setUi({ ...u, open_tab_page_ids: tabs, active_tab_page_id: active });
+      if (active) await loadPage(active).catch((e) => toast(errorText(e)));
+      if (imported) toast(<ImportSummaryText s={imported} />);
+      if (v.has_sync && u.auto_sync) void doSync(true);
+    },
+    [loadPage, toast],
+  );
+
+  const resetToLocked = useCallback(() => {
+    setVault(null);
+    setBundle(null);
+    setDraft(null);
+    setScan(null);
+    setPages([]);
+    setRecent([]);
+    setUi(DEFAULT_UI);
+    setSettings(false);
+    setSwitcher(false);
+    setDrawer(false);
+    setSecretDrafts({});
+    titleCache.current = {};
+  }, []);
+
+  const lock = useCallback(async () => {
+    try {
+      await flush();
+    } finally {
+      await backend.lockVault().catch(() => {});
+      resetToLocked();
+    }
+  }, [flush, resetToLocked]);
+
+  useEffect(() => {
+    const un = listen("vault-locked", () => {
+      resetToLocked();
+      toast("Locked after inactivity.");
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [resetToLocked, toast]);
+
+  useIdleTimer(ui.auto_lock_minutes, !!vault, () => void lock());
+
+  // ---------------------------------------------------------------- persistence
+
+  // Remember open tabs (debounced) in the encrypted vault.
+  const dUi = useDebounced(ui, 400);
+  const uiLoaded = useRef(false);
+  useEffect(() => {
+    if (!vault) {
+      uiLoaded.current = false;
+      return;
+    }
+    if (!uiLoaded.current) {
+      uiLoaded.current = true;
+      return;
+    }
+    backend.setUiState(dUi).catch(() => {});
+  }, [dUi, vault]);
+
+  // Autosave.
+  const dDraft = useDebounced(draft, AUTOSAVE_MS);
+  useEffect(() => {
+    if (dDraft && isDirty(dDraft)) void flush();
+  }, [dDraft, flush]);
+
+  // Live link highlighting + secret detection on the text being edited. The
+  // debounced text can briefly belong to the previous page right after a
+  // switch, so only scan it while it is the open page's current text.
+  const dBody = useDebounced(draft?.body ?? "", 250);
+  const draftId = draft?.id ?? null;
+  const scanRef = useRef(scan);
+  scanRef.current = scan;
+  const rescanSeen = useRef(rescan);
+  useEffect(() => {
+    if (!vault || draftId === null) return;
+    const cur = draftRef.current;
+    if (!cur || cur.id !== draftId || cur.body !== dBody) return;
+    // Opening a page already returns its links and secrets (`get_page`): don't
+    // scan the same text a second time unless a preference asked for a rescan.
+    const have = scanRef.current;
+    const forced = rescanSeen.current !== rescan;
+    rescanSeen.current = rescan;
+    if (!forced && have && have.id === draftId && have.body === dBody) return;
+    let alive = true;
+    Promise.all([backend.findLinks(dBody, draftId), backend.detectSecretsInText(dBody, draftId)])
+      .then(([links, candidates]) => alive && setScan({ id: draftId, body: dBody, links, candidates }))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [dBody, draftId, vault, rescan]);
+  // Spans are only valid for the exact page text they were computed on.
+  const scanValid = draft !== null && scan !== null && scan.id === draft.id && scan.body === draft.body;
+
+  // ---------------------------------------------------------------- sync
+
+  const doSync = useCallback(
+    async (quiet = false) => {
+      const v = await backend.vaultInfo().catch(() => null);
+      if (!v?.has_sync) {
+        if (!quiet) setSettings(true);
+        return;
+      }
+      await flush();
+      setSync("syncing");
+      try {
+        const r = await backend.syncNow();
+        setLastSync(r);
+        setSync("idle");
+        setSyncTitle(`Synced ${new Date().toLocaleTimeString()} — pulled ${r.pulled}, pushed ${r.pushed}`);
+        if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
+        else if (!quiet) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
+        if (r.applied > 0) {
+          await refreshPages();
+          const d = draftRef.current;
+          if (d && !isDirty(d)) await loadPage(d.id).catch(() => {});
+        }
+      } catch (e) {
+        setSync("error");
+        setSyncTitle(`Sync failed: ${errorText(e)}`);
+        if (!quiet) toast(`Sync failed: ${errorText(e)}`);
+        throw e;
+      }
+    },
+    [flush, loadPage, refreshPages, toast],
+  );
+
+  useEffect(() => {
+    if (!vault?.has_sync || !ui.auto_sync) return;
+    const t = window.setInterval(() => void doSync(true).catch(() => {}), AUTO_SYNC_MS);
+    return () => window.clearInterval(t);
+  }, [vault?.has_sync, ui.auto_sync, doSync]);
+
+  // Push edits shortly after they are saved when auto-sync is on.
+  const savedBody = draft?.saved.body;
+  const dSaved = useDebounced(savedBody, 5000);
+  useEffect(() => {
+    if (vault?.has_sync && ui.auto_sync && dSaved !== undefined) void doSync(true).catch(() => {});
+  }, [dSaved]);
+
+  // ---------------------------------------------------------------- actions
+
+  const newPage = useCallback(async () => {
+    const base = "New Page";
+    let name = base;
+    for (let n = 2; pages.some((p) => p.display_name.toLowerCase() === name.toLowerCase()); n++) name = `${base} ${n}`;
+    try {
+      const p = await backend.createPage(name, "");
+      await refreshPages();
+      await openPage(p.id, { newTab: true });
+      setShowProps(true);
+      setPreview(false);
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [pages, openPage, refreshPages, toast]);
+
+  const closeTab = useCallback(
+    async (id: string) => {
+      await flush();
+      const tabs = ui.open_tab_page_ids;
+      const idx = tabs.indexOf(id);
+      const rest = tabs.filter((t) => t !== id);
+      let active = ui.active_tab_page_id;
+      if (active === id) {
+        active = rest[Math.min(idx, rest.length - 1)] ?? vault?.default_page_id ?? null;
+        if (active && !rest.includes(active)) rest.push(active);
+        if (active) await loadPage(active).catch(() => {});
+      }
+      setUi((u) => ({ ...u, open_tab_page_ids: rest, active_tab_page_id: active }));
+    },
+    [flush, ui, vault, loadPage],
+  );
+
+  const goBack = useCallback(async () => {
+    const prev = history.back[history.back.length - 1];
+    if (!prev || !draft) return;
+    const cur = draft.id;
+    setHistory((h) => ({ back: h.back.slice(0, -1), fwd: [cur, ...h.fwd] }));
+    await openPage(prev, { history: false });
+  }, [history, draft, openPage]);
+
+  const goForward = useCallback(async () => {
+    const next = history.fwd[0];
+    if (!next || !draft) return;
+    const cur = draft.id;
+    setHistory((h) => ({ back: [...h.back, cur], fwd: h.fwd.slice(1) }));
+    await openPage(next, { history: false });
+  }, [history, draft, openPage]);
+
+  const goHome = useCallback(() => {
+    if (vault?.default_page_id) void openPage(vault.default_page_id);
+  }, [vault, openPage]);
+
+  /** After a .vpdoc import: refresh, and if the starter Index was replaced, land on the imported Home. */
+  const afterImport = useCallback(
+    async (summary: ImportSummary) => {
+      await refreshPages();
+      const removed = summary.removed_starter_page;
+      if (!removed) return;
+      try {
+        const u = await backend.getUiState();
+        setUi(u);
+        setHistory((h) => ({ back: h.back.filter((x) => x !== removed), fwd: h.fwd.filter((x) => x !== removed) }));
+        if (draftRef.current?.id === removed && u.active_tab_page_id) await loadPage(u.active_tab_page_id);
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [refreshPages, loadPage, toast],
+  );
+
+  /** New page named for today (YYYY-MM-DD); opens it if it already exists. */
+  const newDatePage = useCallback(() => {
+    const d = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    void openByName(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, true);
+  }, [openByName]);
+
+  /** Tidy the page text locally; undoable via the toast or the editor's own undo. */
+  const tidyPage = useCallback(async () => {
+    const d = draftRef.current;
+    if (!d) return;
+    const before = d.body;
+    try {
+      const after = await backend.tidyText(before);
+      if (after === before) {
+        toast("Nothing to tidy.");
+        return;
+      }
+      setPreview(false);
+      await new Promise((r) => requestAnimationFrame(r));
+      editor.current?.replaceAll(after);
+      if (draftRef.current?.id === d.id && draftRef.current.body === before) {
+        setDraft((cur) => (cur && cur.id === d.id ? { ...cur, body: after } : cur));
+      }
+      const msg = (
+        <span>
+          Formatted page —{" "}
+          <button
+            className="toast-undo"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (draftRef.current?.id !== d.id) {
+                toast("Open the page again to undo the formatting.");
+                return;
+              }
+              setPreview(false);
+              requestAnimationFrame(() => {
+                editor.current?.replaceAll(before);
+                setDraft((cur) => (cur && cur.id === d.id ? { ...cur, body: before } : cur));
+                setToastMsg(null);
+              });
+            }}
+          >
+            Undo
+          </button>
+        </span>
+      );
+      toast(msg);
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [toast]);
+
+  const openSecret = useCallback((id: string) => {
+    setDrawer(true);
+    setHighlightSecret(id);
+    window.setTimeout(() => setHighlightSecret(null), 2500);
+  }, []);
+
+  const setHome = useCallback(async () => {
+    if (!draft) return;
+    try {
+      setVault(await backend.setDefaultPage(draft.id));
+      toast(`“${draft.title}” is now the Home page.`);
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [draft, toast]);
+
+  const deletePage = useCallback(async () => {
+    if (!draft) return;
+    if (!window.confirm(`Delete the page “${draft.title}” with its secrets and attachments? This syncs to your other computers.`)) return;
+    try {
+      const id = draft.id;
+      setDraft(null);
+      const v = await backend.deletePage(id);
+      setVault(v);
+      await refreshPages();
+      const rest = ui.open_tab_page_ids.filter((t) => t !== id);
+      const next = rest[0] ?? v.default_page_id;
+      setHistory((h) => ({ back: h.back.filter((x) => x !== id), fwd: h.fwd.filter((x) => x !== id) }));
+      if (next) {
+        await loadPage(next);
+        setUi((u) => ({ ...u, open_tab_page_ids: rest.includes(next) ? rest : [...rest, next], active_tab_page_id: next }));
+      }
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [draft, ui, refreshPages, loadPage, toast]);
+
+  const extractAll = useCallback(async () => {
+    if (!draft) return;
+    setBusy(true);
+    try {
+      await flush();
+      const b = await backend.extractAllSecrets(draft.id);
+      setBundle(b);
+      setDraft(draftFrom(b));
+      setScan(scanFrom(b));
+      toast(`Moved to Secrets. The page now shows placeholders instead of the values.`);
+      void refreshPages();
+    } catch (e) {
+      toast(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [draft, flush, refreshPages, toast]);
+
+  /** Move one detected secret out of the page, with the user's edits. */
+  const extractOne = useCallback(
+    async (c: SecretCandidate, meta?: SecretMeta) => {
+      if (!draft) return;
+      setBusy(true);
+      try {
+        await flush();
+        const fresh = await backend.getPage(draft.id);
+        const match =
+          fresh.candidates.find((x) => x.fingerprint === c.fingerprint && x.start_utf16 === c.start_utf16) ??
+          fresh.candidates.find((x) => x.fingerprint === c.fingerprint);
+        if (!match) throw new Error("That secret is no longer in the page.");
+        const b = await backend.extractSecret(draft.id, match, meta?.label, meta);
+        setBundle(b);
+        setDraft(draftFrom(b));
+        setScan(scanFrom(b));
+        void refreshPages();
+      } catch (e) {
+        toast(errorText(e));
+        throw e;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [draft, flush, refreshPages, toast],
+  );
+
+  /** Keep `bundle.page` in step after a link/secret preference changes. */
+  const applyPage = useCallback((page: Page) => {
+    setBundle((cur) => (cur && cur.page.id === page.id ? { ...cur, page } : cur));
+    setRescan((n) => n + 1);
+  }, []);
+
+  const dismissCandidate = useCallback(
+    async (c: SecretCandidate) => {
+      if (!draft) return;
+      try {
+        applyPage(await backend.dismissSecret(draft.id, c.fingerprint));
+        // Hide it straight away; the rescan confirms.
+        setScan((cur) => (cur ? { ...cur, candidates: cur.candidates.filter((x) => x.fingerprint !== c.fingerprint) } : cur));
+        const pageId = draft.id;
+        const fp = c.fingerprint;
+        toast(
+          <span>
+            Marked as not a secret{" "}
+            <button
+              className="toast-undo"
+              onClick={(e) => {
+                e.stopPropagation();
+                backend
+                  .undismissSecret(pageId, fp)
+                  .then((page) => {
+                    applyPage(page);
+                    setToastMsg(null);
+                  })
+                  .catch((err) => toast(errorText(err)));
+              }}
+            >
+              Undo
+            </button>
+          </span>,
+        );
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [draft, applyPage, toast],
+  );
+
+  const setPageAutolink = useCallback(
+    async (id: string, auto: boolean) => {
+      try {
+        applyPage(await backend.setPageNoAutolink(id, !auto));
+        await refreshPages();
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [applyPage, refreshPages, toast],
+  );
+
+  const relinkWord = useCallback(
+    async (word: string) => {
+      if (!draft) return;
+      try {
+        applyPage(await backend.relinkWordOnPage(draft.id, word));
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [draft, applyPage, toast],
+  );
+
+  const unlinkWord = useCallback(
+    async (word: string) => {
+      if (!draft) return;
+      const pid = draft.id;
+      try {
+        applyPage(await backend.unlinkWordOnPage(pid, word));
+        toast(
+          <span>
+            “{word}” won’t auto-link on this page —{" "}
+            <button
+              className="toast-undo"
+              onClick={(e) => {
+                e.stopPropagation();
+                backend
+                  .relinkWordOnPage(pid, word)
+                  .then((p) => {
+                    applyPage(p);
+                    setToastMsg(null);
+                  })
+                  .catch((err) => toast(errorText(err)));
+              }}
+            >
+              Undo
+            </button>
+          </span>,
+        );
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [draft, applyPage, toast],
+  );
+
+  const neverAutolink = useCallback(
+    async (targetId: string) => {
+      const name = titleCache.current[targetId] ?? "that page";
+      try {
+        applyPage(await backend.setPageNoAutolink(targetId, true));
+        await refreshPages();
+        toast(
+          <span>
+            “{name}” is no longer auto-linked anywhere ([[{name}]] still works) —{" "}
+            <button
+              className="toast-undo"
+              onClick={(e) => {
+                e.stopPropagation();
+                void setPageAutolink(targetId, true).then(() => setToastMsg(null));
+              }}
+            >
+              Undo
+            </button>
+          </span>,
+        );
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [applyPage, refreshPages, setPageAutolink, toast],
+  );
+
+  /**
+   * "Make Link": make `[start, end)` a link to a page called `title`, creating
+   * that page (empty) when it doesn't exist. Plain text is left as it is and
+   * becomes a live auto-link; only when the target opted out of auto-linking is
+   * it wrapped in `[[…]]`.
+   */
+  const makeLink = useCallback(
+    async (title: string, start: number, end: number, open: boolean) => {
+      const d = draftRef.current;
+      const name = title.replace(/\s+/g, " ").trim();
+      if (!d || !name) return;
+      try {
+        await flush();
+        const pagesNow = await backend.listPages();
+        const existing = pagesNow.find((p) => p.display_name.toLowerCase() === name.toLowerCase());
+        const id = existing ? existing.id : await backend.openPageByName(name, true);
+        if (!id) throw new Error(`Couldn't create “${name}”.`);
+        const target = (await backend.getPage(id)).page;
+        const key = name.toLowerCase();
+        const unlinked = (await backend.getPage(d.id)).page.unlinked_words;
+        if (unlinked.some((w) => w.replace(/\s+/g, " ").trim().toLowerCase() === key)) {
+          applyPage(await backend.relinkWordOnPage(d.id, name));
+        }
+        const settings = await backend.getLinkSettings();
+        if (settings.ignored_autolink_words.some((w) => w.toLowerCase() === key)) {
+          setLinkSettings(await backend.setAutolinkWordIgnored(name, false));
+        }
+        const keys = [target.display_name, ...target.aliases].map((k) => k.replace(/\s+/g, " ").trim().toLowerCase());
+        const plainAutoLinks = !target.no_autolink && keys.includes(key) && target.id !== d.id;
+        if (!plainAutoLinks) {
+          const body = draftRef.current?.body ?? "";
+          const slice = body.slice(start, end);
+          if (slice.replace(/\s+/g, " ").trim().toLowerCase() === key && !slice.startsWith("[[")) {
+            editor.current?.replaceRange(start, end, slice, `[[${slice}]]`);
+          }
+        }
+        await refreshPages();
+        setRescan((n) => n + 1);
+        if (open) {
+          await openPage(id, { newTab: true });
+        } else {
+          toast(`Linked “${name}”${target.id !== d.id ? " — click to open" : ""}`);
+        }
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [flush, applyPage, refreshPages, openPage, toast],
+  );
+
+  const neverAutolinkWord = useCallback(
+    async (word: string) => {
+      try {
+        await backend.setAutolinkWordIgnored(word, true);
+        setLinkSettings(await backend.getLinkSettings());
+        setRescan((n) => n + 1);
+        toast(
+          <span>
+            “{word}” is no longer auto-linked anywhere ([[{word}]] still works) —{" "}
+            <button
+              className="toast-undo"
+              onClick={(e) => {
+                e.stopPropagation();
+                backend
+                  .setAutolinkWordIgnored(word, false)
+                  .then((ls) => {
+                    setLinkSettings(ls);
+                    setRescan((n) => n + 1);
+                    setToastMsg(null);
+                  })
+                  .catch((err) => toast(errorText(err)));
+              }}
+            >
+              Undo
+            </button>
+          </span>,
+        );
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [toast],
+  );
+
+  /** Open the drawer's Move form for what is highlighted in the editor. */
+  const pickSelection = useCallback(
+    (sel?: EditorSelection | null) => {
+      const s2 = sel ?? editor.current?.selectionInfo() ?? null;
+      if (!s2) {
+        toast("Highlight some text in the page first.");
+        return;
+      }
+      setDrawer(true);
+      setMoveSelection({ ...s2 });
+    },
+    [toast],
+  );
+
+  /** Swap `[start, end)` of the editor for a secret placeholder (only if the text is unchanged). */
+  const replaceInEditor = useCallback(
+    (start: number, end: number, expected: string, placeholder: string) => {
+      setPreview(false);
+      requestAnimationFrame(() => {
+        if (!editor.current?.replaceRange(start, end, expected, placeholder)) {
+          toast("The text changed, so the page was left as it is. The secret is saved — insert its reference from the drawer.");
+        }
+      });
+    },
+    [toast],
+  );
+
+  const reloadBundle = useCallback(async () => {
+    if (!draft) return;
+    await flush();
+    try {
+      const b = await backend.getPage(draft.id);
+      setBundle(b);
+      void refreshPages();
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [draft, flush, refreshPages, toast]);
+
+  const insert = useCallback(
+    (text: string) => {
+      setPreview(false);
+      requestAnimationFrame(() => editor.current?.insert(text));
+    },
+    [],
+  );
+
+  const attachFiles = useCallback(
+    async (files: File[]) => {
+      if (!draft) return;
+      for (const f of files) {
+        try {
+          const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().replace(/[:.]/g, "-")}.${(f.type.split("/")[1] || "bin").replace("jpeg", "jpg")}`;
+          const a = await backend.addAttachmentBytes(draft.id, name, await fileToBase64(f));
+          insert(a.mime_type.startsWith("image/") ? `![${a.filename}](attachment:${a.id})` : `[${a.filename}](attachment:${a.id})`);
+        } catch (e) {
+          toast(errorText(e));
+        }
+      }
+      void reloadBundle();
+    },
+    [draft, insert, reloadBundle, toast],
+  );
+
+  const attachFromDisk = useCallback(async () => {
+    if (!draft) return;
+    const picked = await open({ multiple: false, directory: false });
+    if (typeof picked !== "string") return;
+    try {
+      const a = await backend.addAttachmentFile(draft.id, picked);
+      insert(a.mime_type.startsWith("image/") ? `![${a.filename}](attachment:${a.id})` : `[${a.filename}](attachment:${a.id})`);
+      void reloadBundle();
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [draft, insert, reloadBundle, toast]);
+
+  const saveAttachmentAs = useCallback(
+    async (id: string) => {
+      const info = bundle?.attachments.find((a) => a.id === id);
+      const dest = await save({ defaultPath: info?.filename ?? "attachment" });
+      if (!dest) return;
+      backend
+        .exportAttachment(id, dest)
+        .then(() => toast("Attachment saved."))
+        .catch((e) => toast(errorText(e)));
+    },
+    [bundle, toast],
+  );
+
+  const updateUi = useCallback((u: UiState) => {
+    setUi(u);
+    backend.setUiState(u).catch(() => {});
+  }, []);
+
+  // ---------------------------------------------------------------- keyboard
+
+  useEffect(() => {
+    if (!vault) return;
+    const onKey = (e: KeyboardEvent) => {
+      // Alt+Left / Alt+Right = Back / Forward. On macOS ⌥← → move by word while typing, so
+      // there they only apply outside text fields (use ⌘[ / ⌘] while editing).
+      if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        const t = e.target as HTMLElement | null;
+        const typing = !!t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT");
+        if (!isMac || !typing) {
+          e.preventDefault();
+          void (e.key === "ArrowLeft" ? goBack() : goForward());
+        }
+        return;
+      }
+      if (!hasMod(e)) return;
+      const k = e.key.toLowerCase();
+      // ⌃⌘J (macOS) / Ctrl+Alt+J: new page named for today.
+      if (e.code === "KeyJ" && (isMac ? e.ctrlKey && e.metaKey : e.ctrlKey && e.altKey)) {
+        e.preventDefault();
+        newDatePage();
+      } else if (k === "h" && e.shiftKey) {
+        e.preventDefault();
+        goHome();
+      } else if (k === "w" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        const id = draftRef.current?.id;
+        if (id) void closeTab(id);
+      } else if (k === "k") {
+        e.preventDefault();
+        setSwitcher(true);
+      } else if (k === "s") {
+        e.preventDefault();
+        void flush();
+      } else if (k === "n" && !e.shiftKey) {
+        e.preventDefault();
+        void newPage();
+      } else if (k === "e") {
+        e.preventDefault();
+        setPreview((p) => !p);
+      } else if (k === "[") {
+        e.preventDefault();
+        void goBack();
+      } else if (k === "]") {
+        e.preventDefault();
+        void goForward();
+      } else if (k === "l" && e.shiftKey) {
+        e.preventDefault();
+        void lock();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [vault, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock]);
+
+  // ---------------------------------------------------------------- render
+
+  if (!vault) return <LockScreen preselect={lastPath} onUnlocked={(v, s) => void onUnlocked(v, s)} update={lockUpdate} />;
+
+  const tabs = ui.open_tab_page_ids.map((id) => ({
+    id,
+    title: id === draft?.id ? draft.title || "Untitled" : (titleCache.current[id] ?? "…"),
+    dirty: id === draft?.id && isDirty(draft),
+  }));
+  const links = scanValid ? scan.links : [];
+  const candidates = scanValid ? scan.candidates : [];
+  const secretCount = bundle?.secrets.length ?? 0;
+  const conflictOf = bundle?.page.conflict_of;
+
+  return (
+    <div className={`app${phone ? " phone" : ""}`}>
+      <Toolbar
+        phone={phone}
+        canBack={history.back.length > 0}
+        canForward={history.fwd.length > 0}
+        onBack={() => void goBack()}
+        onForward={() => void goForward()}
+        onHome={goHome}
+        onNewPage={() => void newPage()}
+        onOpen={(id) => void openPage(id)}
+        onSwitcher={() => setSwitcher(true)}
+        sidebar={sidebar}
+        onSidebar={setSidebar}
+        drawerOpen={drawer}
+        onDrawer={() => setDrawer((d) => !d)}
+        secretBadge={secretCount + candidates.length}
+        warnBadge={candidates.length > 0}
+        sync={sync}
+        syncTitle={syncTitle}
+        onSync={() => void doSync(false).catch(() => {})}
+        onSettings={() => setSettings(true)}
+        onLock={() => void lock()}
+      />
+      <TabBar
+        tabs={tabs}
+        active={ui.active_tab_page_id}
+        onSelect={(id) => void openPage(id)}
+        onClose={(id) => void closeTab(id)}
+        onNew={() => void newPage()}
+      />
+      <div className="main">
+        {sidebar && (
+          <Sidebar
+            mode={sidebar}
+            pages={pages}
+            backlinks={bundle?.backlinks ?? []}
+            active={draft?.id ?? null}
+            defaultId={vault.default_page_id}
+            onOpen={(id) => {
+              if (phone) setSidebar(null); // full-screen drawer on phones: close after picking
+              void openPage(id);
+            }}
+            onMode={setSidebar}
+            onClose={phone ? () => setSidebar(null) : undefined}
+          />
+        )}
+        <section className="content">
+          {draft ? (
+            <>
+              <div className="page-head">
+                <input
+                  className="page-title"
+                  value={draft.title}
+                  onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                  aria-label="Page name"
+                />
+                <button
+                  className={`subtle ${preview ? "active" : ""}`}
+                  onClick={() => setPreview((p) => !p)}
+                  title={`Show the page as rendered Markdown (${modKey}E)`}
+                  aria-pressed={preview}
+                >
+                  Preview
+                </button>
+                {!compactHead && (
+                  <>
+                    <button onClick={() => void tidyPage()} title="Tidy: clean bullets, tables, JSON and long logs (offline, undoable)">
+                      ✨ Tidy
+                    </button>
+                    <button onClick={() => setTableDialog(true)} title="Insert Table">
+                      ▦ Table
+                    </button>
+                    <button onClick={() => insert(logDumpSnippet(editor.current?.selection() ?? ""))} title="Insert a collapsible Log / Text Dump block">
+                      ▤ Log Dump
+                    </button>
+                  </>
+                )}
+                <button onClick={() => setShowProps((s) => !s)} title="Aliases & categories" className={showProps ? "active" : ""}>
+                  ⋯
+                </button>
+              </div>
+              {showProps && (
+                <div className="page-props">
+                  {compactHead && (
+                    <div className="row page-tools">
+                      <button onClick={() => void tidyPage()}>✨ Tidy</button>
+                      <button onClick={() => setTableDialog(true)}>▦ Table</button>
+                      <button onClick={() => insert(logDumpSnippet(editor.current?.selection() ?? ""))}>▤ Log Dump</button>
+                    </div>
+                  )}
+                  <label>
+                    Aliases (comma separated — also become links)
+                    <input value={draft.aliases} onChange={(e) => setDraft({ ...draft, aliases: e.target.value })} />
+                  </label>
+                  <label>
+                    Categories
+                    <input value={draft.categories} onChange={(e) => setDraft({ ...draft, categories: e.target.value })} />
+                  </label>
+                  <div className="autolink-opts">
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={!bundle?.page.no_autolink}
+                        onChange={(e) => void setPageAutolink(draft.id, e.target.checked)}
+                      />
+                      Auto-link this page’s title
+                    </label>
+                    <span className="muted small">
+                      Off: “{draft.title}” is never linked automatically in other pages, but [[{draft.title}]] still works.
+                    </span>
+                    {(bundle?.page.unlinked_words.length ?? 0) > 0 && (
+                      <div className="chips" aria-label="Unlinked on this page">
+                        <span className="muted small">Unlinked on this page:</span>
+                        {bundle?.page.unlinked_words.map((w) => (
+                          <span className="chip" key={w}>
+                            {w}
+                            <button aria-label={`Auto-link “${w}” again`} title="Auto-link again" onClick={() => void relinkWord(w)}>
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {(bundle?.page.dismissed_secrets.length ?? 0) > 0 && (
+                      <div className="muted small">
+                        {bundle?.page.dismissed_secrets.length} value(s) dismissed as “not a secret” on this page.{" "}
+                        <button
+                          className="subtle"
+                          onClick={() =>
+                            void backend
+                              .clearDismissedSecrets(draft.id)
+                              .then(applyPage)
+                              .catch((e) => toast(errorText(e)))
+                          }
+                        >
+                          Reset dismissed secrets
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="row">
+                    {draft.id === vault.default_page_id ? (
+                      <button disabled title="This is the Home page">
+                        Home Page
+                      </button>
+                    ) : (
+                      <button onClick={() => void setHome()} title="Make this page the Home page">
+                        Set as Home
+                      </button>
+                    )}
+                    <button
+                      className="danger"
+                      onClick={() => void deletePage()}
+                      disabled={pages.length <= 1}
+                      title={pages.length <= 1 ? "A vault needs at least one page" : "Delete this page"}
+                    >
+                      Delete Page
+                    </button>
+                    <span className="muted small">
+                      Paste is plain text · {modKey}⇧V pastes HTML as Markdown · Click a link to open it in a new tab · {modKey}-click opens it in this tab · {altKey}-click edits the link
+                    </span>
+                  </div>
+                </div>
+              )}
+              {conflictOf && (
+                <div className="banner info">
+                  This is a conflict copy made by sync.{" "}
+                  <button onClick={() => void openPage(conflictOf)}>Open the original</button> — merge what you need, then delete this page.
+                </div>
+              )}
+              {candidates.length > 0 && (
+                <div className="banner warn">
+                  Detected {candidates.length} secret{candidates.length === 1 ? "" : "s"} —{" "}
+                  <button className="primary" onClick={() => void extractAll()} disabled={busy}>
+                    Move to Secrets
+                  </button>{" "}
+                  <button
+                    onClick={() => {
+                      setDrawer(true);
+                      setReviewTick((n) => n + 1);
+                    }}
+                  >
+                    Review…
+                  </button>
+                </div>
+              )}
+              <div className="panes">
+                {!preview && (
+                  <Editor
+                    ref={editor}
+                    value={draft.body}
+                    onChange={(body) => setDraft((d) => (d ? { ...d, body } : d))}
+                    links={links}
+                    candidates={candidates}
+                    onOpenLink={(l, newTab) => (l.page_id ? void openPage(l.page_id, { newTab }) : void openByName(l.target, newTab))}
+                    onOpenSecret={openSecret}
+                    onOpenUrl={(url) => backend.openUrl(url).catch((err) => toast(String(err)))}
+                    onPasteFiles={(f) => void attachFiles(f)}
+                    onError={toast}
+                    pageTitle={(id) => titleCache.current[id]}
+                    onUnlinkWord={(w) => void unlinkWord(w)}
+                    onNeverAutolink={(id) => void neverAutolink(id)}
+                    onNeverAutolinkWord={(w) => void neverAutolinkWord(w)}
+                    onMakeLink={(title, start, end, open) => void makeLink(title, start, end, open)}
+                    onMoveSelection={(sel) => pickSelection(sel)}
+                    onNotSecret={(c) => void dismissCandidate(c)}
+                    onMoveCandidate={moveCandidate}
+                    jump={jump}
+                    onJumpDone={jumpDone}
+                  />
+                )}
+                {preview && (
+                  <PageView
+                    body={scanValid ? draft.body : (bundle?.page.body_md ?? draft.body)}
+                    links={scanValid ? scan.links : (bundle?.links ?? [])}
+                    onWiki={(id, newTab) => void openPage(id, { newTab })}
+                    onNewPage={(name, newTab) => void openByName(name, newTab)}
+                    onSecret={openSecret}
+                    onAttachment={(id) => void saveAttachmentAs(id)}
+                    onError={toast}
+                  />
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="empty muted">No page open. Press {modKey}K to find one or ＋ to create one.</div>
+          )}
+        </section>
+        {draft && bundle && (
+          <SecretsDrawer
+            pageId={draft.id}
+            open={drawer}
+            newDraft={secretDrafts[draft.id]}
+            onNewDraftChange={(d) =>
+              setSecretDrafts((m) => {
+                const next = { ...m };
+                if (d) next[draft.id] = d;
+                else delete next[draft.id];
+                return next;
+              })
+            }
+            secrets={bundle.secrets}
+            candidates={candidates}
+            attachments={bundle.attachments}
+            highlight={highlightSecret}
+            busy={busy}
+            onExtractAll={() => void extractAll()}
+            body={draft.body}
+            review={reviewTick}
+            reviewCandidate={reviewCandidate}
+            onReviewCandidateHandled={reviewCandidateHandled}
+            selection={moveSelection}
+            onSelectionHandled={() => setMoveSelection(null)}
+            onReviewHandled={() => setReviewTick(0)}
+            onExtractOne={extractOne}
+            onDismiss={(c) => void dismissCandidate(c)}
+            onPickSelection={() => pickSelection()}
+            onReplaceInEditor={replaceInEditor}
+            onOpenUrl={(url) => backend.openUrl(url).catch((err) => toast(String(err)))}
+            onChanged={() => void reloadBundle()}
+            onInsert={insert}
+            onAttach={() => void attachFromDisk()}
+            toast={toast}
+            onClose={() => setDrawer(false)}
+            onJump={jumpToRange}
+          />
+        )}
+      </div>
+      {switcher && (
+        <QuickSwitcher
+          pages={pages}
+          recent={recent}
+          onOpen={(id) => void openPage(id)}
+          onCreate={(name) => void openByName(name)}
+          onClose={() => setSwitcher(false)}
+        />
+      )}
+      {settings && (
+        <SettingsModal
+          vault={vault}
+          ui={ui}
+          activePageId={draft?.id ?? null}
+          lastSync={lastSync}
+          onUi={updateUi}
+          onVault={(v) => {
+            setVault(v);
+            setSync(v.has_sync ? "idle" : "off");
+            setSyncTitle(v.has_sync ? "Sync now" : "Sync is not set up (Settings → Sync)");
+          }}
+          onSyncNow={() => doSync(false)}
+          linkSettings={linkSettings}
+          onLinkSettings={(ls) => {
+            setLinkSettings(ls);
+            setRescan((n) => n + 1);
+          }}
+          onImported={(summary) => void afterImport(summary)}
+          onClose={() => setSettings(false)}
+        />
+      )}
+      {tableDialog && (
+        <InsertTableDialog
+          onInsert={(r, c) => {
+            setTableDialog(false);
+            insert(tableSnippet(r, c));
+          }}
+          onClose={() => setTableDialog(false)}
+        />
+      )}
+      {toastMsg && (
+        <div className="toast" role="status" onClick={() => setToastMsg(null)}>
+          {toastMsg}
+        </div>
+      )}
+    </div>
+  );
+}

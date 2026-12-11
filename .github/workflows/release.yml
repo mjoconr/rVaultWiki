@@ -1,0 +1,303 @@
+name: Release
+
+# Push a tag like v0.2.0 (after bumping the version, see README) or run the
+# workflow by hand. It builds a GitHub Release containing:
+#   * desktop installers for macOS (Apple Silicon + Intel), Windows and Linux
+#   * latest.json + signatures for the in-app auto-updater
+#   * standalone rvaultwiki-import binaries + SHA256SUMS.txt
+# The sync server is released separately from https://github.com/mjoconr/rVaultSync.
+# The release stays a draft while the jobs upload, and the final "publish" job
+# publishes it once every asset (incl. SHA256SUMS.txt) is attached, so
+# releases/latest/download/latest.json only ever
+# see a complete release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  # Updater signing (see README "Auto-update signing key"). Optional: without
+  # it the installers are still built, just without updater artifacts.
+  TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+  HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+
+jobs:
+  # Create (or reuse) one draft release up front so the parallel matrix jobs
+  # below all upload into the same release instead of racing to create it.
+  create-release:
+    name: Create draft release
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          find_id() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id" | head -n1
+          }
+          id="$(find_id)"
+          if [ -z "$id" ]; then
+            # Take the id straight from the create response: the release list
+            # API can lag a few seconds behind a brand-new draft.
+            id="$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="rVaultWiki $RELEASE_TAG" -F draft=true -F prerelease=false \
+              -f body="See the assets below to download rVaultWiki for your platform. Existing installs will offer this update automatically." \
+              --jq .id)"
+          fi
+          [ -n "$id" ] || { echo "could not create release $RELEASE_TAG" >&2; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    name: Desktop app (${{ matrix.name }})
+    needs: create-release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+            args: --target aarch64-apple-darwin
+            rust_targets: aarch64-apple-darwin
+          - name: macOS (Intel)
+            os: macos-latest
+            args: --target x86_64-apple-darwin
+            rust_targets: x86_64-apple-darwin
+          - name: Linux
+            os: ubuntu-22.04
+            args: ""
+            rust_targets: ""
+          - name: Windows
+            os: windows-latest
+            args: ""
+            rust_targets: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libsoup-3.0-dev \
+            libayatana-appindicator3-dev libssl-dev libxdo-dev libdbus-1-dev pkg-config patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/rvaultwiki-app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: apps/rvaultwiki-app
+        run: npm ci
+
+      # createUpdaterArtifacts needs the signing key. If the secret is not
+      # configured yet, still ship plain installers instead of failing.
+      - name: Disable updater artifacts (no signing key configured)
+        if: env.HAS_SIGNING_KEY != 'true'
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "apps/rvaultwiki-app/src-tauri/tauri.conf.json";
+            const c = JSON.parse(fs.readFileSync(p, "utf8"));
+            c.bundle.createUpdaterArtifacts = false;
+            fs.writeFileSync(p, JSON.stringify(c, null, 2));
+          '
+          echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set - building without auto-update artifacts."
+
+      # macOS code signing + notarization (Developer ID Application certificate
+      # and an App Store Connect API key, stored as repository secrets).
+      # Tauri imports APPLE_CERTIFICATE into a temporary keychain by itself.
+      # The API key is written to a file because Tauri reads it via
+      # APPLE_API_KEY_PATH. Skipped (unsigned build) if the secrets are absent.
+      - name: Prepare Apple notarization API key
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -n "$APPLE_API_KEY_P8" ]; then
+            KEY_PATH="${RUNNER_TEMP}/AuthKey.p8"
+            printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_PATH"
+            chmod 600 "$KEY_PATH"
+            echo "APPLE_API_KEY_PATH=${KEY_PATH}" >> "$GITHUB_ENV"
+          else
+            echo "::warning::APPLE_API_KEY_P8 is not set - macOS build will not be notarized."
+          fi
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # macOS signing & notarization (ignored on Linux/Windows).
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        with:
+          projectPath: apps/rvaultwiki-app
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          includeUpdaterJson: ${{ env.HAS_SIGNING_KEY == 'true' }}
+          args: ${{ matrix.args }}
+
+      - name: Clean up Apple notarization API key
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/AuthKey.p8"
+
+  # Standalone command-line binaries (no GUI libraries needed).
+  cli:
+    name: CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            label: linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            label: macos-aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            label: macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            label: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }} -p rvaultwiki-import
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-cli
+          ext=""
+          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
+          # Plain binaries…
+          for bin in rvaultwiki-import; do
+            cp "target/${{ matrix.target }}/release/${bin}${ext}" "dist-cli/${bin}-${{ matrix.label }}${ext}"
+          done
+          # …and a friendly archive with README + LICENSE.
+          out="rvaultwiki-tools-${{ env.RELEASE_TAG }}-${{ matrix.label }}"
+          mkdir "$out"
+          for bin in rvaultwiki-import; do
+            cp "target/${{ matrix.target }}/release/${bin}${ext}" "$out/"
+          done
+          cp LICENSE README.md "$out/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a "dist-cli/$out.zip" "$out" > /dev/null
+          else
+            tar czf "dist-cli/$out.tar.gz" "$out"
+          fi
+          ls -l dist-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.label }}
+          path: dist-cli/*
+          if-no-files-found: error
+
+  # Gather every CLI/server file, write SHA256SUMS.txt and attach all of it to
+  # the draft release (after the desktop job has created it).
+  publish-cli:
+    name: Attach CLI binaries + SHA256SUMS.txt
+    needs: [desktop, cli]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          path: dist-cli
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist-cli
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" dist-cli/* --clobber --repo "$GITHUB_REPOSITORY"
+
+  # Publish the draft once all desktop installers, latest.json and CLI files
+  # are attached.
+  publish:
+    name: Publish release
+    needs: [desktop, publish-cli]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Write Downloads table into the release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+          VER="${TAG#v}"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          notes="$(mktemp)"
+          {
+            echo "## Downloads"
+            echo
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| **Windows (x64)** | [rVaultWiki_${VER}_x64-setup.exe](${BASE}/rVaultWiki_${VER}_x64-setup.exe) (recommended) · [rVaultWiki_${VER}_x64_en-US.msi](${BASE}/rVaultWiki_${VER}_x64_en-US.msi) |"
+            echo "| **macOS (Apple Silicon — M1/M2/M3/M4)** | [rVaultWiki_${VER}_aarch64.dmg](${BASE}/rVaultWiki_${VER}_aarch64.dmg) |"
+            echo "| **macOS (Intel)** | [rVaultWiki_${VER}_x64.dmg](${BASE}/rVaultWiki_${VER}_x64.dmg) |"
+            echo "| **Linux Desktop (x86_64)** | [AppImage](${BASE}/rVaultWiki_${VER}_amd64.AppImage) · [.deb](${BASE}/rVaultWiki_${VER}_amd64.deb) · [.rpm](${BASE}/rVaultWiki-${VER}-1.x86_64.rpm) |"
+            echo "| **Sync Server** | [rVaultSync](https://github.com/mjoconr/rVaultSync) (shared \`rvault-sync-server\` for rContact, rVaultWiki and future apps) |"
+            echo "| **CLI Bundles** | [rvaultwiki-import-linux-x86_64](${BASE}/rvaultwiki-import-linux-x86_64) · see the full **Assets** list below for the macOS/Windows importer tools |"
+            echo
+            echo "> **Note:** macOS installers are signed and notarized by Apple. Windows installers are currently unsigned, so Windows SmartScreen will show a first-run warning. In-app auto-updates are cryptographically verified via the release signing key."
+            echo
+            echo "### Highlights"
+            echo
+            echo "- **Encrypted wiki vaults:** every page, attachment and secret is end-to-end encrypted (Argon2id + XChaCha20-Poly1305)."
+            echo "- **Wiki auto-linking + instant search:** page titles and aliases link themselves; remembered tabs per vault."
+            echo "- **Per-page Secrets drawer:** pasted API keys, tokens, passwords and private keys are detected and moved out of the page text."
+            echo "- **VoodooPad 5 \`.vpdoc\` import:** bring years of existing pages across (RTFD, plain text, Markdown, PDF, aliases)."
+            echo "- **Zero-knowledge self-hosted sync:** optional [rVaultSync](https://github.com/mjoconr/rVaultSync) server (\`rvault-sync-server\`) you host yourself; it only ever stores encrypted data."
+            echo "- **Desktop auto-updater:** installed apps offer new releases automatically, verified with the release signing key."
+          } > "$notes"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url,isDraft,assets \
+            --jq '.url, .isDraft, (.assets[].name)'

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "rVaultWiki",
+  "version": "0.1.0",
+  "identifier": "io.github.mjoconr.rvaultwiki",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "rVaultWiki",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 720,
+        "minHeight": 480
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'self'; form-action 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Productivity",
+    "shortDescription": "Encrypted, syncing personal wiki",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "iOS": {
+      "developmentTeam": "D4M4UVCKA6",
+      "minimumSystemVersion": "15.0"
+    },
+    "createUpdaterArtifacts": true,
+    "longDescription": "rVaultWiki is an encrypted, syncing VoodooPad-style personal wiki for macOS, Linux and iPhone, with automatic page links, a secrets drawer that keeps API keys and passwords out of page text, and a VoodooPad 5 importer."
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhFMjhDRkRENDFFMTA0N0UKUldSK0JPRkIzYzhvam9FL29BVFVJb2hxQW9hTHBSK2dHTGlnQWJHamlLZU1KdGpHNFAwcHExbjIK",
+      "endpoints": [
+        "https://github.com/mjoconr/rVaultWiki/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

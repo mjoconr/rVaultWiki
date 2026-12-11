@@ -1,0 +1,170 @@
+// Typed wrappers around the Tauri commands in src-tauri/src/lib.rs.
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AttachmentInfo,
+  ImportOutcome,
+  LinkSettings,
+  InspectReport,
+  LinkSpan,
+  Page,
+  PageBundle,
+  PageRef,
+  PageUpdate,
+  PairingPreview,
+  PairingView,
+  PlatformInfo,
+  QuickUnlockStatus,
+  SearchHit,
+  SecretCandidate,
+  SecretKind,
+  SecretMeta,
+  SelectionSuggestion,
+  SecretView,
+  SyncConfigView,
+  SyncReport,
+  UiState,
+  UpdateProgress,
+  UpdateStatus,
+  Uuid,
+  VaultFile,
+  VaultInfo,
+} from "./types";
+
+/** Turn a rejected `invoke` into a readable message. */
+export function errorText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
+  }
+}
+
+export const backend = {
+  // vaults
+  listVaults: () => invoke<VaultFile[]>("list_vaults"),
+  createVault: (name: string, password: string) => invoke<VaultInfo>("create_vault", { name, password }),
+  openVault: (path: string, password: string) => invoke<VaultInfo>("open_vault", { path, password }),
+  lockVault: () => invoke<void>("lock_vault"),
+  touchActivity: () => invoke<void>("touch_activity"),
+  vaultInfo: () => invoke<VaultInfo | null>("vault_info"),
+  renameVault: (name: string) => invoke<VaultInfo>("rename_vault", { name }),
+  changePassword: (oldPassword: string, newPassword: string) =>
+    invoke<void>("change_password", { oldPassword, newPassword }),
+  exportVaultBackup: (destPath: string) => invoke<void>("export_vault_backup", { destPath }),
+
+  // pages
+  listPages: () => invoke<PageRef[]>("list_pages"),
+  recentPages: (limit?: number) => invoke<PageRef[]>("recent_pages", { limit }),
+  getPage: (id: Uuid) => invoke<PageBundle>("get_page", { id }),
+  openPageByName: (name: string, create: boolean) => invoke<Uuid | null>("open_page_by_name", { name, create }),
+  createPage: (name: string, bodyMd?: string) => invoke<Page>("create_page", { name, bodyMd }),
+  savePage: (update: PageUpdate) => invoke<PageBundle>("save_page", { update }),
+  deletePage: (id: Uuid) => invoke<VaultInfo>("delete_page", { id }),
+  setDefaultPage: (id: Uuid) => invoke<VaultInfo>("set_default_page", { id }),
+  findLinks: (text: string, pageId: Uuid | null) => invoke<LinkSpan[]>("find_links", { text, pageId }),
+  detectSecretsInText: (text: string, pageId: Uuid | null) =>
+    invoke<SecretCandidate[]>("detect_secrets_in_text", { text, pageId }),
+  suggestSecretFromSelection: (text: string) => invoke<SelectionSuggestion>("suggest_secret_from_selection", { text }),
+  setPageNoAutolink: (id: Uuid, noAutolink: boolean) => invoke<Page>("set_page_no_autolink", { id, noAutolink }),
+  unlinkWordOnPage: (pageId: Uuid, word: string) => invoke<Page>("unlink_word_on_page", { pageId, word }),
+  getLinkSettings: () => invoke<LinkSettings>("get_link_settings"),
+  setAutolinkCamelcase: (on: boolean) => invoke<LinkSettings>("set_autolink_camelcase", { on }),
+  setAutolinkWordIgnored: (word: string, ignore: boolean) => invoke<LinkSettings>("set_autolink_word_ignored", { word, ignore }),
+  relinkWordOnPage: (pageId: Uuid, word: string) => invoke<Page>("relink_word_on_page", { pageId, word }),
+  dismissSecret: (pageId: Uuid, fingerprint: string) => invoke<Page>("dismiss_secret", { pageId, fingerprint }),
+  undismissSecret: (pageId: Uuid, fingerprint: string) => invoke<Page>("undismiss_secret", { pageId, fingerprint }),
+  clearDismissedSecrets: (pageId: Uuid) => invoke<Page>("clear_dismissed_secrets", { pageId }),
+  search: (query: string, limit?: number) => invoke<SearchHit[]>("search", { query, limit }),
+
+  // secrets
+  listSecrets: (pageId: Uuid) => invoke<SecretView[]>("list_secrets", { pageId }),
+  revealSecret: (id: Uuid) => invoke<string>("reveal_secret", { id }),
+  addSecret: (pageId: Uuid, label: string, kind: SecretKind, value: string, notes: string, username: string, url: string) =>
+    invoke<SecretView>("add_secret", { pageId, label, kind, value, notes, username, url }),
+  updateSecret: (id: Uuid, label: string, kind: SecretKind, value: string | null, notes: string, username: string, url: string) =>
+    invoke<SecretView>("update_secret", { id, label, kind, value, notes, username, url }),
+  deleteSecret: (id: Uuid) => invoke<void>("delete_secret", { id }),
+  extractSecret: (pageId: Uuid, candidate: SecretCandidate, label?: string, meta?: SecretMeta) =>
+    invoke<PageBundle>("extract_secret", { pageId, candidate, label, meta }),
+  extractAllSecrets: (pageId: Uuid) => invoke<PageBundle>("extract_all_secrets", { pageId }),
+  copySecret: (id: Uuid, clearAfterSecs = 30) => invoke<void>("copy_secret", { id, clearAfterSecs }),
+
+  // attachments
+  attachmentDataUrl: (id: Uuid) => invoke<string>("attachment_data_url", { id }),
+  addAttachmentFile: (pageId: Uuid, sourcePath: string) =>
+    invoke<AttachmentInfo>("add_attachment_file", { pageId, sourcePath }),
+  addAttachmentBytes: (pageId: Uuid, filename: string, dataB64: string) =>
+    invoke<AttachmentInfo>("add_attachment_bytes", { pageId, filename, dataB64 }),
+  exportAttachment: (id: Uuid, destPath: string) => invoke<void>("export_attachment", { id, destPath }),
+  deleteAttachment: (id: Uuid) => invoke<void>("delete_attachment", { id }),
+
+  // UI state
+  tidyText: (text: string) => invoke<string>("tidy_text", { text }),
+  getUiState: () => invoke<UiState>("get_ui_state"),
+  setUiState: (ui: UiState) => invoke<void>("set_ui_state", { ui }),
+
+  // quick unlock
+  quickUnlockStatus: (path?: string) => invoke<QuickUnlockStatus>("quick_unlock_status", { path }),
+  setQuickUnlock: (enabled: boolean, password?: string) => invoke<void>("set_quick_unlock", { enabled, password }),
+  quickUnlockVault: (path: string) => invoke<VaultInfo>("quick_unlock_vault", { path }),
+  /** Set (pin given, needs the master password) or remove (pin null) the app PIN of the open vault. */
+  setUnlockPin: (password: string | null, pin: string | null) => invoke<void>("set_unlock_pin", { password, pin }),
+  pinUnlockVault: (path: string, pin: string) => invoke<VaultInfo>("pin_unlock_vault", { path, pin }),
+
+  // import
+  inspectVpdoc: (sourcePath: string) => invoke<InspectReport>("inspect_vpdoc", { sourcePath }),
+  importVpdoc: (sourcePath: string, name: string, password: string) =>
+    invoke<ImportOutcome>("import_vpdoc", { sourcePath, name, password }),
+  importVpdocIntoOpen: (sourcePath: string) => invoke<ImportOutcome>("import_vpdoc_into_open", { sourcePath }),
+
+  // sync
+  getSyncConfig: () => invoke<SyncConfigView | null>("get_sync_config"),
+  setSyncConfig: (serverUrl: string, token: string) => invoke<void>("set_sync_config", { serverUrl, token }),
+  clearSyncConfig: () => invoke<void>("clear_sync_config"),
+  syncNow: () => invoke<SyncReport>("sync_now"),
+  joinVault: (serverUrl: string, token: string, vaultId: string, password: string, name: string) =>
+    invoke<VaultInfo>("join_vault", { serverUrl, token, vaultId, password, name }),
+
+  // pairing (QR / setup code) — never contains the master password
+  /** QR code + summary for pairing another device (needs sync set up). */
+  pairingInfo: () => invoke<PairingView>("pairing_info"),
+  /** Copy the setup code (auto-cleared from the clipboard after a minute). */
+  copyPairingCode: () => invoke<void>("copy_pairing_code"),
+  /** Validate a scanned / pasted setup code and say what it points to. */
+  previewPairingCode: (code: string) => invoke<PairingPreview>("preview_pairing_code", { code }),
+  /** New device: download the vault named by the code and unlock it. */
+  joinVaultFromCode: (code: string, password: string, name: string) =>
+    invoke<VaultInfo>("join_vault_from_code", { code, password, name }),
+  /** Open vault: take the sync server address + token from a code for this vault. */
+  applyPairingCode: (code: string) => invoke<void>("apply_pairing_code", { code }),
+  /** iPhone/Android: open the camera and resolve with the scanned QR text. */
+  scanSetupQr: async (): Promise<string> => {
+    const scanner = await import("@tauri-apps/plugin-barcode-scanner");
+    let perm = await scanner.checkPermissions();
+    if (perm !== "granted") perm = await scanner.requestPermissions();
+    if (perm !== "granted") {
+      throw "Camera access is off. Allow it in iPhone Settings → rVaultWiki → Camera, or paste the setup code instead.";
+    }
+    const r = await scanner.scan({ windowed: true, formats: [scanner.Format.QRCode], cameraDirection: "back" });
+    return r.content;
+  },
+  /** Close the camera view if a scan is running. */
+  cancelScan: async (): Promise<void> => {
+    const scanner = await import("@tauri-apps/plugin-barcode-scanner");
+    await scanner.cancel();
+  },
+
+  // misc
+  openUrl: (url: string) => invoke<void>("open_url", { url }),
+  platformInfo: () => invoke<PlatformInfo>("platform_info"),
+  appVersion: () => invoke<string>("app_version"),
+  checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  /** Listen for download / install progress while `installUpdate` runs. */
+  onUpdateProgress: async (cb: (p: UpdateProgress) => void): Promise<() => void> => {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<UpdateProgress>("update-progress", (e) => cb(e.payload));
+  },
+};

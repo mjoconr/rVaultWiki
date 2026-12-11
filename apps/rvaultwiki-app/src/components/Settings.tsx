@@ -1,0 +1,589 @@
+import { useEffect, useState } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { backend, errorText } from "../api";
+import type { ImportSummary, LinkSettings, InspectReport, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UpdateStatus, VaultInfo } from "../types";
+import { Modal } from "./Modal";
+import { InspectTable, ImportSummaryText } from "./InspectTable";
+import { deviceAuthName, pickVpdoc } from "./LockScreen";
+import { ConnectVaultDialog, PairDeviceDialog } from "./Pairing";
+import { useIsMobileApp } from "../hooks";
+
+type Tab = "general" | "sync" | "security" | "backup" | "about";
+
+interface Props {
+  vault: VaultInfo;
+  ui: UiState;
+  activePageId: string | null;
+  initialTab?: Tab;
+  lastSync: SyncReport | null;
+  onUi: (ui: UiState) => void;
+  onVault: (v: VaultInfo) => void;
+  onSyncNow: () => Promise<void>;
+  linkSettings: LinkSettings;
+  onLinkSettings: (ls: LinkSettings) => void;
+  onImported: (s: ImportSummary) => void;
+  onClose: () => void;
+}
+
+export function SettingsModal(p: Props) {
+  const [tab, setTab] = useState<Tab>(p.initialTab ?? "general");
+  return (
+    <Modal title="Settings & Sync" onClose={p.onClose} wide>
+      <div className="seg">
+        {(
+          [
+            ["general", "General"],
+            ["sync", "Sync"],
+            ["security", "Security"],
+            ["backup", "Backup & Import"],
+            ["about", "About"],
+          ] as [Tab, string][]
+        ).map(([k, label]) => (
+          <button key={k} className={tab === k ? "active" : ""} onClick={() => setTab(k)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {tab === "general" && <General {...p} />}
+      {tab === "sync" && <Sync {...p} />}
+      {tab === "security" && <Security {...p} />}
+      {tab === "backup" && <Backup {...p} />}
+      {tab === "about" && <About />}
+    </Modal>
+  );
+}
+
+function Msg({ ok, err }: { ok: string; err: string }) {
+  return (
+    <>
+      {ok && <p className="ok">{ok}</p>}
+      {err && <p className="error">{err}</p>}
+    </>
+  );
+}
+
+function General(p: Props) {
+  const [name, setName] = useState(p.vault.name);
+  const [minutes, setMinutes] = useState(p.ui.auto_lock_minutes);
+  const [ok, setOk] = useState("");
+  const [err, setErr] = useState("");
+  const run = async (f: () => Promise<void>, msg: string) => {
+    setOk("");
+    setErr("");
+    try {
+      await f();
+      setOk(msg);
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+  return (
+    <div className="settings-pane">
+      <label>
+        Vault name
+        <span className="row">
+          <input value={name} onChange={(e) => setName(e.target.value)} />
+          <button onClick={() => void run(async () => p.onVault(await backend.renameVault(name)), "Vault renamed.")}>Rename</button>
+        </span>
+      </label>
+      <label>
+        Lock automatically after (minutes idle)
+        <span className="row">
+          <input type="number" min={1} max={240} value={minutes} onChange={(e) => setMinutes(Number(e.target.value))} />
+          <button
+            onClick={() =>
+              void run(async () => p.onUi({ ...p.ui, auto_lock_minutes: Math.max(1, Math.min(240, Math.round(minutes || 10))) }), "Saved.")
+            }
+          >
+            Save
+          </button>
+        </span>
+      </label>
+      {p.activePageId && (
+        <button
+          onClick={() => void run(async () => p.onVault(await backend.setDefaultPage(p.activePageId!)), "This page is now the home page.")}
+          disabled={p.activePageId === p.vault.default_page_id}
+        >
+          ⌂ Make current page the home page
+        </button>
+      )}
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={p.linkSettings.autolink_camelcase}
+          onChange={(e) => {
+            const on = e.target.checked;
+            void run(async () => p.onLinkSettings(await backend.setAutolinkCamelcase(on)), on ? "CamelCase words are linked." : "CamelCase linking is off.");
+          }}
+        />{" "}
+        Auto-link CamelCase words (WikiWords)
+      </label>
+      <p className="muted small">
+        Words like <code>MyNewPage</code> become links as you type, even before that page exists (dashed underline). Click one to create and open the page.
+      </p>
+      {p.linkSettings.ignored_autolink_words.length > 0 && (
+        <div className="chips" aria-label="Never auto-linked words">
+          <span className="muted small">Never auto-linked:</span>
+          {p.linkSettings.ignored_autolink_words.map((w) => (
+            <span className="chip" key={w}>
+              {w}
+              <button
+                aria-label={`Auto-link “${w}” again`}
+                title="Auto-link again"
+                onClick={() => void run(async () => p.onLinkSettings(await backend.setAutolinkWordIgnored(w, false)), `“${w}” can auto-link again.`)}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <p className="muted small">
+        {p.vault.stats.pages} pages · {p.vault.stats.secrets} secrets · {p.vault.stats.attachments} attachments
+      </p>
+      <Msg ok={ok} err={err} />
+    </div>
+  );
+}
+
+function Sync(p: Props) {
+  const [cfg, setCfg] = useState<SyncConfigView | null>(null);
+  const [url, setUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [ok, setOk] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [pairing, setPairing] = useState<"pair" | "code" | null>(null);
+  const mobileApp = useIsMobileApp();
+
+  const load = () =>
+    backend
+      .getSyncConfig()
+      .then((c) => {
+        setCfg(c);
+        setUrl(c?.server_url ?? "https://");
+      })
+      .catch((e) => setErr(errorText(e)));
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const saveCfg = async () => {
+    setOk("");
+    setErr("");
+    try {
+      await backend.setSyncConfig(url, token);
+      setToken("");
+      await load();
+      p.onVault({ ...p.vault, has_sync: true });
+      setOk("Sync settings saved.");
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  const syncNow = async () => {
+    setBusy(true);
+    setOk("");
+    setErr("");
+    try {
+      await p.onSyncNow();
+      setOk("Synced.");
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    if (!window.confirm("Stop syncing this vault on this computer? Nothing is deleted on the server.")) return;
+    try {
+      await backend.clearSyncConfig();
+      p.onVault({ ...p.vault, has_sync: false });
+      p.onUi({ ...p.ui, auto_sync: false });
+      await load();
+      setOk("Sync turned off on this computer.");
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  return (
+    <div className="settings-pane">
+      <p className="hint">
+        The sync server only ever sees encrypted data. Run <code>rvault-sync-server</code> (rVaultSync, shared with rContact) on your own
+        server (see README), create a token with <code>rvault-sync-server token create &lt;vault-id&gt;</code>, and paste it here.
+      </p>
+      <label>
+        Vault ID (for the server token and other computers)
+        <span className="row">
+          <input className="mono" readOnly value={p.vault.vault_id} onFocus={(e) => e.target.select()} />
+          <button onClick={() => void navigator.clipboard?.writeText(p.vault.vault_id).then(() => setOk("Vault ID copied."))}>Copy</button>
+        </span>
+      </label>
+      <label>
+        Sync server URL
+        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://sync.example.com" />
+      </label>
+      <label>
+        Sync token {cfg?.has_token && <span className="muted">(saved — leave blank to keep)</span>}
+        <input type="password" className="mono" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" />
+      </label>
+      <div className="row wrap">
+        <button className="primary" onClick={() => void saveCfg()}>
+          Save
+        </button>
+        <button onClick={() => void syncNow()} disabled={!cfg || busy}>
+          {busy ? "Syncing…" : "Sync Now"}
+        </button>
+        {cfg && (
+          <button className="danger" onClick={() => void disconnect()}>
+            Turn off sync
+          </button>
+        )}
+      </div>
+      <label className="check">
+        <input type="checkbox" checked={p.ui.auto_sync} disabled={!cfg} onChange={(e) => p.onUi({ ...p.ui, auto_sync: e.target.checked })} /> Sync
+        automatically (on unlock, after edits and every 2 minutes)
+      </label>
+      {p.lastSync && (
+        <p className="muted small">
+          Last sync: pulled {p.lastSync.pulled}, pushed {p.lastSync.pushed}
+          {p.lastSync.conflict_copies > 0 && `, ${p.lastSync.conflict_copies} conflict copies created`}.
+        </p>
+      )}
+      <h4>{mobileApp ? "Setup code" : "Pair iPhone / Device"}</h4>
+      <p className="hint">
+        {mobileApp
+          ? "Scan or paste a setup code from your computer to update this vault's sync server and token."
+          : "Show a QR code your iPhone scans to download this vault (still encrypted) and keep it in sync. The code holds the server address, vault ID and sync token — never your master password."}
+      </p>
+      <div className="row wrap">
+        {!mobileApp && (
+          <button className="primary" onClick={() => setPairing("pair")} disabled={!cfg}>
+            📱 Pair iPhone / Device (QR)
+          </button>
+        )}
+        <button onClick={() => setPairing("code")}>{mobileApp ? "📷 Scan / Paste Setup Code" : "Paste Setup Code…"}</button>
+      </div>
+      {!cfg && !mobileApp && <p className="muted small">Save the sync server and token first, then pair a device.</p>}
+      <Msg ok={ok} err={err} />
+      {pairing === "pair" && <PairDeviceDialog onClose={() => setPairing(null)} notify={(m) => setOk(m)} />}
+      {pairing === "code" && (
+        <ConnectVaultDialog
+          mode="existing"
+          onClose={() => setPairing(null)}
+          onApplied={() => {
+            setPairing(null);
+            void load();
+            p.onVault({ ...p.vault, has_sync: true });
+            setOk("Sync settings updated from the setup code.");
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function Security(p: Props) {
+  const mobileApp = useIsMobileApp();
+  const [oldPw, setOldPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [newPw2, setNewPw2] = useState("");
+  const [qu, setQu] = useState<QuickUnlockStatus | null>(null);
+  const [quPw, setQuPw] = useState("");
+  const [newPin, setNewPin] = useState("");
+  const [newPin2, setNewPin2] = useState("");
+  const [ok, setOk] = useState("");
+  const [err, setErr] = useState("");
+  const reload = () => backend.quickUnlockStatus().then(setQu).catch(() => setQu(null));
+  useEffect(() => {
+    void reload();
+  }, []);
+  // Mac: "Touch ID" / "Apple Watch" / "Mac Password" come from the system prompt.
+  const macAuth = !mobileApp && !!qu?.biometric;
+  const deviceName = deviceAuthName(qu?.biometric ?? null, mobileApp);
+
+  const run = async (f: () => Promise<void>, msg: string) => {
+    setOk("");
+    setErr("");
+    try {
+      await f();
+      setOk(msg);
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  const change = async () => {
+    setOk("");
+    setErr("");
+    if (newPw.length < 8) return setErr("Please use at least 8 characters.");
+    if (newPw !== newPw2) return setErr("The new passwords don't match.");
+    const hadShortcuts = !!(qu?.enabled || qu?.pin_enabled);
+    try {
+      await backend.changePassword(oldPw, newPw);
+      setOldPw("");
+      setNewPw("");
+      setNewPw2("");
+      await reload();
+      const parts = ["Password changed."];
+      if (hadShortcuts) parts.push(`${deviceName} and PIN unlock were turned off on this device — turn them on again below.`);
+      if (p.vault.has_sync) parts.push("Other devices will need the new password after their next sync.");
+      setOk(parts.join(" "));
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  const setQuick = (enabled: boolean) =>
+    run(async () => {
+      await backend.setQuickUnlock(enabled, enabled ? quPw : undefined);
+      setQuPw("");
+      await reload();
+    }, enabled ? `${deviceName} unlock is on for this vault on this device.` : `${deviceName} unlock is off — the stored key was deleted.`);
+
+  const setPin = (on: boolean) => {
+    if (on) {
+      setOk("");
+      if (!/^\d{4,12}$/.test(newPin)) return setErr("The PIN must be 4–12 digits (6 or more is recommended).");
+      if (newPin !== newPin2) return setErr("The two PINs don't match.");
+    }
+    return run(async () => {
+      await backend.setUnlockPin(on ? quPw : null, on ? newPin : null);
+      setQuPw("");
+      setNewPin("");
+      setNewPin2("");
+      await reload();
+    }, on ? "App PIN is set for this vault on this device." : "App PIN removed.");
+  };
+
+  const heading = mobileApp
+    ? "Face ID & PIN"
+    : macAuth && qu?.biometric !== "Mac Password"
+      ? "Touch ID / Apple Watch & PIN"
+      : "Quick Unlock & PIN";
+
+  return (
+    <div className="settings-pane">
+      <h4>Change master password</h4>
+      <input type="password" placeholder="Current password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} autoComplete="current-password" />
+      <input type="password" placeholder="New password (8+ characters)" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
+      <input type="password" placeholder="Repeat new password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" />
+      <button onClick={() => void change()} disabled={!oldPw || !newPw}>
+        Change Password
+      </button>
+      <h4>{heading}</h4>
+      {qu && !qu.supported && <p className="muted">Not available on this system.</p>}
+      {qu?.supported && (
+        <>
+          <p className="hint">
+            {mobileApp
+              ? `Open this vault without typing the master password. The vault key is kept in this iPhone's Keychain (this device only — never iCloud or backups) and is only released after ${deviceName}. Your master password still works and is needed again after a password change.`
+              : macAuth
+                ? `Open this vault without typing the master password. The vault key is kept in the macOS Keychain and is only released after ${deviceName === "Touch ID / Apple Watch" ? "Touch ID or your Apple Watch (double-click its side button)" : deviceName}, with your Mac login password as the fallback. Your master password still works and is needed again after a password change.`
+                : "Keeps this vault's key in the system keychain so you can unlock without typing the password on this computer. Anyone who can log in to this computer account could open the vault — only turn this on for a device you alone use."}
+          </p>
+          {!(qu.enabled && qu.pin_enabled) && (
+            <label>
+              Master password (to turn unlock shortcuts on)
+              <input type="password" value={quPw} onChange={(e) => setQuPw(e.target.value)} autoComplete="current-password" />
+            </label>
+          )}
+          <div className="security-sub">
+            <strong>{mobileApp || macAuth ? `Unlock with ${deviceName}` : "Quick Unlock"}</strong> — {qu.enabled ? "On" : "Off"}
+          </div>
+          {qu.enabled ? (
+            <button className="danger" onClick={() => void setQuick(false)}>
+              Turn {deviceName} Unlock Off
+            </button>
+          ) : (
+            <button onClick={() => void setQuick(true)} disabled={!quPw}>
+              Turn {deviceName} Unlock On
+            </button>
+          )}
+          <div className="security-sub">
+            <strong>App PIN</strong> — {qu.pin_enabled ? "Set" : "Off"}
+          </div>
+          <p className="hint">An optional 4–12 digit PIN just for rVaultWiki on this device. Five wrong PINs turn it off and the master password is needed.</p>
+          {qu.pin_enabled ? (
+            <button onClick={() => void setPin(false)}>Remove App PIN</button>
+          ) : (
+            <>
+              <span className="row">
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  autoComplete="off"
+                  maxLength={12}
+                  placeholder="New PIN"
+                  aria-label="New PIN"
+                  className="pin-input"
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value.replace(/\D+/g, ""))}
+                />
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  autoComplete="off"
+                  maxLength={12}
+                  placeholder="Repeat PIN"
+                  aria-label="Repeat PIN"
+                  className="pin-input"
+                  value={newPin2}
+                  onChange={(e) => setNewPin2(e.target.value.replace(/\D+/g, ""))}
+                />
+              </span>
+              <button onClick={() => void setPin(true)} disabled={!quPw || newPin.length < 4}>
+                Set App PIN
+              </button>
+            </>
+          )}
+        </>
+      )}
+      <Msg ok={ok} err={err} />
+    </div>
+  );
+}
+
+function Backup(p: Props) {
+  const mobileApp = useIsMobileApp();
+  const [ok, setOk] = useState("");
+  const [err, setErr] = useState("");
+  const [src, setSrc] = useState("");
+  const [report, setReport] = useState<InspectReport | null>(null);
+  const [summary, setSummary] = useState<ImportSummary | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const backup = async () => {
+    setOk("");
+    setErr("");
+    const stamp = new Date().toISOString().slice(0, 10);
+    const dest = await save({ defaultPath: `${p.vault.name.replace(/[^\w-]+/g, "_")}-${stamp}.vault`, filters: [{ name: "rVaultWiki vault", extensions: ["vault"] }] });
+    if (!dest) return;
+    try {
+      await backend.exportVaultBackup(dest);
+      setOk("Encrypted backup saved. It opens with the same master password.");
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  const choose = async () => {
+    setErr("");
+    setSummary(null);
+    const path = await pickVpdoc();
+    if (!path) return;
+    setSrc(path);
+    try {
+      setReport(await backend.inspectVpdoc(path));
+    } catch (e) {
+      setErr(errorText(e));
+      setReport(null);
+    }
+  };
+
+  const doImport = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const out = await backend.importVpdocIntoOpen(src);
+      setSummary(out.summary);
+      p.onVault(out.vault);
+      p.onImported(out.summary);
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (mobileApp) {
+    return (
+      <div className="settings-pane">
+        <p className="hint">
+          Encrypted backups and VoodooPad import are in the desktop app. Changes made here reach your computer through sync, so back up
+          from there.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="settings-pane">
+      <h4>Encrypted backup</h4>
+      <p className="hint">Saves a consistent, still-encrypted copy of this vault file.</p>
+      <button onClick={() => void backup()}>Save Encrypted Backup…</button>
+      <h4>Import VoodooPad document into this vault</h4>
+      <p className="hint">Pages whose names already exist are imported as “Name (2)”. The .vpdoc itself is never changed.</p>
+      <button onClick={() => void choose()}>Choose .vpdoc…</button>
+      {report && <InspectTable report={report} />}
+      {report && !summary && (
+        <button className="primary" onClick={() => void doImport()} disabled={busy}>
+          {busy ? "Importing…" : `Import ${report.pages} pages`}
+        </button>
+      )}
+      {summary && (
+        <p className="ok">
+          <ImportSummaryText s={summary} />
+        </p>
+      )}
+      <Msg ok={ok} err={err} />
+    </div>
+  );
+}
+
+function About() {
+  const mobileApp = useIsMobileApp();
+  const [version, setVersion] = useState("");
+  const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    backend.appVersion().then(setVersion).catch(() => {});
+  }, []);
+  const check = async () => {
+    setErr("");
+    setBusy(true);
+    try {
+      setStatus(await backend.checkForUpdate());
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const install = async () => {
+    setBusy(true);
+    try {
+      await backend.installUpdate();
+    } catch (e) {
+      setErr(errorText(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="settings-pane">
+      <p>
+        <b>rVaultWiki</b> {version && `v${version}`} — encrypted, syncing personal wiki.
+      </p>
+      <p className="muted small">MIT licensed · Copyright © 2026 Michael O'Connor</p>
+      {mobileApp && <p className="hint">Updates for the iPhone app come through TestFlight / the App Store.</p>}
+      <div className="row" hidden={mobileApp}>
+        <button onClick={() => void check()} disabled={busy}>
+          Check for Updates
+        </button>
+        {status?.available && (
+          <button className="primary" onClick={() => void install()} disabled={busy}>
+            Install v{status.version} and restart
+          </button>
+        )}
+      </div>
+      {status && !status.available && <p className="muted">{status.message ?? "You're up to date."}</p>}
+      {err && <p className="error">{err}</p>}
+    </div>
+  );
+}

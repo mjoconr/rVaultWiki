@@ -1,0 +1,26 @@
+[package]
+name = "rvaultwiki-import"
+description = "Import VoodooPad 5 (.vpdoc) documents into encrypted rVaultWiki vaults (in memory, read-only)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rvaultwiki-import"
+path = "src/bin/rvaultwiki-import.rs"
+
+[dependencies]
+rvaultwiki-core.workspace = true
+plist.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

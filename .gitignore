@@ -1,0 +1,28 @@
+# Rust / Node build output
+target/
+node_modules/
+dist/
+apps/rvaultwiki-app/src-tauri/gen/
+
+# NEVER commit real data, vaults or VoodooPad documents
+*.vpdoc
+*.vault
+*.vault-journal
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Env / secrets
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.tsbuildinfo

@@ -1,0 +1,92 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rvaultwiki-core",
+    "crates/rvaultwiki-import",
+    "apps/rvaultwiki-app/src-tauri",
+]
+# `cargo build` / `cargo test` at the root only touch the pure-Rust crates
+# (no WebView system libraries needed). Use `--workspace` to include the app.
+default-members = [
+    "crates/rvaultwiki-core",
+    "crates/rvaultwiki-import",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.89"
+repository = "https://github.com/mjoconr/rVaultWiki"
+
+[workspace.dependencies]
+rvaultwiki-core = { path = "crates/rvaultwiki-core" }
+rvaultwiki-import = { path = "crates/rvaultwiki-import" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+argon2 = { version = "0.5", features = ["zeroize"] }
+chacha20poly1305 = "0.10"
+zeroize = { version = "1", features = ["derive", "serde"] }
+rand = "0.8"
+base64 = "0.22"
+regex = "1"
+sha2 = "0.10"
+url = "2"
+plist = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# The hot third-party crates (regex, SQLite, crypto, JSON) are compiled with
+# optimisations even in dev builds: unoptimised `regex`/`argon2`/ChaCha make
+# `tauri dev` many times slower. Everything else (tauri, webview…) stays default.
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3
+[profile.dev.package.rusqlite]
+opt-level = 3
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.chacha20]
+opt-level = 3
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+[profile.dev.package.poly1305]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.serde_json]
+opt-level = 3
+[profile.dev.package.uuid]
+opt-level = 3
+
+# The vault engine (link scanning, secret detection, search) is hot code on every
+# page open; keep it lightly optimised in dev builds too (debug assertions and
+# symbols stay on).
+[profile.dev.package.rvaultwiki-core]
+opt-level = 2
+[profile.dev.package.rvaultwiki-import]
+opt-level = 2

@@ -1,0 +1,258 @@
+// Toolbar, tab bar and sidebar.
+import { useEffect, useRef, useState } from "react";
+import { backend } from "../api";
+import type { PageRef, SearchHit } from "../types";
+import { modKey, useDebounced } from "../hooks";
+
+export type SyncState = "off" | "idle" | "syncing" | "error";
+
+interface ToolbarProps {
+  /** Phone layout: one compact row (sidebar, search, home, new page, secrets, settings, lock). */
+  phone?: boolean;
+  canBack: boolean;
+  canForward: boolean;
+  onBack: () => void;
+  onForward: () => void;
+  onHome: () => void;
+  onNewPage: () => void;
+  onOpen: (id: string) => void;
+  onSwitcher: () => void;
+  sidebar: "pages" | "backlinks" | null;
+  onSidebar: (s: "pages" | "backlinks" | null) => void;
+  drawerOpen: boolean;
+  onDrawer: () => void;
+  secretBadge: number;
+  warnBadge: boolean;
+  sync: SyncState;
+  syncTitle: string;
+  onSync: () => void;
+  onSettings: () => void;
+  onLock: () => void;
+}
+
+export function Toolbar(p: ToolbarProps) {
+  const [q, setQ] = useState("");
+  const dq = useDebounced(q, 200);
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [openResults, setOpenResults] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!dq.trim()) return setHits([]);
+    let alive = true;
+    backend
+      .search(dq, 30)
+      .then((h) => alive && setHits(h))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [dq]);
+
+  useEffect(() => {
+    const close = (e: MouseEvent) => {
+      if (box.current && !box.current.contains(e.target as Node)) setOpenResults(false);
+    };
+    window.addEventListener("mousedown", close);
+    return () => window.removeEventListener("mousedown", close);
+  }, []);
+
+  const cycleSidebar = () => p.onSidebar(p.sidebar === null ? "pages" : p.sidebar === "pages" ? "backlinks" : null);
+  // Phones: ☰ simply opens / closes the full-screen Pages drawer (Backlinks is a tab inside it).
+  const toggleSidebar = () => p.onSidebar(p.sidebar ? null : "pages");
+
+  return (
+    <header className={`toolbar${p.phone ? " toolbar-phone" : ""}`}>
+      {p.phone && (
+        <button className={`icon-btn ${p.sidebar ? "active" : ""}`} onClick={toggleSidebar} aria-label="Pages" title="Pages & backlinks">
+          ☰
+        </button>
+      )}
+      {!p.phone && (
+        <>
+          <button className="icon-btn" onClick={p.onBack} disabled={!p.canBack} title={`Back (${modKey}[)`}>
+            ◀
+          </button>
+          <button className="icon-btn" onClick={p.onForward} disabled={!p.canForward} title={`Forward (${modKey}])`}>
+            ▶
+          </button>
+          <button className="icon-btn" onClick={p.onHome} title="Home (default page)">
+            ⌂
+          </button>
+          <button className="icon-btn" onClick={p.onNewPage} title={`New page (${modKey}N)`}>
+            ＋
+          </button>
+        </>
+      )}
+      <div className="search" ref={box}>
+        <input
+          type="search"
+          enterKeyHint="search"
+          autoCapitalize="off"
+          autoCorrect="off"
+          placeholder={p.phone ? "Search…" : "Search pages…"}
+          value={q}
+          onChange={(e) => {
+            setQ(e.target.value);
+            setOpenResults(true);
+          }}
+          onFocus={() => setOpenResults(true)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && hits[0]) {
+              p.onOpen(hits[0].id);
+              setOpenResults(false);
+            }
+            if (e.key === "Escape") setOpenResults(false);
+          }}
+        />
+        {openResults && q.trim() && (
+          <ul className="results">
+            {hits.length === 0 && <li className="muted">No matches</li>}
+            {hits.map((h) => (
+              <li
+                key={h.id}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  p.onOpen(h.id);
+                  setOpenResults(false);
+                }}
+              >
+                <b>{h.display_name}</b>
+                {h.field !== "Name" && <span className="tag">{h.field}</span>}
+                {h.snippet && <div className="muted small">{h.snippet}</div>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+      {p.phone ? (
+        <>
+          <button className="icon-btn" onClick={p.onHome} aria-label="Home" title="Home (default page)">
+            ⌂
+          </button>
+          <button className="icon-btn" onClick={p.onNewPage} aria-label="New page" title="New page">
+            ＋
+          </button>
+        </>
+      ) : (
+        <>
+          <button className="icon-btn" onClick={p.onSwitcher} title={`Quick switcher (${modKey}K)`}>
+            ⌘K
+          </button>
+          <span className="spacer" />
+          <button className={`icon-btn ${p.sidebar ? "active" : ""}`} onClick={cycleSidebar} title="Sidebar: pages → backlinks → hidden">
+            {p.sidebar === "backlinks" ? "⇠" : "☰"}
+          </button>
+        </>
+      )}
+      <button
+        className={`icon-btn badge-host ${p.drawerOpen ? "active" : ""}`}
+        onClick={p.onDrawer}
+        aria-label="Secrets & attachments"
+        title="Secrets & attachments"
+      >
+        🔑
+        {p.secretBadge > 0 && <span className={`badge ${p.warnBadge ? "warn" : ""}`}>{p.secretBadge}</span>}
+      </button>
+      {!p.phone && (
+        <button className={`icon-btn sync-${p.sync}`} onClick={p.onSync} title={p.syncTitle}>
+          {p.sync === "syncing" ? "⟳" : p.sync === "error" ? "⚠" : "⇅"}
+        </button>
+      )}
+      <button className="icon-btn" onClick={p.onSettings} aria-label="Settings & Sync" title="Settings & Sync">
+        ⚙
+      </button>
+      <button className="icon-btn" onClick={p.onLock} aria-label="Lock" title={`Lock (${modKey}⇧L)`}>
+        🔒
+      </button>
+    </header>
+  );
+}
+
+export function TabBar(p: {
+  tabs: { id: string; title: string; dirty: boolean }[];
+  active: string | null;
+  onSelect: (id: string) => void;
+  onClose: (id: string) => void;
+  onNew: () => void;
+}) {
+  return (
+    <nav className="tabbar" role="tablist">
+      {p.tabs.map((t) => (
+        <div
+          key={t.id}
+          role="tab"
+          aria-selected={t.id === p.active}
+          className={`tab ${t.id === p.active ? "active" : ""}`}
+          onClick={() => p.onSelect(t.id)}
+          onAuxClick={(e) => e.button === 1 && p.onClose(t.id)}
+          title={t.title}
+        >
+          <span className="ellipsis">
+            {t.dirty ? "• " : ""}
+            {t.title}
+          </span>
+          <button
+            className="tab-close"
+            aria-label={`Close ${t.title}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              p.onClose(t.id);
+            }}
+          >
+            ×
+          </button>
+        </div>
+      ))}
+      <button className="tab-new" onClick={p.onNew} title="New page">
+        ＋
+      </button>
+    </nav>
+  );
+}
+
+export function Sidebar(p: {
+  mode: "pages" | "backlinks";
+  pages: PageRef[];
+  backlinks: PageRef[];
+  active: string | null;
+  defaultId: string | null;
+  onOpen: (id: string) => void;
+  onMode: (m: "pages" | "backlinks") => void;
+  /** Phones: the sidebar is a full-screen drawer with its own Done button. */
+  onClose?: () => void;
+}) {
+  const [filter, setFilter] = useState("");
+  const list =
+    p.mode === "pages" ? p.pages.filter((x) => x.display_name.toLowerCase().includes(filter.toLowerCase())) : p.backlinks;
+  return (
+    <aside className="sidebar">
+      {p.onClose && (
+        <div className="drawer-head sidebar-head">
+          <h3>Pages</h3>
+          <button className="icon-btn" onClick={p.onClose} aria-label="Close pages">
+            Done
+          </button>
+        </div>
+      )}
+      <div className="seg">
+        <button className={p.mode === "pages" ? "active" : ""} onClick={() => p.onMode("pages")}>
+          Pages ({p.pages.length})
+        </button>
+        <button className={p.mode === "backlinks" ? "active" : ""} onClick={() => p.onMode("backlinks")}>
+          Backlinks ({p.backlinks.length})
+        </button>
+      </div>
+      {p.mode === "pages" && <input type="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />}
+      <ul className="page-list">
+        {list.length === 0 && <li className="muted">{p.mode === "pages" ? "No pages" : "No pages link here yet"}</li>}
+        {list.map((x) => (
+          <li key={x.id} className={x.id === p.active ? "active" : ""} onClick={() => p.onOpen(x.id)}>
+            {x.id === p.defaultId ? "⌂ " : ""}
+            {x.display_name}
+          </li>
+        ))}
+      </ul>
+    </aside>
+  );
+}

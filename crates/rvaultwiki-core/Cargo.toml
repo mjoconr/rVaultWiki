@@ -1,0 +1,31 @@
+[package]
+name = "rvaultwiki-core"
+description = "rVaultWiki core: encrypted wiki vault, secret detector, auto-linker, search and sync client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+rusqlite.workspace = true
+argon2.workspace = true
+chacha20poly1305.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+base64.workspace = true
+regex.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true
+base64.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true

@@ -1,0 +1,1844 @@
+//! Tauri 2 backend: exposes the encrypted wiki vault to the React UI.
+//!
+//! Only the currently unlocked vault is held in memory (behind a mutex);
+//! locking drops it, which zeroizes the vault key. Secret values never travel
+//! to the web view unless the user explicitly presses **Show** or **Edit**;
+//! **Copy** is done entirely on the Rust side.
+
+mod pairing;
+mod quick_unlock;
+mod updater;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use rvaultwiki_core::model::{AttachmentInfo, Page, PageSecret, SecretKind, UiState};
+use rvaultwiki_core::pairing::PairingPayload;
+use rvaultwiki_core::secrets::{self, SecretCandidate};
+use rvaultwiki_core::sync::{self, SyncClient, SyncReport};
+use rvaultwiki_core::vault::{SyncConfig, VaultStats};
+use rvaultwiki_core::wiki::{LinkSpan, PageRef, SearchHit};
+use rvaultwiki_core::Vault;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// The backend locks one minute after the UI's own idle timer as a backstop,
+/// so a frozen or hidden web view can't keep the vault open.
+const BACKEND_GRACE: Duration = Duration::from_secs(60);
+const AUTO_LOCK_TICK: Duration = Duration::from_secs(15);
+const MIN_NEW_PASSWORD_CHARS: usize = 8;
+/// Default seconds before a copied secret is wiped from the clipboard.
+const DEFAULT_CLIPBOARD_SECS: u64 = 30;
+const MAX_CLIPBOARD_SECS: u64 = 120;
+
+type CmdResult<T> = Result<T, String>;
+
+struct AppState {
+    vault: Mutex<Option<Vault>>,
+    last_activity: StdMutex<Instant>,
+    /// Idle minutes before auto-lock (from the vault's UI state).
+    auto_lock_minutes: AtomicU32,
+    clipboard_secret: StdMutex<Option<Zeroizing<String>>>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            vault: Mutex::new(None),
+            last_activity: StdMutex::new(Instant::now()),
+            auto_lock_minutes: AtomicU32::new(10),
+            clipboard_secret: StdMutex::new(None),
+        }
+    }
+}
+
+impl AppState {
+    async fn set_vault(&self, v: Vault) {
+        let minutes = v.ui_state().map(|u| u.auto_lock_minutes).unwrap_or(10);
+        self.set_auto_lock_minutes(minutes);
+        *self.vault.lock().await = Some(v);
+        self.touch();
+    }
+
+    async fn lock_all(&self) {
+        *self.vault.lock().await = None;
+    }
+
+    fn set_auto_lock_minutes(&self, m: u32) {
+        self.auto_lock_minutes
+            .store(m.clamp(1, 240), Ordering::Relaxed);
+    }
+
+    fn backend_limit(&self) -> Duration {
+        Duration::from_secs(u64::from(self.auto_lock_minutes.load(Ordering::Relaxed)) * 60)
+            + BACKEND_GRACE
+    }
+
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_activity.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::MAX)
+    }
+
+    fn remember_clipboard_secret(&self, text: &str) {
+        if let Ok(mut c) = self.clipboard_secret.lock() {
+            *c = Some(Zeroizing::new(text.to_string()));
+        }
+    }
+
+    fn take_clipboard_secret(&self) -> Option<Zeroizing<String>> {
+        self.clipboard_secret.lock().ok().and_then(|mut c| c.take())
+    }
+}
+
+fn idle_expired(idle: Duration, limit: Duration) -> bool {
+    idle >= limit
+}
+
+fn clipboard_clear_secs(requested: Option<u64>) -> u64 {
+    match requested {
+        None | Some(0) => DEFAULT_CLIPBOARD_SECS,
+        Some(s) => s.min(MAX_CLIPBOARD_SECS),
+    }
+}
+
+fn clear_clipboard_if_unchanged(app: &AppHandle, secret: &str) {
+    if let Ok(current) = app.clipboard().read_text() {
+        let current = Zeroizing::new(current);
+        if current.as_str() == secret {
+            let _ = app.clipboard().write_text(String::new());
+        }
+    }
+}
+
+async fn lock_and_wipe(app: &AppHandle, state: &AppState) {
+    state.lock_all().await;
+    if let Some(secret) = state.take_clipboard_secret() {
+        clear_clipboard_if_unchanged(app, &secret);
+    }
+}
+
+fn spawn_auto_lock(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(AUTO_LOCK_TICK).await;
+            let state = app.state::<AppState>();
+            if !idle_expired(state.idle_for(), state.backend_limit()) {
+                continue;
+            }
+            let was_open = state.vault.lock().await.is_some();
+            if was_open {
+                lock_and_wipe(&app, &state).await;
+                let _ = app.emit("vault-locked", "idle");
+            }
+        }
+    });
+}
+
+fn check_new_password(pw: &str) -> CmdResult<()> {
+    if pw.chars().count() < MIN_NEW_PASSWORD_CHARS {
+        return Err("Please use at least 8 characters.".into());
+    }
+    Ok(())
+}
+
+fn friendly(e: rvaultwiki_core::Error) -> String {
+    match e {
+        rvaultwiki_core::Error::WrongPassword => "Wrong password — please try again.".into(),
+        rvaultwiki_core::Error::AlreadyExists(_) => {
+            "A file with that name already exists — choose another name.".into()
+        }
+        other => other.to_string(),
+    }
+}
+
+fn parse_id(id: &str) -> CmdResult<Uuid> {
+    Uuid::parse_str(id.trim()).map_err(|_| "Invalid id".to_string())
+}
+
+// ------------------------------------------------------------------ views
+
+#[derive(Serialize)]
+struct VaultFile {
+    path: String,
+    file_name: String,
+    label: String,
+}
+
+#[derive(Serialize)]
+struct VaultInfo {
+    path: String,
+    vault_id: String,
+    name: String,
+    default_page_id: Option<Uuid>,
+    stats: VaultStats,
+    has_sync: bool,
+}
+
+/// A secret as listed in the drawer — never includes the value.
+#[derive(Serialize)]
+struct SecretView {
+    id: Uuid,
+    page_id: Uuid,
+    label: String,
+    kind: SecretKind,
+    kind_label: &'static str,
+    masked: String,
+    notes: String,
+    username: Option<String>,
+    url: Option<String>,
+    created_at: i64,
+    modified_at: i64,
+}
+
+impl From<&PageSecret> for SecretView {
+    fn from(s: &PageSecret) -> Self {
+        Self {
+            id: s.id,
+            page_id: s.page_id,
+            label: s.label.clone(),
+            kind: s.kind,
+            kind_label: s.kind.label(),
+            masked: secrets::mask_value(&s.value, s.kind),
+            notes: s.notes.clone(),
+            username: s.username.clone(),
+            url: s.url.clone(),
+            created_at: s.created_at,
+            modified_at: s.modified_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SyncConfigView {
+    server_url: String,
+    has_token: bool,
+    vault_id: String,
+}
+
+#[derive(Serialize)]
+struct PageBundle {
+    page: Page,
+    links: Vec<LinkSpan>,
+    backlinks: Vec<PageRef>,
+    secrets: Vec<SecretView>,
+    candidates: Vec<SecretCandidate>,
+    attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Deserialize)]
+struct PageUpdate {
+    id: Uuid,
+    display_name: String,
+    body_md: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+    #[serde(default)]
+    categories: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ImportOutcome {
+    summary: rvaultwiki_import::ImportSummary,
+    vault: VaultInfo,
+}
+
+fn info(v: &Vault) -> VaultInfo {
+    VaultInfo {
+        path: v.path().display().to_string(),
+        vault_id: v.vault_id().to_string(),
+        name: v.meta().vault_name.clone(),
+        default_page_id: v.default_page_id(),
+        stats: v.stats(),
+        has_sync: v.sync_config().ok().flatten().is_some(),
+    }
+}
+
+fn bundle(v: &Vault, id: Uuid) -> CmdResult<PageBundle> {
+    let page = v.page(id).cloned().ok_or("Page not found")?;
+    Ok(PageBundle {
+        links: v.find_links(&page.body_md, Some(id)),
+        backlinks: v.backlinks_for(id),
+        secrets: v
+            .secrets_for(id)
+            .into_iter()
+            .map(SecretView::from)
+            .collect(),
+        candidates: v.detect_secrets(id).map_err(friendly)?,
+        attachments: v.attachments_for(id),
+        page,
+    })
+}
+
+// ------------------------------------------------------------------ vault files
+
+fn vault_dir(app: &AppHandle) -> CmdResult<PathBuf> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("vaults");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
+}
+
+fn app_data(app: &AppHandle) -> CmdResult<PathBuf> {
+    Ok(vault_dir(app)?
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default())
+}
+
+/// File name for a new vault: safe characters only, never overwrites.
+fn new_vault_path(dir: &Path, name: &str) -> PathBuf {
+    let mut stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    stem = stem.trim_matches('_').to_string();
+    if stem.is_empty() {
+        stem = "vault".into();
+    }
+    let mut p = dir.join(format!("{stem}.vault"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem}-{n}.vault"));
+        n += 1;
+    }
+    p
+}
+
+/// Only allow opening vault files that live in our vault directory.
+fn checked_vault_path(app: &AppHandle, path: &str) -> CmdResult<PathBuf> {
+    let dir = vault_dir(app)?.canonicalize().map_err(|e| e.to_string())?;
+    check_in_dir(&dir, path)
+}
+
+fn check_in_dir(dir: &Path, path: &str) -> CmdResult<PathBuf> {
+    let p = Path::new(path)
+        .canonicalize()
+        .map_err(|_| "Vault file not found".to_string())?;
+    if p.parent() != Some(dir) || p.extension().and_then(|e| e.to_str()) != Some("vault") {
+        return Err("That file is not in the rVaultWiki vault folder".into());
+    }
+    Ok(p)
+}
+
+fn local_vault_with_id(dir: &Path, vault_id: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("vault"))
+        .find(|p| Vault::peek_vault_id(p).is_ok_and(|id| id == vault_id))
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+macro_rules! with_vault {
+    ($state:expr, $v:ident => $body:expr) => {{
+        $state.touch();
+        let mut guard = $state.vault.lock().await;
+        let $v = guard
+            .as_mut()
+            .ok_or_else(|| "Vault is locked".to_string())?;
+        $body
+    }};
+}
+
+// ------------------------------------------------------------------ vault commands
+
+#[tauri::command]
+async fn list_vaults(app: AppHandle) -> CmdResult<Vec<VaultFile>> {
+    let dir = vault_dir(&app)?;
+    let mut out: Vec<VaultFile> = std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("vault"))
+        .map(|p| VaultFile {
+            path: p.display().to_string(),
+            file_name: p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string(),
+            label: p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .replace('_', " "),
+        })
+        .collect();
+    out.sort_by_key(|a| a.label.to_lowercase());
+    Ok(out)
+}
+
+#[tauri::command]
+async fn create_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    password: String,
+) -> CmdResult<VaultInfo> {
+    let password = Zeroizing::new(password);
+    check_new_password(&password)?;
+    if name.trim().is_empty() {
+        return Err("Please give the vault a name.".into());
+    }
+    let path = new_vault_path(&vault_dir(&app)?, &name);
+    state.lock_all().await;
+    let v = blocking(move || -> rvaultwiki_core::Result<Vault> {
+        let mut v = Vault::create(&path, &name, &password)?;
+        v.ensure_default_page()?;
+        Ok(v)
+    })
+    .await?
+    .map_err(friendly)?;
+    let i = info(&v);
+    state.set_vault(v).await;
+    Ok(i)
+}
+
+#[tauri::command]
+async fn open_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    password: String,
+) -> CmdResult<VaultInfo> {
+    let password = Zeroizing::new(password);
+    let p = checked_vault_path(&app, &path)?;
+    state.lock_all().await;
+    let v = blocking(move || -> rvaultwiki_core::Result<Vault> {
+        let mut v = Vault::open(&p, &password)?;
+        v.ensure_default_page()?;
+        Ok(v)
+    })
+    .await?
+    .map_err(friendly)?;
+    let i = info(&v);
+    state.set_vault(v).await;
+    Ok(i)
+}
+
+#[tauri::command]
+async fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    lock_and_wipe(&app, &state).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn touch_activity(state: State<'_, AppState>) {
+    state.touch();
+}
+
+#[tauri::command]
+async fn vault_info(state: State<'_, AppState>) -> CmdResult<Option<VaultInfo>> {
+    Ok(state.vault.lock().await.as_ref().map(info))
+}
+
+#[tauri::command]
+async fn rename_vault(state: State<'_, AppState>, name: String) -> CmdResult<VaultInfo> {
+    with_vault!(state, v => {
+        v.set_vault_name(&name).map_err(friendly)?;
+        Ok(info(v))
+    })
+}
+
+#[tauri::command]
+async fn change_password(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    old_password: String,
+    new_password: String,
+) -> CmdResult<()> {
+    let (old, new) = (Zeroizing::new(old_password), Zeroizing::new(new_password));
+    check_new_password(&new)?;
+    let dir = app_data(&app)?;
+    with_vault!(state, v => {
+        v.change_password(&old, &new).map_err(friendly)?;
+        // A new master password turns off every shortcut that skipped the old
+        // one on this device (Touch ID / Face ID key and app PIN).
+        quick_unlock::clear_all(&dir, v.vault_id())
+    })
+}
+
+#[tauri::command]
+async fn export_vault_backup(state: State<'_, AppState>, dest_path: String) -> CmdResult<()> {
+    let dest = PathBuf::from(dest_path.trim());
+    if dest.as_os_str().is_empty() {
+        return Err("Please choose where to save the backup.".into());
+    }
+    with_vault!(state, v => v.backup_to(&dest).map_err(friendly))
+}
+
+// ------------------------------------------------------------------ pages
+
+#[tauri::command]
+async fn list_pages(state: State<'_, AppState>) -> CmdResult<Vec<PageRef>> {
+    with_vault!(state, v => Ok(v.list_pages()))
+}
+
+#[tauri::command]
+async fn recent_pages(state: State<'_, AppState>, limit: Option<usize>) -> CmdResult<Vec<PageRef>> {
+    with_vault!(state, v => Ok(v.recent_pages(limit.unwrap_or(20).min(200))))
+}
+
+#[tauri::command]
+async fn get_page(state: State<'_, AppState>, id: String) -> CmdResult<PageBundle> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => bundle(v, id))
+}
+
+/// Open a page by name or alias, creating it when `create` is set
+/// (clicking a `[[New Page]]` link).
+#[tauri::command]
+async fn open_page_by_name(
+    state: State<'_, AppState>,
+    name: String,
+    create: bool,
+) -> CmdResult<Option<Uuid>> {
+    with_vault!(state, v => {
+        if let Some(p) = v.page_by_name(&name) {
+            return Ok(Some(p.id));
+        }
+        if !create {
+            return Ok(None);
+        }
+        let p = v.create_page(&name, "").map_err(friendly)?;
+        Ok(Some(p.id))
+    })
+}
+
+#[tauri::command]
+async fn create_page(
+    state: State<'_, AppState>,
+    name: String,
+    body_md: Option<String>,
+) -> CmdResult<Page> {
+    with_vault!(state, v => v.create_page(&name, body_md.as_deref().unwrap_or("")).map_err(friendly))
+}
+
+#[tauri::command]
+async fn save_page(state: State<'_, AppState>, update: PageUpdate) -> CmdResult<PageBundle> {
+    with_vault!(state, v => {
+        let mut page = v.page(update.id).cloned().ok_or("Page not found")?;
+        page.display_name = update.display_name;
+        page.body_md = update.body_md;
+        page.aliases = update.aliases;
+        page.categories = update.categories;
+        let saved = v.save_page(page).map_err(friendly)?;
+        bundle(v, saved.id)
+    })
+}
+
+#[tauri::command]
+async fn delete_page(state: State<'_, AppState>, id: String) -> CmdResult<VaultInfo> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => {
+        v.delete_page(id).map_err(friendly)?;
+        v.ensure_default_page().map_err(friendly)?;
+        Ok(info(v))
+    })
+}
+
+#[tauri::command]
+async fn set_default_page(state: State<'_, AppState>, id: String) -> CmdResult<VaultInfo> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => {
+        v.set_default_page(Some(id)).map_err(friendly)?;
+        Ok(info(v))
+    })
+}
+
+/// Links in unsaved editor text (for live highlighting).
+#[tauri::command]
+async fn find_links(
+    state: State<'_, AppState>,
+    text: String,
+    page_id: Option<String>,
+) -> CmdResult<Vec<LinkSpan>> {
+    let exclude = page_id.as_deref().map(parse_id).transpose()?;
+    with_vault!(state, v => Ok(v.find_links(&text, exclude)))
+}
+
+/// Secret candidates in unsaved editor text (detection banner). With a
+/// `page_id`, values the user dismissed as "not a secret" on that page are left out.
+#[tauri::command]
+async fn detect_secrets_in_text(
+    state: State<'_, AppState>,
+    text: String,
+    page_id: Option<String>,
+) -> CmdResult<Vec<SecretCandidate>> {
+    let text = Zeroizing::new(text);
+    let id = page_id.as_deref().map(parse_id).transpose()?;
+    with_vault!(state, v => {
+        let dismissed: &[String] = id
+            .and_then(|id| v.page(id))
+            .map_or(&[], |p| p.dismissed_secrets.as_slice());
+        Ok(secrets::detect_secrets_filtered(&text, dismissed))
+    })
+}
+
+/// Pre-fill for "Move Selection to Secret…": what part of the highlighted
+/// text is the secret, plus the label / username / URL around it.
+#[tauri::command]
+fn suggest_secret_from_selection(text: String) -> secrets::SelectionSuggestion {
+    let text = Zeroizing::new(text);
+    secrets::suggest_from_selection(&text)
+}
+
+/// Opt a page's title/aliases out of (or back into) automatic linking.
+#[tauri::command]
+async fn set_page_no_autolink(
+    state: State<'_, AppState>,
+    id: String,
+    no_autolink: bool,
+) -> CmdResult<Page> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => v.set_page_no_autolink(id, no_autolink).map_err(friendly))
+}
+
+/// Stop `word` auto-linking on one page (the editor's unsaved text is untouched).
+#[tauri::command]
+async fn unlink_word_on_page(
+    state: State<'_, AppState>,
+    page_id: String,
+    word: String,
+) -> CmdResult<Page> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => v.unlink_word_on_page(id, &word).map_err(friendly))
+}
+
+#[tauri::command]
+async fn relink_word_on_page(
+    state: State<'_, AppState>,
+    page_id: String,
+    word: String,
+) -> CmdResult<Page> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => v.relink_word_on_page(id, &word).map_err(friendly))
+}
+
+/// Vault-wide auto-link preferences.
+#[derive(Serialize)]
+struct LinkSettings {
+    autolink_camelcase: bool,
+    ignored_autolink_words: Vec<String>,
+}
+
+fn link_settings(v: &rvaultwiki_core::Vault) -> LinkSettings {
+    LinkSettings {
+        autolink_camelcase: v.meta().autolink_camelcase,
+        ignored_autolink_words: v.meta().ignored_autolink_words.clone(),
+    }
+}
+
+#[tauri::command]
+async fn get_link_settings(state: State<'_, AppState>) -> CmdResult<LinkSettings> {
+    with_vault!(state, v => Ok(link_settings(v)))
+}
+
+/// Turn CamelCase WikiWord auto-linking on or off for the whole vault.
+#[tauri::command]
+async fn set_autolink_camelcase(state: State<'_, AppState>, on: bool) -> CmdResult<LinkSettings> {
+    with_vault!(state, v => {
+        v.set_autolink_camelcase(on).map_err(friendly)?;
+        Ok(link_settings(v))
+    })
+}
+
+/// Never auto-link `word` anywhere in the vault (`ignore == false` undoes it).
+#[tauri::command]
+async fn set_autolink_word_ignored(
+    state: State<'_, AppState>,
+    word: String,
+    ignore: bool,
+) -> CmdResult<LinkSettings> {
+    with_vault!(state, v => {
+        if ignore {
+            v.ignore_autolink_word(&word).map_err(friendly)?;
+        } else {
+            v.unignore_autolink_word(&word).map_err(friendly)?;
+        }
+        Ok(link_settings(v))
+    })
+}
+
+/// "Not a secret": stop flagging this value (by SHA-256 fingerprint) on a page.
+#[tauri::command]
+async fn dismiss_secret(
+    state: State<'_, AppState>,
+    page_id: String,
+    fingerprint: String,
+) -> CmdResult<Page> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => v.dismiss_secret_on_page(id, &fingerprint).map_err(friendly))
+}
+
+/// Undo "Not a secret" for one value on a page (toast Undo).
+#[tauri::command]
+async fn undismiss_secret(
+    state: State<'_, AppState>,
+    page_id: String,
+    fingerprint: String,
+) -> CmdResult<Page> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => v.undismiss_secret_on_page(id, &fingerprint).map_err(friendly))
+}
+
+#[tauri::command]
+async fn clear_dismissed_secrets(state: State<'_, AppState>, page_id: String) -> CmdResult<Page> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => v.clear_dismissed_secrets(id).map_err(friendly))
+}
+
+#[tauri::command]
+async fn search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> CmdResult<Vec<SearchHit>> {
+    with_vault!(state, v => Ok(v.search(&query, limit.unwrap_or(50).min(500))))
+}
+
+// ------------------------------------------------------------------ secrets
+
+#[tauri::command]
+async fn list_secrets(state: State<'_, AppState>, page_id: String) -> CmdResult<Vec<SecretView>> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => Ok(v.secrets_for(id).into_iter().map(SecretView::from).collect()))
+}
+
+/// Explicit **Show**: the only path that sends a secret value to the UI.
+#[tauri::command]
+async fn reveal_secret(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => v.secret(id).map(|s| s.value.to_string()).ok_or_else(|| "Secret not found".to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn add_secret(
+    state: State<'_, AppState>,
+    page_id: String,
+    label: String,
+    kind: SecretKind,
+    value: String,
+    notes: Option<String>,
+    username: Option<String>,
+    url: Option<String>,
+) -> CmdResult<SecretView> {
+    let id = parse_id(&page_id)?;
+    let value = Zeroizing::new(value);
+    with_vault!(state, v => v
+        .add_secret_full(
+            id,
+            &label,
+            kind,
+            &value,
+            notes.as_deref().unwrap_or(""),
+            username.as_deref(),
+            url.as_deref(),
+        )
+        .map(|s| SecretView::from(&s))
+        .map_err(friendly))
+}
+
+/// Edit a secret; `value: None` keeps the current value.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn update_secret(
+    state: State<'_, AppState>,
+    id: String,
+    label: String,
+    kind: SecretKind,
+    value: Option<String>,
+    notes: Option<String>,
+    username: Option<String>,
+    url: Option<String>,
+) -> CmdResult<SecretView> {
+    let id = parse_id(&id)?;
+    let value = value.map(Zeroizing::new);
+    with_vault!(state, v => {
+        let mut s = v.secret(id).cloned().ok_or("Secret not found")?;
+        s.label = label;
+        s.kind = kind;
+        if let Some(val) = value {
+            s.value = val;
+        }
+        if let Some(n) = notes {
+            s.notes = n;
+        }
+        // The edit form always sends both; blank clears them.
+        s.username = username;
+        s.url = url;
+        v.update_secret(s).map(|s| SecretView::from(&s)).map_err(friendly)
+    })
+}
+
+#[tauri::command]
+async fn delete_secret(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => v.delete_secret(id).map_err(friendly))
+}
+
+/// One-click "Move to Secrets" for one detected candidate.
+#[tauri::command]
+async fn extract_secret(
+    state: State<'_, AppState>,
+    page_id: String,
+    candidate: SecretCandidate,
+    label: Option<String>,
+    meta: Option<secrets::SecretMeta>,
+) -> CmdResult<PageBundle> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => {
+        let label = label.unwrap_or_else(|| candidate.suggested_label.clone());
+        let meta = meta.unwrap_or_default();
+        v.extract_secret_with(id, &candidate, &meta, &label).map_err(friendly)?;
+        bundle(v, id)
+    })
+}
+
+/// "Move all to Secrets".
+#[tauri::command]
+async fn extract_all_secrets(state: State<'_, AppState>, page_id: String) -> CmdResult<PageBundle> {
+    let id = parse_id(&page_id)?;
+    with_vault!(state, v => {
+        v.extract_all_secrets(id).map_err(friendly)?;
+        bundle(v, id)
+    })
+}
+
+/// Copy a secret value without it ever reaching the web view; cleared after
+/// `clear_after_secs` (default 30 s) if the clipboard still holds it, and on lock.
+#[tauri::command]
+async fn copy_secret(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    clear_after_secs: Option<u64>,
+) -> CmdResult<()> {
+    let id = parse_id(&id)?;
+    let value = with_vault!(state, v => v.secret(id).map(|s| s.value.clone()).ok_or_else(|| "Secret not found".to_string()))?;
+    put_secret_on_clipboard(&app, &state, value, clear_after_secs)
+}
+
+fn put_secret_on_clipboard(
+    app: &AppHandle,
+    state: &AppState,
+    text: Zeroizing<String>,
+    clear_after_secs: Option<u64>,
+) -> CmdResult<()> {
+    app.clipboard()
+        .write_text(text.to_string())
+        .map_err(|e| e.to_string())?;
+    state.touch();
+    state.remember_clipboard_secret(&text);
+    let secs = clipboard_clear_secs(clear_after_secs);
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        clear_clipboard_if_unchanged(&app2, &text);
+    });
+    Ok(())
+}
+
+// ------------------------------------------------------------------ attachments
+
+fn mime_for(name: &str) -> &'static str {
+    rvaultwiki_import::mime_for_name(name)
+}
+
+#[tauri::command]
+async fn attachment_data_url(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => {
+        let a = v.attachment(id).ok_or("Attachment not found")?;
+        Ok(format!("data:{};base64,{}", a.mime_type, base64::engine::general_purpose::STANDARD.encode(&a.data)))
+    })
+}
+
+#[tauri::command]
+async fn add_attachment_file(
+    state: State<'_, AppState>,
+    page_id: String,
+    source_path: String,
+) -> CmdResult<AttachmentInfo> {
+    let id = parse_id(&page_id)?;
+    let src = PathBuf::from(source_path);
+    let name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let meta = std::fs::metadata(&src).map_err(|e| e.to_string())?;
+    if meta.len() as usize > rvaultwiki_core::model::MAX_ATTACHMENT_BYTES {
+        return Err("That file is larger than 20 MB.".into());
+    }
+    let data = std::fs::read(&src).map_err(|e| e.to_string())?;
+    with_vault!(state, v => v.add_attachment(id, &name, mime_for(&name), data).map_err(friendly))
+}
+
+/// Attachments pasted / dropped into the editor (base64 from the web view).
+#[tauri::command]
+async fn add_attachment_bytes(
+    state: State<'_, AppState>,
+    page_id: String,
+    filename: String,
+    data_b64: String,
+) -> CmdResult<AttachmentInfo> {
+    let id = parse_id(&page_id)?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.trim())
+        .map_err(|_| "Invalid attachment data".to_string())?;
+    with_vault!(state, v => v.add_attachment(id, &filename, mime_for(&filename), data).map_err(friendly))
+}
+
+/// "Save As…" an attachment (the user picks the destination; refuses overwrite).
+#[tauri::command]
+async fn export_attachment(
+    state: State<'_, AppState>,
+    id: String,
+    dest_path: String,
+) -> CmdResult<()> {
+    let id = parse_id(&id)?;
+    let dest = PathBuf::from(dest_path);
+    let data = with_vault!(state, v => v.attachment(id).map(|a| a.data.clone()).ok_or_else(|| "Attachment not found".to_string()))?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                "A file with that name already exists — choose another name.".to_string()
+            }
+            _ => e.to_string(),
+        })?;
+    std::io::Write::write_all(&mut f, &data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_attachment(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    let id = parse_id(&id)?;
+    with_vault!(state, v => v.delete_attachment(id).map_err(friendly))
+}
+
+// ------------------------------------------------------------------ UI state
+
+#[tauri::command]
+async fn get_ui_state(state: State<'_, AppState>) -> CmdResult<UiState> {
+    with_vault!(state, v => v.ui_state().map_err(friendly))
+}
+
+#[tauri::command]
+async fn set_ui_state(state: State<'_, AppState>, ui: UiState) -> CmdResult<()> {
+    state.set_auto_lock_minutes(ui.auto_lock_minutes);
+    with_vault!(state, v => v.set_ui_state(&ui).map_err(friendly))
+}
+
+// ------------------------------------------------------------------ quick unlock
+
+#[derive(Serialize)]
+struct QuickUnlockStatus {
+    /// This build/platform can use Quick Unlock.
+    supported: bool,
+    /// Device unlock (keychain / Touch ID / Face ID) turned on for this vault.
+    enabled: bool,
+    /// An app PIN is set for this vault on this device.
+    pin_enabled: bool,
+    /// What the device prompt is called on this device ("Face ID", "Touch ID",
+    /// "Apple Watch", "Passcode", "Mac Password"), or None when no prompt is shown.
+    biometric: Option<String>,
+}
+
+/// Name of the system prompt that guards the stored key on this device.
+#[cfg(mobile)]
+fn device_auth_label(app: &AppHandle) -> Option<String> {
+    use tauri_plugin_biometric::{BiometricExt, BiometryType};
+    match app.biometric().status() {
+        Ok(s) if s.is_available => Some(
+            match s.biometry_type {
+                BiometryType::FaceID => "Face ID",
+                BiometryType::TouchID => "Touch ID",
+                BiometryType::None => "Passcode",
+            }
+            .to_string(),
+        ),
+        // No biometry enrolled: the device passcode still works.
+        _ => Some("Passcode".to_string()),
+    }
+}
+
+/// macOS: `Touch ID`, `Apple Watch` or `Mac Password`.
+#[cfg(target_os = "macos")]
+fn device_auth_label(_app: &AppHandle) -> Option<String> {
+    quick_unlock::macos_biometric_label().map(str::to_string)
+}
+
+#[cfg(not(any(mobile, target_os = "macos")))]
+fn device_auth_label(_app: &AppHandle) -> Option<String> {
+    None
+}
+
+/// iPhone: show the Face ID prompt (falling back to the device passcode)
+/// before the stored key is read. Enforced here in Rust, so the web view can't
+/// skip it.
+#[cfg(mobile)]
+async fn device_auth(app: &AppHandle, reason: &str) -> CmdResult<()> {
+    use tauri_plugin_biometric::{AuthOptions, BiometricExt};
+    let app = app.clone();
+    let reason = reason.to_string();
+    blocking(move || {
+        app.biometric()
+            .authenticate(
+                reason,
+                AuthOptions {
+                    allow_device_credential: true,
+                    cancel_title: Some("Cancel".into()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| format!("Face ID / passcode check didn't complete ({e})."))
+    })
+    .await?
+}
+
+/// macOS: Touch ID or a nearby Apple Watch (with "Use Password…" fallback to
+/// the Mac login password), run on a worker thread so the main thread keeps
+/// pumping the sheet's events.
+#[cfg(target_os = "macos")]
+async fn device_auth(_app: &AppHandle, reason: &str) -> CmdResult<()> {
+    let reason = reason.to_string();
+    blocking(move || quick_unlock::macos_authenticate(&reason)).await?
+}
+
+/// Windows / Linux: no prompt (the OS credential store is the gate).
+#[cfg(not(any(mobile, target_os = "macos")))]
+async fn device_auth(_app: &AppHandle, _reason: &str) -> CmdResult<()> {
+    Ok(())
+}
+
+/// Quick Unlock status for a vault file (lock screen) or the open vault (path = None).
+#[tauri::command]
+async fn quick_unlock_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> CmdResult<QuickUnlockStatus> {
+    let id = match path {
+        Some(p) => Vault::peek_vault_id(checked_vault_path(&app, &p)?).map_err(friendly)?,
+        None => state
+            .vault
+            .lock()
+            .await
+            .as_ref()
+            .map(|v| v.vault_id().to_string())
+            .ok_or("Vault is locked")?,
+    };
+    let dir = app_data(&app)?;
+    let supported = quick_unlock::supported();
+    let biometric = if supported {
+        let a = app.clone();
+        blocking(move || device_auth_label(&a)).await?
+    } else {
+        None
+    };
+    Ok(QuickUnlockStatus {
+        supported,
+        enabled: quick_unlock::enabled_ids(&dir).contains(&id),
+        pin_enabled: quick_unlock::pin_enabled(&dir, &id),
+        biometric,
+    })
+}
+
+/// Turn Quick Unlock on (requires the master password, and a successful
+/// Touch ID / Face ID / passcode check on macOS and iPhone) or off (deletes
+/// the stored key immediately).
+#[tauri::command]
+async fn set_quick_unlock(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    password: Option<String>,
+) -> CmdResult<()> {
+    let password = Zeroizing::new(password.unwrap_or_default());
+    let dir = app_data(&app)?;
+    if !enabled {
+        let id = with_vault!(state, v => Ok::<_, String>(v.vault_id().to_string()))?;
+        quick_unlock::set_marker(&dir, &id, false)?;
+        return quick_unlock::delete(&id);
+    }
+    // Re-check the master password before storing anything.
+    let (id, key) = with_vault!(state, v => {
+        v.key_bundle().unlock(&password).map_err(friendly)?;
+        Ok::<_, String>((v.vault_id().to_string(), v.export_data_key()))
+    })?;
+    device_auth(&app, "Turn on quick unlock for rVaultWiki").await?;
+    quick_unlock::store(&id, &key)?;
+    quick_unlock::set_marker(&dir, &id, true)
+}
+
+/// Unlock a vault with the key from the OS credential store (after Touch ID /
+/// Apple Watch on macOS, Face ID / passcode on iPhone).
+#[tauri::command]
+async fn quick_unlock_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> CmdResult<VaultInfo> {
+    let p = checked_vault_path(&app, &path)?;
+    let id = Vault::peek_vault_id(&p).map_err(friendly)?;
+    if !quick_unlock::enabled_ids(&app_data(&app)?).contains(&id) {
+        return Err("Quick Unlock is not turned on for this vault.".into());
+    }
+    device_auth(&app, "Unlock your rVaultWiki vault").await?;
+    state.lock_all().await;
+    let v = blocking(move || -> CmdResult<Vault> {
+        let key = quick_unlock::load(&id)?;
+        open_with_stored_key(&p, &key)
+    })
+    .await??;
+    let i = info(&v);
+    state.set_vault(v).await;
+    Ok(i)
+}
+
+fn open_with_stored_key(p: &Path, key: &[u8]) -> CmdResult<Vault> {
+    let mut v = Vault::open_with_key(p, key).map_err(|e| match e {
+        rvaultwiki_core::Error::WrongPassword => {
+            "The saved Quick Unlock key no longer matches — please use your master password."
+                .to_string()
+        }
+        other => friendly(other),
+    })?;
+    v.ensure_default_page().map_err(friendly)?;
+    Ok(v)
+}
+
+/// Set (pin = Some, requires the master password) or remove (pin = None) the
+/// app PIN for the open vault on this device.
+#[tauri::command]
+async fn set_unlock_pin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: Option<String>,
+    pin: Option<String>,
+) -> CmdResult<()> {
+    let password = Zeroizing::new(password.unwrap_or_default());
+    let dir = app_data(&app)?;
+    let Some(pin) = pin.map(Zeroizing::new) else {
+        let id = with_vault!(state, v => Ok::<_, String>(v.vault_id().to_string()))?;
+        quick_unlock::set_pin_marker(&dir, &id, false)?;
+        return quick_unlock::delete_pin(&id);
+    };
+    quick_unlock::check_pin(&pin)?;
+    let (id, key) = with_vault!(state, v => {
+        v.key_bundle().unlock(&password).map_err(friendly)?;
+        Ok::<_, String>((v.vault_id().to_string(), v.export_data_key()))
+    })?;
+    let id2 = id.clone();
+    blocking(move || quick_unlock::store_pin(&id2, &pin, &key)).await??;
+    quick_unlock::set_pin_marker(&dir, &id, true)
+}
+
+/// Unlock a vault with its app PIN. Too many wrong PINs delete the PIN.
+#[tauri::command]
+async fn pin_unlock_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    pin: String,
+) -> CmdResult<VaultInfo> {
+    let pin = Zeroizing::new(pin);
+    let p = checked_vault_path(&app, &path)?;
+    let id = Vault::peek_vault_id(&p).map_err(friendly)?;
+    let dir = app_data(&app)?;
+    if !quick_unlock::pin_enabled(&dir, &id) {
+        return Err("PIN unlock is not turned on for this vault.".into());
+    }
+    let id2 = id.clone();
+    let key = blocking(move || -> CmdResult<_> {
+        let bundle = quick_unlock::load_pin_bundle(&id2)?;
+        quick_unlock::unwrap_with_pin(&id2, &pin, &bundle)
+    })
+    .await??;
+    let Some(key) = key else {
+        let used = quick_unlock::record_pin_failure(&dir, &id)?;
+        if used >= quick_unlock::PIN_MAX_ATTEMPTS {
+            quick_unlock::set_pin_marker(&dir, &id, false)?;
+            quick_unlock::delete_pin(&id)?;
+            return Err(
+                "Too many wrong PINs — PIN unlock was turned off. Please use your master password."
+                    .into(),
+            );
+        }
+        let left = quick_unlock::PIN_MAX_ATTEMPTS - used;
+        return Err(format!(
+            "Wrong PIN — {left} attempt{} left before the PIN is turned off.",
+            if left == 1 { "" } else { "s" }
+        ));
+    };
+    quick_unlock::reset_pin_failures(&dir, &id)?;
+    state.lock_all().await;
+    let v = blocking(move || open_with_stored_key(&p, &key)).await??;
+    let i = info(&v);
+    state.set_vault(v).await;
+    Ok(i)
+}
+
+// ------------------------------------------------------------------ import
+
+/// Counts-only preview of a `.vpdoc` package (nothing is written).
+#[tauri::command]
+async fn inspect_vpdoc(source_path: String) -> CmdResult<rvaultwiki_import::InspectReport> {
+    blocking(move || rvaultwiki_import::inspect(Path::new(&source_path)).map_err(|e| e.to_string()))
+        .await?
+}
+
+/// Import a `.vpdoc` into a brand-new vault and unlock it.
+#[tauri::command]
+async fn import_vpdoc(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_path: String,
+    name: String,
+    password: String,
+) -> CmdResult<ImportOutcome> {
+    let password = Zeroizing::new(password);
+    check_new_password(&password)?;
+    let dir = vault_dir(&app)?;
+    state.lock_all().await;
+    let (v, summary) = blocking(
+        move || -> CmdResult<(Vault, rvaultwiki_import::ImportSummary)> {
+            let src = PathBuf::from(&source_path);
+            if !rvaultwiki_import::vpdoc::looks_like_vpdoc(&src) {
+                return Err(rvaultwiki_import::ImportError::NotVpdoc.to_string());
+            }
+            let name = if name.trim().is_empty() {
+                src.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("VoodooPad")
+                    .to_string()
+            } else {
+                name
+            };
+            let path = new_vault_path(&dir, &name);
+            let mut v = Vault::create(&path, &name, &password).map_err(friendly)?;
+            match rvaultwiki_import::import_into_vault(&mut v, &src) {
+                Ok(s) => Ok((v, s)),
+                Err(e) => {
+                    drop(v);
+                    let _ = std::fs::remove_file(&path);
+                    Err(e.to_string())
+                }
+            }
+        },
+    )
+    .await??;
+    let vault = info(&v);
+    state.set_vault(v).await;
+    Ok(ImportOutcome { summary, vault })
+}
+
+/// Import a `.vpdoc` into the vault that is open now (clashing names get " (2)").
+#[tauri::command]
+async fn import_vpdoc_into_open(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> CmdResult<ImportOutcome> {
+    with_vault!(state, v => {
+        let summary = rvaultwiki_import::import_into_vault(v, Path::new(&source_path)).map_err(|e| e.to_string())?;
+        if let Some(removed) = summary.removed_starter_page {
+            // The untouched starter Index is gone: drop it from the saved tabs and
+            // land on the imported Home page.
+            let mut ui = v.ui_state().map_err(friendly)?;
+            ui.open_tab_page_ids.retain(|t| *t != removed);
+            if let Some(home) = v.default_page_id() {
+                if !ui.open_tab_page_ids.contains(&home) {
+                    ui.open_tab_page_ids.push(home);
+                }
+                if ui.active_tab_page_id.is_none_or(|a| a == removed || !ui.open_tab_page_ids.contains(&a)) {
+                    ui.active_tab_page_id = Some(home);
+                }
+            }
+            v.set_ui_state(&ui).map_err(friendly)?;
+        }
+        Ok(ImportOutcome { summary, vault: info(v) })
+    })
+}
+
+// ------------------------------------------------------------------ sync
+
+#[tauri::command]
+async fn get_sync_config(state: State<'_, AppState>) -> CmdResult<Option<SyncConfigView>> {
+    with_vault!(state, v => Ok(v.sync_config().map_err(friendly)?.map(|c| SyncConfigView {
+        server_url: c.server_url.clone(),
+        has_token: !c.token.is_empty(),
+        vault_id: v.vault_id().to_string(),
+    })))
+}
+
+#[tauri::command]
+async fn set_sync_config(
+    state: State<'_, AppState>,
+    server_url: String,
+    token: String,
+) -> CmdResult<()> {
+    let token = Zeroizing::new(token);
+    with_vault!(state, v => {
+        let token = if token.trim().is_empty() {
+            v.sync_config().map_err(friendly)?.map(|c| c.token.clone()).unwrap_or_default()
+        } else {
+            token.trim().to_string()
+        };
+        if token.is_empty() {
+            return Err("Please enter the sync token.".into());
+        }
+        let cfg = SyncConfig { server_url: server_url.trim().trim_end_matches('/').to_string(), token };
+        SyncClient::from_config(&cfg).map_err(friendly)?;
+        v.set_sync_config(&cfg).map_err(friendly)
+    })
+}
+
+#[tauri::command]
+async fn clear_sync_config(state: State<'_, AppState>) -> CmdResult<()> {
+    with_vault!(state, v => v.clear_sync_config().map_err(friendly))
+}
+
+#[tauri::command]
+async fn sync_now(state: State<'_, AppState>) -> CmdResult<SyncReport> {
+    with_vault!(state, v => {
+        let cfg = v.sync_config().map_err(friendly)?.ok_or("Sync is not set up for this vault yet")?;
+        let client = SyncClient::from_config(&cfg).map_err(friendly)?;
+        sync::sync_vault(v, &client).await.map_err(friendly)
+    })
+}
+
+#[tauri::command]
+async fn join_vault(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+    token: String,
+    vault_id: String,
+    password: String,
+    name: String,
+) -> CmdResult<VaultInfo> {
+    let cfg = SyncConfig {
+        server_url: server_url.trim().trim_end_matches('/').to_string(),
+        token: token.trim().to_string(),
+    };
+    join_remote(
+        &app,
+        &state,
+        cfg,
+        &vault_id,
+        Zeroizing::new(password),
+        &name,
+    )
+    .await
+}
+
+/// Pull an encrypted vault from the sync server into a new local file and
+/// unlock it (shared by manual entry and the pairing QR / setup code).
+async fn join_remote(
+    app: &AppHandle,
+    state: &AppState,
+    cfg: SyncConfig,
+    vault_id: &str,
+    password: Zeroizing<String>,
+    name: &str,
+) -> CmdResult<VaultInfo> {
+    let vault_id = vault_id.trim().to_string();
+    if !sync::valid_vault_id(&vault_id) {
+        return Err(
+            "That vault ID doesn't look right — copy it again from Settings on the other device."
+                .into(),
+        );
+    }
+    let dir = vault_dir(app)?;
+    if local_vault_with_id(&dir, &vault_id).is_some() {
+        return Err(
+            "This vault is already on this device — pick it from the vault list and unlock it."
+                .into(),
+        );
+    }
+    let name = if name.trim().is_empty() {
+        "Synced Vault"
+    } else {
+        name
+    };
+    let path = new_vault_path(&dir, name);
+    state.lock_all().await;
+    match sync::join_vault(&path, &vault_id, &password, &cfg).await {
+        Ok((mut v, _report)) => {
+            v.ensure_default_page().map_err(friendly)?;
+            let i = info(&v);
+            state.set_vault(v).await;
+            Ok(i)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            Err(friendly(e))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ pairing (QR / setup code)
+
+/// What the "Pair iPhone / Device" view on a computer that has the vault shows.
+#[derive(Serialize)]
+struct PairingView {
+    /// `data:image/svg+xml;base64,…` QR code (rendered locally).
+    qr: String,
+    vault_name: String,
+    server_url: String,
+}
+
+/// What a scanned / pasted setup code says — the token is deliberately not
+/// included; the Rust side re-parses the code itself when it is used.
+#[derive(Serialize)]
+struct PairingPreview {
+    server_url: String,
+    vault_id: String,
+    vault_name: String,
+}
+
+/// Pairing payload of the open vault (needs sync to be set up first). Never
+/// contains the master password or the data key.
+fn pairing_payload(v: &Vault) -> CmdResult<PairingPayload> {
+    let cfg = v.sync_config().map_err(friendly)?.ok_or(
+        "Set up the sync server address and token first (Settings → Sync), then pair a device.",
+    )?;
+    PairingPayload::new(
+        &cfg.server_url,
+        v.vault_id(),
+        &v.meta().vault_name,
+        &cfg.token,
+    )
+    .map_err(friendly)
+}
+
+#[tauri::command]
+async fn pairing_info(state: State<'_, AppState>) -> CmdResult<PairingView> {
+    with_vault!(state, v => {
+        let p = pairing_payload(v)?;
+        let uri = Zeroizing::new(p.to_uri());
+        Ok(PairingView {
+            qr: pairing::qr_svg_data_uri(&uri)?,
+            vault_name: p.vault_name.clone(),
+            server_url: p.server_url.clone(),
+        })
+    })
+}
+
+/// "Copy Setup Code": same clipboard auto-clear and wipe-on-lock as secrets.
+#[tauri::command]
+async fn copy_pairing_code(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    let uri = with_vault!(state, v => pairing_payload(v).map(|p| Zeroizing::new(p.to_uri())))?;
+    put_secret_on_clipboard(&app, &state, uri, Some(60))
+}
+
+#[tauri::command]
+fn preview_pairing_code(code: String) -> CmdResult<PairingPreview> {
+    let code = Zeroizing::new(code);
+    let p = PairingPayload::parse(&code).map_err(friendly)?;
+    Ok(PairingPreview {
+        server_url: p.server_url.clone(),
+        vault_id: p.vault_id.clone(),
+        vault_name: p.vault_name.clone(),
+    })
+}
+
+/// New device: pull the encrypted vault named by the setup code and unlock it
+/// with the master password (the only thing the user has to type).
+#[tauri::command]
+async fn join_vault_from_code(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+    password: String,
+    name: String,
+) -> CmdResult<VaultInfo> {
+    let code = Zeroizing::new(code);
+    let p = PairingPayload::parse(&code).map_err(friendly)?;
+    let name = if name.trim().is_empty() {
+        p.vault_name.clone()
+    } else {
+        name
+    };
+    let cfg = SyncConfig {
+        server_url: p.server_url.clone(),
+        token: p.token.clone(),
+    };
+    join_remote(
+        &app,
+        &state,
+        cfg,
+        &p.vault_id,
+        Zeroizing::new(password),
+        &name,
+    )
+    .await
+}
+
+/// Existing vault: take the sync server address + token from a setup code
+/// (only if the code is for this very vault).
+#[tauri::command]
+async fn apply_pairing_code(state: State<'_, AppState>, code: String) -> CmdResult<()> {
+    let code = Zeroizing::new(code);
+    let p = PairingPayload::parse(&code).map_err(friendly)?;
+    with_vault!(state, v => {
+        if p.vault_id != v.vault_id() {
+            return Err("This setup code is for a different vault. To add that vault to this device, lock this one and use “Join a synced vault” on the lock screen.".into());
+        }
+        let cfg = SyncConfig {
+            server_url: p.server_url.clone(),
+            token: p.token.clone(),
+        };
+        SyncClient::from_config(&cfg).map_err(friendly)?;
+        v.set_sync_config(&cfg).map_err(friendly)
+    })
+}
+
+// ------------------------------------------------------------------ misc
+
+/// Normalise a link clicked in a page; only http(s) and mailto are opened.
+pub fn normalize_external_url(input: &str) -> Result<String, String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Err("No address.".into());
+    }
+    let parsed = url::Url::parse(t)
+        .map_err(|_| "That doesn't look like a valid web address.".to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            if parsed.host_str().is_none_or(str::is_empty) {
+                return Err("That doesn't look like a valid web address.".into());
+            }
+        }
+        "mailto" => {}
+        other => {
+            return Err(format!(
+                "Only http://, https:// and mailto: links can be opened (got {other}:)."
+            ))
+        }
+    }
+    Ok(parsed.into())
+}
+
+#[tauri::command]
+async fn open_url(app: AppHandle, url: String) -> CmdResult<()> {
+    let normalized = normalize_external_url(&url)?;
+    tauri_plugin_opener::OpenerExt::opener(&app)
+        .open_url(&normalized, None::<&str>)
+        .map_err(|e| format!("Could not open the link: {e}"))
+}
+
+/// Which kind of build this is, so the UI can hide desktop-only features
+/// (auto-update, macOS menus) and switch to the phone layout.
+#[derive(Serialize)]
+struct PlatformInfo {
+    /// `"desktop"` or `"mobile"`.
+    kind: &'static str,
+    /// `"macos"`, `"windows"`, `"linux"`, `"ios"`, `"android"`.
+    os: &'static str,
+    mobile: bool,
+}
+
+#[tauri::command]
+fn platform_info() -> PlatformInfo {
+    PlatformInfo {
+        kind: if cfg!(mobile) { "mobile" } else { "desktop" },
+        os: std::env::consts::OS,
+        mobile: cfg!(mobile),
+    }
+}
+
+/// Offline Tidy (smart format) for the page toolbar. Pure text in, text out.
+#[tauri::command]
+fn tidy_text(text: String) -> String {
+    rvaultwiki_core::tidy::tidy(&text)
+}
+
+/// macOS menu bar without the default "Close Window" item, so ⌘W is free for
+/// the app to close the current wiki tab instead of the window.
+#[cfg(target_os = "macos")]
+fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    let app = Submenu::with_items(
+        h,
+        "rVaultWiki",
+        true,
+        &[
+            &P::about(h, None, None)?,
+            &P::separator(h)?,
+            &P::hide(h, None)?,
+            &P::hide_others(h, None)?,
+            &P::show_all(h, None)?,
+            &P::separator(h)?,
+            &P::quit(h, None)?,
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        h,
+        "Edit",
+        true,
+        &[
+            &P::undo(h, None)?,
+            &P::redo(h, None)?,
+            &P::separator(h)?,
+            &P::cut(h, None)?,
+            &P::copy(h, None)?,
+            &P::paste(h, None)?,
+            &P::select_all(h, None)?,
+        ],
+    )?;
+    let window = Submenu::with_items(h, "Window", true, &[&P::minimize(h, None)?])?;
+    Menu::with_items(h, &[&app, &edit, &window])
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu);
+    let builder = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init());
+    // Auto-update + relaunch exist on desktop only (iOS uses TestFlight/App Store).
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+    // Face ID / passcode prompts on iPhone (native Swift plugin, built by Xcode).
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_biometric::init());
+    // Camera QR scanner for the "Scan Setup QR" pairing flow on iPhone.
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    builder
+        .manage(AppState::default())
+        .setup(|app| {
+            spawn_auto_lock(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_vaults,
+            create_vault,
+            open_vault,
+            lock_vault,
+            touch_activity,
+            vault_info,
+            rename_vault,
+            change_password,
+            export_vault_backup,
+            list_pages,
+            recent_pages,
+            get_page,
+            open_page_by_name,
+            create_page,
+            save_page,
+            delete_page,
+            set_default_page,
+            find_links,
+            detect_secrets_in_text,
+            suggest_secret_from_selection,
+            set_page_no_autolink,
+            unlink_word_on_page,
+            relink_word_on_page,
+            get_link_settings,
+            set_autolink_camelcase,
+            set_autolink_word_ignored,
+            dismiss_secret,
+            undismiss_secret,
+            clear_dismissed_secrets,
+            search,
+            list_secrets,
+            reveal_secret,
+            add_secret,
+            update_secret,
+            delete_secret,
+            extract_secret,
+            extract_all_secrets,
+            copy_secret,
+            attachment_data_url,
+            add_attachment_file,
+            add_attachment_bytes,
+            export_attachment,
+            delete_attachment,
+            get_ui_state,
+            set_ui_state,
+            quick_unlock_status,
+            set_quick_unlock,
+            quick_unlock_vault,
+            set_unlock_pin,
+            pin_unlock_vault,
+            inspect_vpdoc,
+            import_vpdoc,
+            import_vpdoc_into_open,
+            tidy_text,
+            get_sync_config,
+            set_sync_config,
+            clear_sync_config,
+            sync_now,
+            join_vault,
+            pairing_info,
+            copy_pairing_code,
+            preview_pairing_code,
+            join_vault_from_code,
+            apply_pairing_code,
+            open_url,
+            platform_info,
+            updater::app_version,
+            updater::check_for_update,
+            updater::install_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running rVaultWiki");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_file_names_are_safe_and_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = new_vault_path(dir.path(), "Home Wiki/../x");
+        assert_eq!(p.parent().unwrap(), dir.path());
+        assert!(p
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("Home_Wiki"));
+        std::fs::write(&p, b"x").unwrap();
+        assert_ne!(p, new_vault_path(dir.path(), "Home Wiki/../x"));
+        assert_eq!(
+            new_vault_path(dir.path(), "???").file_name().unwrap(),
+            "vault.vault"
+        );
+    }
+
+    #[test]
+    fn only_vaults_in_the_vault_folder_can_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let canon = dir.path().canonicalize().unwrap();
+        let good = canon.join("a.vault");
+        std::fs::write(&good, b"x").unwrap();
+        assert!(check_in_dir(&canon, good.to_str().unwrap()).is_ok());
+        let other = canon.join("a.txt");
+        std::fs::write(&other, b"x").unwrap();
+        assert!(check_in_dir(&canon, other.to_str().unwrap()).is_err());
+        let sub = canon.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("b.vault"), b"x").unwrap();
+        let sneaky = format!("{}/sub/../sub/b.vault", canon.display());
+        assert!(check_in_dir(&canon, &sneaky).is_err());
+        assert!(check_in_dir(&canon, "/nonexistent/x.vault").is_err());
+    }
+
+    #[test]
+    fn auto_lock_follows_ui_minutes_with_grace() {
+        let s = AppState::default();
+        assert_eq!(s.backend_limit(), Duration::from_secs(11 * 60));
+        s.set_auto_lock_minutes(0);
+        assert_eq!(s.backend_limit(), Duration::from_secs(2 * 60));
+        s.set_auto_lock_minutes(10_000);
+        assert_eq!(s.backend_limit(), Duration::from_secs(241 * 60));
+        assert!(!idle_expired(Duration::from_secs(60), s.backend_limit()));
+        assert!(idle_expired(Duration::MAX, s.backend_limit()));
+    }
+
+    #[test]
+    fn clipboard_secret_is_remembered_once() {
+        let s = AppState::default();
+        s.remember_clipboard_secret("hunter2");
+        assert_eq!(
+            s.take_clipboard_secret().as_deref().map(String::as_str),
+            Some("hunter2")
+        );
+        assert!(s.take_clipboard_secret().is_none());
+    }
+
+    #[test]
+    fn clipboard_delay_defaults_to_30s_and_is_capped() {
+        assert_eq!(clipboard_clear_secs(None), 30);
+        assert_eq!(clipboard_clear_secs(Some(0)), 30);
+        assert_eq!(clipboard_clear_secs(Some(10)), 10);
+        assert_eq!(clipboard_clear_secs(Some(u64::MAX)), MAX_CLIPBOARD_SECS);
+    }
+
+    #[test]
+    fn new_passwords_need_eight_chars() {
+        assert!(check_new_password("1234567").is_err());
+        assert!(check_new_password("12345678").is_ok());
+    }
+
+    #[test]
+    fn secret_view_never_contains_the_value() {
+        let s = PageSecret::new(
+            Uuid::new_v4(),
+            "Prod DB",
+            SecretKind::Password,
+            "correct-horse-battery",
+        );
+        let j = serde_json::to_string(&SecretView::from(&s)).unwrap();
+        assert!(!j.contains("correct-horse"), "{j}");
+        assert!(j.contains("Prod DB"));
+    }
+
+    #[test]
+    fn external_urls_are_restricted() {
+        assert_eq!(
+            normalize_external_url("https://Example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert!(normalize_external_url("mailto:a@example.com").is_ok());
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "smb://x/y",
+            "https://",
+            "",
+            "vbscript:x",
+        ] {
+            assert!(normalize_external_url(bad).is_err(), "{bad}");
+        }
+    }
+}

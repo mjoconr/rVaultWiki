@@ -1,0 +1,1653 @@
+//! Whole-vault encrypted storage on top of SQLite.
+//!
+//! The `.vault` SQLite file contains **only**:
+//! * a header with the vault id and the password-wrapped key bundle
+//!   (Argon2id salt/params + XChaCha20-Poly1305-wrapped data key),
+//! * one row per record: random UUID, timestamp, device id, deleted flag and
+//!   an XChaCha20-Poly1305 ciphertext of the entire record (page name, body,
+//!   aliases, categories, secret values, attachment bytes…) bound to
+//!   `vault_id + record_id`, and
+//! * a small `local_state` table (device id, sync cursor, and the sync
+//!   settings / open tabs — both encrypted with the vault key).
+//!
+//! Nothing human-readable is ever written to disk. Decrypted records live in
+//! RAM only while the vault is unlocked and are zeroized when it is dropped.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::crypto::{self, KdfParams, KeyBundle, SecretKey};
+use crate::model::*;
+use crate::secrets::{self, SecretCandidate, SecretMeta};
+use crate::sync::Envelope;
+use crate::wiki::{LinkCache, LinkMatcher, LinkRules, LinkSpan, PageRef, SearchHit, SearchIndex};
+use crate::{format_utc, now_ms, Error, Result};
+
+const FORMAT: i64 = 1;
+const SYNC_CONFIG_AAD_ID: &str = "__sync_config__";
+const UI_STATE_AAD_ID: &str = "__ui_state__";
+
+/// Per-vault sync settings (stored encrypted in the local vault file only).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncConfig {
+    pub server_url: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for SyncConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncConfig")
+            .field("server_url", &self.server_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Summary of one sync merge step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyReport {
+    pub applied: usize,
+    pub conflicts: usize,
+    pub conflict_copies: usize,
+    pub rejected: usize,
+}
+
+/// Counts for the UI / CLI (no content).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultStats {
+    pub pages: usize,
+    pub secrets: usize,
+    pub attachments: usize,
+    pub pages_with_detected_secrets: usize,
+}
+
+struct RecordRow {
+    updated_at: i64,
+    device_id: String,
+    deleted: bool,
+    ciphertext: Vec<u8>,
+    base: Option<Vec<u8>>,
+    dirty: bool,
+}
+
+pub struct Vault {
+    conn: Connection,
+    path: PathBuf,
+    vault_id: String,
+    key: SecretKey,
+    bundle: KeyBundle,
+    device_id: String,
+    meta: VaultMeta,
+    pages: HashMap<Uuid, Page>,
+    secrets: HashMap<Uuid, PageSecret>,
+    attachments: HashMap<Uuid, Attachment>,
+    index: SearchIndex,
+    /// Derived link/secret-flag caches (RAM only; wiped with the vault).
+    cache: Mutex<LinkCache>,
+}
+
+impl Drop for Vault {
+    /// Locking = dropping the vault: wipe every decrypted page, secret and
+    /// attachment from memory. The data key is a [`SecretKey`] and zeroizes on
+    /// its own; the search index wipes itself too.
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl std::fmt::Debug for Vault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vault")
+            .field("path", &self.path)
+            .field("vault_id", &self.vault_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Create `path` as a new, empty file readable only by the current user
+/// (`0600` on Unix). Fails if the file already exists.
+fn create_private_file(path: &Path) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(Error::AlreadyExists(path.display().to_string()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Tighten an existing vault file to `0600` on Unix.
+fn restrict_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn open_conn(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         PRAGMA secure_delete=ON;
+         CREATE TABLE IF NOT EXISTS header (
+             id INTEGER PRIMARY KEY CHECK (id = 1),
+             format INTEGER NOT NULL,
+             vault_id TEXT NOT NULL,
+             keybundle TEXT NOT NULL,
+             created_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS records (
+             record_id TEXT PRIMARY KEY,
+             updated_at INTEGER NOT NULL,
+             device_id TEXT NOT NULL,
+             deleted INTEGER NOT NULL DEFAULT 0,
+             ciphertext BLOB NOT NULL,
+             base BLOB,
+             dirty INTEGER NOT NULL DEFAULT 1
+         );
+         CREATE TABLE IF NOT EXISTS local_state (
+             key TEXT PRIMARY KEY,
+             value BLOB NOT NULL
+         );",
+    )?;
+    Ok(conn)
+}
+
+/// Payload content with volatile bookkeeping fields removed (for equality).
+fn content_value(p: &RecordPayload) -> Result<Value> {
+    let mut v = serde_json::to_value(p)?;
+    if let Some(data) = v.get_mut("data").and_then(Value::as_object_mut) {
+        for k in ["modified_at", "updated_at", "device_id"] {
+            data.remove(k);
+        }
+    }
+    Ok(v)
+}
+
+fn welcome_body(vault_name: &str) -> String {
+    format!(
+        "# {vault_name}\n\nWelcome to your new rVaultWiki vault.\n\n\
+         * Type a page name anywhere and it links itself automatically.\n\
+         * Use [[New Page]] to create a page that doesn't exist yet.\n\
+         * Paste API keys or passwords and rVaultWiki offers to move them into the \
+         encrypted Secrets drawer for this page.\n"
+    )
+}
+
+impl Vault {
+    // ------------------------------------------------------------------ lifecycle
+
+    /// Create a new vault with production Argon2id parameters.
+    pub fn create(path: impl AsRef<Path>, name: &str, password: &str) -> Result<Self> {
+        Self::create_with_kdf(path, name, password, KdfParams::recommended())
+    }
+
+    pub fn create_with_kdf(
+        path: impl AsRef<Path>,
+        name: &str,
+        password: &str,
+        kdf: KdfParams,
+    ) -> Result<Self> {
+        if password.chars().count() < 4 {
+            return Err(Error::Invalid(
+                "master password must be at least 4 characters".into(),
+            ));
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Invalid("vault name must not be empty".into()));
+        }
+        let vault_id = Uuid::new_v4().to_string();
+        let dek = SecretKey::generate();
+        let bundle = KeyBundle::create(&vault_id, password, kdf, &dek)?;
+        let mut v = Self::init_file(path.as_ref(), bundle, dek)?;
+        v.set_meta(VaultMeta {
+            vault_name: name.to_string(),
+            ..Default::default()
+        })?;
+        Ok(v)
+    }
+
+    /// Create the default `Index` page if the vault has no pages yet.
+    pub fn ensure_default_page(&mut self) -> Result<Uuid> {
+        if let Some(id) = self.default_page_id() {
+            return Ok(id);
+        }
+        let body = welcome_body(&self.meta.vault_name);
+        let page = self.create_page(DEFAULT_PAGE_NAME, &body)?;
+        self.set_default_page(Some(page.id))?;
+        Ok(page.id)
+    }
+
+    /// Create a local vault file from a key bundle fetched from the sync server
+    /// (joining an existing vault on a new device).
+    pub fn create_from_bundle(
+        path: impl AsRef<Path>,
+        bundle: KeyBundle,
+        password: &str,
+    ) -> Result<Self> {
+        let dek = bundle.unlock(password)?;
+        let v = Self::init_file(path.as_ref(), bundle, dek)?;
+        v.set_local("keyring_pushed", b"1")?;
+        Ok(v)
+    }
+
+    fn init_file(path: &Path, bundle: KeyBundle, dek: SecretKey) -> Result<Self> {
+        create_private_file(path)?;
+        let conn = open_conn(path)?;
+        conn.execute(
+            "INSERT INTO header (id, format, vault_id, keybundle, created_at) VALUES (1, ?1, ?2, ?3, ?4)",
+            params![FORMAT, bundle.vault_id, serde_json::to_string(&bundle)?, now_ms()],
+        )?;
+        let device_id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO local_state (key, value) VALUES ('device_id', ?1)",
+            params![device_id.as_bytes()],
+        )?;
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+            vault_id: bundle.vault_id.clone(),
+            key: dek,
+            bundle,
+            device_id,
+            meta: VaultMeta::default(),
+            pages: HashMap::new(),
+            secrets: HashMap::new(),
+            attachments: HashMap::new(),
+            index: SearchIndex::new(),
+            cache: Mutex::default(),
+        })
+    }
+
+    /// Unlock an existing vault. Wrong password → [`Error::WrongPassword`].
+    pub fn open(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        Self::open_inner(path.as_ref(), |bundle| bundle.unlock(password))
+    }
+
+    /// Unlock with a data key previously obtained from [`Self::export_data_key`]
+    /// (OS keychain "Quick Unlock"). A wrong key is reported as a wrong password.
+    pub fn open_with_key(path: impl AsRef<Path>, key: &[u8]) -> Result<Self> {
+        let key = SecretKey::from_bytes(key)?;
+        Self::open_inner(path.as_ref(), |_| Ok(key)).map_err(|e| match e {
+            Error::Decrypt => Error::WrongPassword,
+            other => other,
+        })
+    }
+
+    fn open_inner(
+        path: &Path,
+        unlock: impl FnOnce(&KeyBundle) -> Result<SecretKey>,
+    ) -> Result<Self> {
+        if !path.exists() {
+            return Err(Error::NotFound(path.display().to_string()));
+        }
+        restrict_permissions(path)?;
+        let conn = open_conn(path)?;
+        let (vault_id, bundle_json): (String, String) = conn
+            .query_row(
+                "SELECT vault_id, keybundle FROM header WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| Error::Invalid("not an rVaultWiki vault".into()))?;
+        let bundle: KeyBundle = serde_json::from_str(&bundle_json)?;
+        if bundle.vault_id != vault_id {
+            return Err(Error::Invalid("vault header mismatch".into()));
+        }
+        let key = unlock(&bundle)?;
+        let device_id: String = conn
+            .query_row(
+                "SELECT value FROM local_state WHERE key = 'device_id'",
+                [],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut v = Self {
+            conn,
+            path: path.to_path_buf(),
+            vault_id,
+            key,
+            bundle,
+            device_id,
+            meta: VaultMeta::default(),
+            pages: HashMap::new(),
+            secrets: HashMap::new(),
+            attachments: HashMap::new(),
+            index: SearchIndex::new(),
+            cache: Mutex::default(),
+        };
+        v.reload()?;
+        Ok(v)
+    }
+
+    /// Lock the vault (drops it, zeroizing every decrypted record and the key).
+    pub fn lock(self) {
+        drop(self);
+    }
+
+    /// Re-read and decrypt every record into memory.
+    fn reload(&mut self) -> Result<()> {
+        self.wipe();
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT record_id, ciphertext FROM records WHERE deleted = 0")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (id, ct) in rows {
+            if id == KEYRING_RECORD_ID {
+                continue;
+            }
+            match self.decrypt_payload(&id, &ct)? {
+                RecordPayload::Page(p) => {
+                    self.index.upsert(&p);
+                    self.pages.insert(p.id, p);
+                }
+                RecordPayload::Secret(s) => {
+                    self.secrets.insert(s.id, s);
+                }
+                RecordPayload::Attachment(a) => {
+                    self.attachments.insert(a.id, a);
+                }
+                RecordPayload::Meta(m) => self.meta = m,
+            }
+        }
+        self.sync_link_rules();
+        Ok(())
+    }
+
+    fn wipe(&mut self) {
+        for p in self.pages.values_mut() {
+            p.zeroize();
+        }
+        for s in self.secrets.values_mut() {
+            s.zeroize();
+        }
+        for a in self.attachments.values_mut() {
+            a.zeroize();
+        }
+        self.pages.clear();
+        self.secrets.clear();
+        self.attachments.clear();
+        self.meta.zeroize();
+        self.index.clear();
+        self.cache().clear();
+    }
+
+    fn cache(&self) -> MutexGuard<'_, LinkCache> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ------------------------------------------------------------------ accessors
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn vault_id(&self) -> &str {
+        &self.vault_id
+    }
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+    pub fn meta(&self) -> &VaultMeta {
+        &self.meta
+    }
+    pub fn key_bundle(&self) -> &KeyBundle {
+        &self.bundle
+    }
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+    pub fn page(&self, id: Uuid) -> Option<&Page> {
+        self.pages.get(&id)
+    }
+    pub fn pages(&self) -> impl Iterator<Item = &Page> {
+        self.pages.values()
+    }
+
+    /// Find a page by display name or alias (case-insensitive).
+    pub fn page_by_name(&self, name: &str) -> Option<&Page> {
+        let key = page_key(name);
+        if key.is_empty() {
+            return None;
+        }
+        self.pages
+            .values()
+            .find(|p| p.key == key)
+            .or_else(|| self.pages.values().find(|p| p.link_keys().contains(&key)))
+    }
+
+    /// All pages, sorted by name.
+    pub fn list_pages(&self) -> Vec<PageRef> {
+        let mut v: Vec<PageRef> = self.pages.values().map(PageRef::from).collect();
+        v.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        v
+    }
+
+    /// Most recently modified pages first.
+    pub fn recent_pages(&self, limit: usize) -> Vec<PageRef> {
+        let mut v: Vec<PageRef> = self.pages.values().map(PageRef::from).collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
+        v.truncate(limit);
+        v
+    }
+
+    /// The home page: the configured default, else `Index`, else the first page.
+    pub fn default_page_id(&self) -> Option<Uuid> {
+        self.meta
+            .default_page_id
+            .filter(|id| self.pages.contains_key(id))
+            .or_else(|| self.page_by_name(DEFAULT_PAGE_NAME).map(|p| p.id))
+            .or_else(|| self.list_pages().first().map(|p| p.id))
+    }
+
+    pub fn stats(&self) -> VaultStats {
+        VaultStats {
+            pages: self.pages.len(),
+            secrets: self.secrets.len(),
+            attachments: self.attachments.len(),
+            pages_with_detected_secrets: {
+                let mut cache = self.cache();
+                self.pages
+                    .values()
+                    .filter(|p| cache.has_detected_secrets(p))
+                    .count()
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------ crypto helpers
+
+    fn encrypt_payload(&self, record_id: &str, payload: &RecordPayload) -> Result<Vec<u8>> {
+        let plain = Zeroizing::new(serde_json::to_vec(payload)?);
+        crypto::encrypt(
+            &self.key,
+            &plain,
+            &crypto::record_aad(&self.vault_id, record_id),
+        )
+    }
+
+    fn decrypt_payload(&self, record_id: &str, ct: &[u8]) -> Result<RecordPayload> {
+        let plain = crypto::decrypt(
+            &self.key,
+            ct,
+            &crypto::record_aad(&self.vault_id, record_id),
+        )?;
+        let payload: RecordPayload = serde_json::from_slice(&plain)?;
+        // The record id is authenticated (AAD); the id inside must agree.
+        let inner = match &payload {
+            RecordPayload::Page(p) => p.id.to_string(),
+            RecordPayload::Secret(s) => s.id.to_string(),
+            RecordPayload::Attachment(a) => a.id.to_string(),
+            RecordPayload::Meta(_) => META_RECORD_ID.to_string(),
+        };
+        if inner != record_id {
+            return Err(Error::Invalid("record id mismatch".into()));
+        }
+        Ok(payload)
+    }
+
+    fn row(&self, record_id: &str) -> Result<Option<RecordRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT updated_at, device_id, deleted, ciphertext, base, dirty FROM records WHERE record_id = ?1",
+                params![record_id],
+                |r| {
+                    Ok(RecordRow {
+                        updated_at: r.get(0)?,
+                        device_id: r.get(1)?,
+                        deleted: r.get::<_, i64>(2)? != 0,
+                        ciphertext: r.get(3)?,
+                        base: r.get(4)?,
+                        dirty: r.get::<_, i64>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_row(
+        &self,
+        record_id: &str,
+        updated_at: i64,
+        device_id: &str,
+        deleted: bool,
+        ciphertext: &[u8],
+        base: Option<&[u8]>,
+        dirty: bool,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO records (record_id, updated_at, device_id, deleted, ciphertext, base, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(record_id) DO UPDATE SET updated_at = ?2, device_id = ?3, deleted = ?4,
+                 ciphertext = ?5, base = ?6, dirty = ?7",
+            params![record_id, updated_at, device_id, i64::from(deleted), ciphertext, base, i64::from(dirty)],
+        )?;
+        Ok(())
+    }
+
+    fn next_timestamp(&self, record_id: &str) -> Result<i64> {
+        let prev = self.row(record_id)?.map(|r| r.updated_at).unwrap_or(0);
+        Ok(now_ms().max(prev + 1))
+    }
+
+    /// Local edit: encrypt & store, mark dirty (keeps the existing sync base).
+    fn store_local(&self, record_id: &str, payload: &RecordPayload, ts: i64) -> Result<()> {
+        let ct = self.encrypt_payload(record_id, payload)?;
+        let base = self.row(record_id)?.and_then(|r| r.base);
+        self.write_row(
+            record_id,
+            ts,
+            &self.device_id,
+            false,
+            &ct,
+            base.as_deref(),
+            true,
+        )
+    }
+
+    /// Local delete: authenticated tombstone, marked dirty.
+    fn store_tombstone(&self, record_id: &str) -> Result<()> {
+        let Some(row) = self.row(record_id)? else {
+            return Ok(());
+        };
+        let ts = now_ms().max(row.updated_at + 1);
+        let t = crypto::seal_tombstone(&self.key, &self.vault_id, record_id)?;
+        self.write_row(
+            record_id,
+            ts,
+            &self.device_id,
+            true,
+            &t,
+            row.base.as_deref(),
+            true,
+        )
+    }
+
+    fn in_transaction<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN")?;
+        match f(self) {
+            Ok(v) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                // Memory may be ahead of disk now; re-sync it.
+                let _ = self.reload();
+                Err(e)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ meta
+
+    fn set_meta(&mut self, mut meta: VaultMeta) -> Result<()> {
+        let ts = self.next_timestamp(META_RECORD_ID)?;
+        meta.updated_at = ts;
+        meta.device_id = self.device_id.clone();
+        self.store_local(META_RECORD_ID, &RecordPayload::Meta(meta.clone()), ts)?;
+        self.meta = meta;
+        Ok(())
+    }
+
+    pub fn set_vault_name(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Invalid("vault name must not be empty".into()));
+        }
+        let mut m = self.meta.clone();
+        m.vault_name = name.to_string();
+        self.set_meta(m)
+    }
+
+    pub fn set_default_page(&mut self, id: Option<Uuid>) -> Result<()> {
+        if let Some(id) = id {
+            if !self.pages.contains_key(&id) {
+                return Err(Error::NotFound(format!("page {id}")));
+            }
+        }
+        let mut m = self.meta.clone();
+        m.default_page_id = id;
+        self.set_meta(m)
+    }
+
+    // ------------------------------------------------------------------ pages
+
+    fn check_name_free(&self, name: &str, except: Option<Uuid>) -> Result<String> {
+        let key = page_key(name);
+        if key.is_empty() {
+            return Err(Error::Invalid("page name must not be empty".into()));
+        }
+        if key.starts_with("secret:") || key.starts_with("attachment:") {
+            return Err(Error::Invalid(
+                "page names can't start with secret: or attachment:".into(),
+            ));
+        }
+        if self
+            .pages
+            .values()
+            .any(|p| p.key == key && Some(p.id) != except)
+        {
+            return Err(Error::AlreadyExists(format!(
+                "a page named \"{}\"",
+                name.trim()
+            )));
+        }
+        Ok(key)
+    }
+
+    /// Create a new page. Names are unique (case-insensitive).
+    pub fn create_page(&mut self, name: &str, body_md: &str) -> Result<Page> {
+        self.check_name_free(name, None)?;
+        self.save_page(Page::new(name, body_md))
+    }
+
+    /// Insert or update a page (name, aliases, categories, body…).
+    pub fn save_page(&mut self, mut page: Page) -> Result<Page> {
+        page.display_name = page
+            .display_name
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        page.key = self.check_name_free(&page.display_name, Some(page.id))?;
+        page.aliases = page
+            .aliases
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        page.categories = page
+            .categories
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if let Some(existing) = self.pages.get(&page.id) {
+            if existing == &page {
+                return Ok(page);
+            }
+            page.created_at = existing.created_at;
+        }
+        let rid = page.id.to_string();
+        let ts = self.next_timestamp(&rid)?;
+        page.modified_at = ts;
+        page.deleted = false;
+        page.device_id = self.device_id.clone();
+        self.store_local(&rid, &RecordPayload::Page(page.clone()), ts)?;
+        self.index.upsert(&page);
+        self.cache().page_changed(self.pages.get(&page.id), &page);
+        self.pages.insert(page.id, page.clone());
+        Ok(page)
+    }
+
+    /// Update only the Markdown body of a page.
+    pub fn update_page_body(&mut self, id: Uuid, body_md: &str) -> Result<Page> {
+        let mut p = self
+            .pages
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("page {id}")))?;
+        p.body_md = body_md.to_string();
+        self.save_page(p)
+    }
+
+    /// Delete a page together with its secrets and attachments.
+    pub fn delete_page(&mut self, id: Uuid) -> Result<()> {
+        if !self.pages.contains_key(&id) {
+            return Err(Error::NotFound(format!("page {id}")));
+        }
+        let secret_ids: Vec<Uuid> = self
+            .secrets
+            .values()
+            .filter(|s| s.page_id == id)
+            .map(|s| s.id)
+            .collect();
+        let att_ids: Vec<Uuid> = self
+            .attachments
+            .values()
+            .filter(|a| a.page_id == id)
+            .map(|a| a.id)
+            .collect();
+        self.in_transaction(|v| {
+            for sid in &secret_ids {
+                v.store_tombstone(&sid.to_string())?;
+            }
+            for aid in &att_ids {
+                v.store_tombstone(&aid.to_string())?;
+            }
+            v.store_tombstone(&id.to_string())
+        })?;
+        for sid in secret_ids {
+            if let Some(mut s) = self.secrets.remove(&sid) {
+                s.zeroize();
+            }
+        }
+        for aid in att_ids {
+            if let Some(mut a) = self.attachments.remove(&aid) {
+                a.zeroize();
+            }
+        }
+        if let Some(mut p) = self.pages.remove(&id) {
+            p.zeroize();
+        }
+        self.index.remove(id);
+        self.cache().page_removed(id);
+        if self.meta.default_page_id == Some(id) {
+            self.set_default_page(None)?;
+        }
+        let mut ui = self.ui_state()?;
+        if ui.open_tab_page_ids.contains(&id) || ui.active_tab_page_id == Some(id) {
+            ui.open_tab_page_ids.retain(|t| *t != id);
+            if ui.active_tab_page_id == Some(id) {
+                ui.active_tab_page_id = ui.open_tab_page_ids.first().copied();
+            }
+            self.set_ui_state(&ui)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ wiki
+
+    /// Matcher over every page name and alias.
+    ///
+    /// Cached; rebuilt only when a page name, alias or auto-link opt-out changes.
+    pub fn link_matcher(&self) -> Arc<LinkMatcher> {
+        self.cache().matcher(&self.pages)
+    }
+
+    /// Links inside arbitrary text (e.g. the editor's unsaved buffer).
+    ///
+    /// `exclude` is the page being edited: it is never linked to itself and
+    /// its `unlinked_words` are skipped for automatic links. Vault-wide link
+    /// settings (CamelCase WikiWords, ignored words) apply too.
+    pub fn find_links(&self, text: &str, exclude: Option<Uuid>) -> Vec<LinkSpan> {
+        let unlinked: &[String] = exclude
+            .and_then(|id| self.pages.get(&id))
+            .map_or(&[], |p| p.unlinked_words.as_slice());
+        let rules = self.link_rules();
+        self.link_matcher()
+            .find_links_ruled(text, exclude, unlinked, &rules)
+    }
+
+    /// Vault-wide auto-link settings from the (synced) vault metadata.
+    pub fn link_rules(&self) -> LinkRules {
+        LinkRules {
+            camelcase: self.meta.autolink_camelcase,
+            ignored: self.meta.ignored_autolink_words.clone(),
+        }
+    }
+
+    fn sync_link_rules(&self) {
+        let rules = self.link_rules();
+        self.cache().set_rules(rules);
+    }
+
+    /// Turn CamelCase WikiWord auto-linking on or off for the whole vault.
+    pub fn set_autolink_camelcase(&mut self, on: bool) -> Result<()> {
+        let mut m = self.meta.clone();
+        m.autolink_camelcase = on;
+        self.set_meta(m)?;
+        self.sync_link_rules();
+        Ok(())
+    }
+
+    /// Never auto-link `word` anywhere in the vault (explicit `[[word]]`
+    /// links still work).
+    pub fn ignore_autolink_word(&mut self, word: &str) -> Result<()> {
+        let key = page_key(word);
+        if key.is_empty() {
+            return Err(Error::Invalid("nothing to ignore".into()));
+        }
+        let mut m = self.meta.clone();
+        if !m.ignored_autolink_words.iter().any(|w| page_key(w) == key) {
+            m.ignored_autolink_words.push(key);
+            self.set_meta(m)?;
+            self.sync_link_rules();
+        }
+        Ok(())
+    }
+
+    /// Undo [`ignore_autolink_word`](Self::ignore_autolink_word).
+    pub fn unignore_autolink_word(&mut self, word: &str) -> Result<()> {
+        let key = page_key(word);
+        let mut m = self.meta.clone();
+        let before = m.ignored_autolink_words.len();
+        m.ignored_autolink_words.retain(|w| page_key(w) != key);
+        if m.ignored_autolink_words.len() != before {
+            self.set_meta(m)?;
+            self.sync_link_rules();
+        }
+        Ok(())
+    }
+
+    fn update_page_with(&mut self, id: Uuid, f: impl FnOnce(&mut Page)) -> Result<Page> {
+        let mut p = self
+            .pages
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("page {id}")))?;
+        f(&mut p);
+        self.save_page(p)
+    }
+
+    /// Opt a page's title and aliases in or out of *automatic* linking in
+    /// other pages (explicit `[[Title]]` links keep working).
+    pub fn set_page_no_autolink(&mut self, id: Uuid, no_autolink: bool) -> Result<Page> {
+        self.update_page_with(id, |p| p.no_autolink = no_autolink)
+    }
+
+    /// Stop `word` (case-insensitive) auto-linking on page `id`.
+    pub fn unlink_word_on_page(&mut self, id: Uuid, word: &str) -> Result<Page> {
+        let key = page_key(word);
+        if key.is_empty() {
+            return Err(Error::Invalid("nothing to unlink".into()));
+        }
+        self.update_page_with(id, |p| {
+            if !p.unlinked_words.iter().any(|w| page_key(w) == key) {
+                p.unlinked_words.push(key);
+            }
+        })
+    }
+
+    /// Undo [`unlink_word_on_page`](Self::unlink_word_on_page).
+    pub fn relink_word_on_page(&mut self, id: Uuid, word: &str) -> Result<Page> {
+        let key = page_key(word);
+        self.update_page_with(id, |p| p.unlinked_words.retain(|w| page_key(w) != key))
+    }
+
+    /// Mark a detected value (by SHA-256 fingerprint) "not a secret" on page `id`.
+    pub fn dismiss_secret_on_page(&mut self, id: Uuid, fingerprint: &str) -> Result<Page> {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        if fp.len() != 64 || !fp.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Invalid("invalid secret fingerprint".into()));
+        }
+        self.update_page_with(id, |p| {
+            if !p.dismissed_secrets.contains(&fp) {
+                p.dismissed_secrets.push(fp);
+            }
+        })
+    }
+
+    /// Undo "Not a secret" for one value (by SHA-256 fingerprint) on page `id`,
+    /// leaving the page's other dismissals alone.
+    pub fn undismiss_secret_on_page(&mut self, id: Uuid, fingerprint: &str) -> Result<Page> {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        if fp.len() != 64 || !fp.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::Invalid("invalid secret fingerprint".into()));
+        }
+        self.update_page_with(id, |p| p.dismissed_secrets.retain(|f| *f != fp))
+    }
+
+    /// Forget every "not a secret" dismissal on page `id`.
+    pub fn clear_dismissed_secrets(&mut self, id: Uuid) -> Result<Page> {
+        self.update_page_with(id, |p| p.dismissed_secrets.clear())
+    }
+
+    /// Pages linking to `page_id` (auto-links and explicit links), sorted by
+    /// name. Served from the cached link graph, so it does not scan the vault.
+    pub fn backlinks_for(&self, page_id: Uuid) -> Vec<PageRef> {
+        let ids = self.cache().backlink_ids(&self.pages, page_id);
+        let mut out: Vec<PageRef> = ids
+            .iter()
+            .filter_map(|id| self.pages.get(id))
+            .map(PageRef::from)
+            .collect();
+        out.sort_by_key(|r| r.display_name.to_lowercase());
+        out
+    }
+
+    /// Full-text search over names, aliases, categories and bodies. Secret
+    /// values are never indexed and unextracted secrets are masked.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        self.index.search(query, limit)
+    }
+
+    // ------------------------------------------------------------------ secrets
+
+    pub fn secrets_for(&self, page_id: Uuid) -> Vec<&PageSecret> {
+        let mut v: Vec<&PageSecret> = self
+            .secrets
+            .values()
+            .filter(|s| s.page_id == page_id)
+            .collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        v
+    }
+
+    pub fn secret(&self, id: Uuid) -> Option<&PageSecret> {
+        self.secrets.get(&id)
+    }
+
+    pub fn secret_count(&self) -> usize {
+        self.secrets.len()
+    }
+
+    fn store_secret(&mut self, mut s: PageSecret) -> Result<PageSecret> {
+        if !self.pages.contains_key(&s.page_id) {
+            return Err(Error::NotFound(format!("page {}", s.page_id)));
+        }
+        s.label = secrets::sanitize_label(&s.label);
+        let tidy = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        s.username = tidy(s.username.take());
+        s.url = tidy(s.url.take());
+        let rid = s.id.to_string();
+        if let Some(existing) = self.secrets.get(&s.id) {
+            s.created_at = existing.created_at;
+            s.page_id = existing.page_id;
+        }
+        let ts = self.next_timestamp(&rid)?;
+        s.modified_at = ts;
+        s.deleted = false;
+        s.device_id = self.device_id.clone();
+        self.store_local(&rid, &RecordPayload::Secret(s.clone()), ts)?;
+        self.secrets.insert(s.id, s.clone());
+        Ok(s)
+    }
+
+    /// Add a secret to a page by hand.
+    pub fn add_secret(
+        &mut self,
+        page_id: Uuid,
+        label: &str,
+        kind: SecretKind,
+        value: &str,
+        notes: &str,
+    ) -> Result<PageSecret> {
+        self.add_secret_full(page_id, label, kind, value, notes, None, None)
+    }
+
+    /// [`add_secret`](Self::add_secret) with the account name and URL it belongs to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_secret_full(
+        &mut self,
+        page_id: Uuid,
+        label: &str,
+        kind: SecretKind,
+        value: &str,
+        notes: &str,
+        username: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<PageSecret> {
+        let mut s = PageSecret::new(page_id, label, kind, value);
+        s.notes = notes.to_string();
+        s.username = username.map(String::from);
+        s.url = url.map(String::from);
+        self.store_secret(s)
+    }
+
+    /// Update an existing secret (label, kind, value, notes).
+    pub fn update_secret(&mut self, s: PageSecret) -> Result<PageSecret> {
+        if !self.secrets.contains_key(&s.id) {
+            return Err(Error::NotFound(format!("secret {}", s.id)));
+        }
+        self.store_secret(s)
+    }
+
+    pub fn delete_secret(&mut self, id: Uuid) -> Result<()> {
+        if !self.secrets.contains_key(&id) {
+            return Err(Error::NotFound(format!("secret {id}")));
+        }
+        self.store_tombstone(&id.to_string())?;
+        if let Some(mut s) = self.secrets.remove(&id) {
+            s.zeroize();
+        }
+        Ok(())
+    }
+
+    /// Scan a stored page for unextracted secrets.
+    pub fn detect_secrets(&self, page_id: Uuid) -> Result<Vec<SecretCandidate>> {
+        let p = self
+            .pages
+            .get(&page_id)
+            .ok_or_else(|| Error::NotFound(format!("page {page_id}")))?;
+        Ok(secrets::detect_secrets_filtered(
+            &p.body_md,
+            &p.dismissed_secrets,
+        ))
+    }
+
+    /// Move a detected secret out of the page body into the page's encrypted
+    /// Secrets drawer, leaving a `[[secret:<id>|<label>]]` placeholder.
+    pub fn extract_secret_from_page(
+        &mut self,
+        page_id: Uuid,
+        candidate: &SecretCandidate,
+        label: &str,
+    ) -> Result<PageSecret> {
+        self.extract_secret_with(page_id, candidate, &SecretMeta::default(), label)
+    }
+
+    /// [`extract_secret_from_page`](Self::extract_secret_from_page) with
+    /// user-edited label / username / URL / notes / kind / value.
+    pub fn extract_secret_with(
+        &mut self,
+        page_id: Uuid,
+        candidate: &SecretCandidate,
+        meta: &SecretMeta,
+        label: &str,
+    ) -> Result<PageSecret> {
+        let mut page = self
+            .pages
+            .get(&page_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("page {page_id}")))?;
+        let secret = secrets::extract_from_page_with(&mut page, candidate, meta, label)?;
+        self.in_transaction(|v| {
+            let s = v.store_secret(secret)?;
+            v.save_page(page)?;
+            Ok(s)
+        })
+    }
+
+    /// Extract every detected secret on a page (labels = suggestions).
+    pub fn extract_all_secrets(&mut self, page_id: Uuid) -> Result<Vec<PageSecret>> {
+        let mut out = Vec::new();
+        // Extract back-to-front so earlier spans stay valid.
+        let mut cands = self.detect_secrets(page_id)?;
+        cands.reverse();
+        for c in cands {
+            let label = c.suggested_label.clone();
+            out.push(self.extract_secret_from_page(page_id, &c, &label)?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------ attachments
+
+    pub fn attachments_for(&self, page_id: Uuid) -> Vec<AttachmentInfo> {
+        let mut v: Vec<AttachmentInfo> = self
+            .attachments
+            .values()
+            .filter(|a| a.page_id == page_id)
+            .map(Attachment::info)
+            .collect();
+        v.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then(a.filename.cmp(&b.filename))
+        });
+        v
+    }
+
+    pub fn attachment(&self, id: Uuid) -> Option<&Attachment> {
+        self.attachments.get(&id)
+    }
+
+    pub fn attachment_count(&self) -> usize {
+        self.attachments.len()
+    }
+
+    fn store_attachment(&mut self, mut a: Attachment) -> Result<AttachmentInfo> {
+        if a.data.len() > MAX_ATTACHMENT_BYTES {
+            return Err(Error::Invalid(format!(
+                "attachment is larger than {} MiB",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
+        if !self.pages.contains_key(&a.page_id) {
+            return Err(Error::NotFound(format!("page {}", a.page_id)));
+        }
+        let rid = a.id.to_string();
+        let ts = self.next_timestamp(&rid)?;
+        a.modified_at = ts;
+        a.deleted = false;
+        a.device_id = self.device_id.clone();
+        self.store_local(&rid, &RecordPayload::Attachment(a.clone()), ts)?;
+        let info = a.info();
+        self.attachments.insert(a.id, a);
+        Ok(info)
+    }
+
+    pub fn add_attachment(
+        &mut self,
+        page_id: Uuid,
+        filename: &str,
+        mime_type: &str,
+        data: Vec<u8>,
+    ) -> Result<AttachmentInfo> {
+        self.store_attachment(Attachment::new(page_id, filename, mime_type, data))
+    }
+
+    pub fn delete_attachment(&mut self, id: Uuid) -> Result<()> {
+        if !self.attachments.contains_key(&id) {
+            return Err(Error::NotFound(format!("attachment {id}")));
+        }
+        self.store_tombstone(&id.to_string())?;
+        if let Some(mut a) = self.attachments.remove(&id) {
+            a.zeroize();
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ bulk import
+
+    /// Insert many records in one transaction (used by the `.vpdoc` importer).
+    /// Page names that clash get a ` (2)`, ` (3)`… suffix. Original
+    /// created/modified dates are preserved.
+    pub fn import_batch(
+        &mut self,
+        pages: Vec<Page>,
+        secrets_in: Vec<PageSecret>,
+        attachments: Vec<Attachment>,
+    ) -> Result<usize> {
+        let n = pages.len();
+        self.in_transaction(|v| {
+            for mut p in pages {
+                let base = p.display_name.trim().to_string();
+                let base = if base.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    base
+                };
+                let mut name = base.clone();
+                let mut i = 2;
+                while v.check_name_free(&name, Some(p.id)).is_err() {
+                    name = format!("{base} ({i})");
+                    i += 1;
+                }
+                p.display_name = name;
+                p.key = page_key(&p.display_name);
+                p.device_id = v.device_id.clone();
+                p.deleted = false;
+                let rid = p.id.to_string();
+                let ts = v.next_timestamp(&rid)?;
+                v.store_local(&rid, &RecordPayload::Page(p.clone()), ts)?;
+                v.index.upsert(&p);
+                v.cache().page_changed(v.pages.get(&p.id), &p);
+                v.pages.insert(p.id, p);
+            }
+            for s in secrets_in {
+                v.store_secret(s)?;
+            }
+            for a in attachments {
+                v.store_attachment(a)?;
+            }
+            Ok(())
+        })?;
+        Ok(n)
+    }
+
+    // ------------------------------------------------------------------ backup / keys / password
+
+    /// Write a consistent, still fully encrypted copy of this vault file to
+    /// `dest` (SQLite `VACUUM INTO`). Refuses to overwrite an existing file.
+    pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<()> {
+        let dest = dest.as_ref();
+        if dest.exists() {
+            return Err(Error::AlreadyExists(dest.display().to_string()));
+        }
+        let tmp = dest.with_extension("rvaultwiki-backup-tmp");
+        let _ = std::fs::remove_file(&tmp);
+        create_private_file(&tmp)?;
+        let tmp_str = tmp
+            .to_str()
+            .ok_or_else(|| Error::Invalid("backup path is not valid UTF-8".into()))?;
+        self.conn.execute("VACUUM INTO ?1", params![tmp_str])?;
+        let check = Connection::open(&tmp)?;
+        let ok: (String, i64) = check.query_row(
+            "SELECT (SELECT vault_id FROM header WHERE id = 1), (SELECT COUNT(*) FROM records)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        drop(check);
+        if ok.0 != self.vault_id || ok.1 != self.raw_record_count()? {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::Invalid("backup verification failed".into()));
+        }
+        restrict_permissions(&tmp)?;
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    }
+
+    /// Read a vault file's id without unlocking it (the id is not secret).
+    pub fn peek_vault_id(path: impl AsRef<Path>) -> Result<String> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(Error::NotFound(path.display().to_string()));
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.query_row("SELECT vault_id FROM header WHERE id = 1", [], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| Error::Invalid("not an rVaultWiki vault".into()))
+    }
+
+    /// The raw data key, for storing in the OS keychain ("Quick Unlock").
+    pub fn export_data_key(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.key.as_bytes().to_vec())
+    }
+
+    /// Re-wrap the data key under a new master password (records untouched).
+    pub fn change_password(&mut self, old: &str, new: &str) -> Result<()> {
+        if new.chars().count() < 4 {
+            return Err(Error::Invalid(
+                "master password must be at least 4 characters".into(),
+            ));
+        }
+        let k = self.bundle.unlock(old)?;
+        if k.as_bytes() != self.key.as_bytes() {
+            return Err(Error::WrongPassword);
+        }
+        let bundle = KeyBundle::create(
+            &self.vault_id,
+            new,
+            KdfParams::with_cost(
+                self.bundle.kdf.m_cost,
+                self.bundle.kdf.t_cost,
+                self.bundle.kdf.p_cost,
+            ),
+            &self.key,
+        )?;
+        self.conn.execute(
+            "UPDATE header SET keybundle = ?1 WHERE id = 1",
+            params![serde_json::to_string(&bundle)?],
+        )?;
+        self.bundle = bundle;
+        self.del_local("keyring_pushed")?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ local state
+
+    fn get_local(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM local_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    fn set_local(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO local_state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+    fn del_local(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM local_state WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    fn get_local_encrypted<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+        aad_id: &str,
+    ) -> Result<Option<T>> {
+        match self.get_local(key)? {
+            None => Ok(None),
+            Some(ct) => {
+                let plain =
+                    crypto::decrypt(&self.key, &ct, &crypto::record_aad(&self.vault_id, aad_id))?;
+                Ok(Some(serde_json::from_slice(&plain)?))
+            }
+        }
+    }
+
+    fn set_local_encrypted<T: Serialize>(&self, key: &str, aad_id: &str, value: &T) -> Result<()> {
+        let plain = Zeroizing::new(serde_json::to_vec(value)?);
+        let ct = crypto::encrypt(
+            &self.key,
+            &plain,
+            &crypto::record_aad(&self.vault_id, aad_id),
+        )?;
+        self.set_local(key, &ct)
+    }
+
+    /// Open tabs etc. for this device (encrypted, never synced). Ids of pages
+    /// that no longer exist are dropped.
+    pub fn ui_state(&self) -> Result<UiState> {
+        let mut ui: UiState = self
+            .get_local_encrypted("ui_state", UI_STATE_AAD_ID)?
+            .unwrap_or_default();
+        ui.open_tab_page_ids
+            .retain(|id| self.pages.contains_key(id));
+        let mut seen = std::collections::HashSet::new();
+        ui.open_tab_page_ids.retain(|id| seen.insert(*id));
+        if ui
+            .active_tab_page_id
+            .is_some_and(|id| !ui.open_tab_page_ids.contains(&id))
+        {
+            ui.active_tab_page_id = ui.open_tab_page_ids.first().copied();
+        }
+        Ok(ui)
+    }
+
+    pub fn set_ui_state(&mut self, ui: &UiState) -> Result<()> {
+        let mut ui = ui.clone();
+        ui.auto_lock_minutes = ui
+            .auto_lock_minutes
+            .clamp(crate::autolock::MIN_MINUTES, crate::autolock::MAX_MINUTES);
+        self.set_local_encrypted("ui_state", UI_STATE_AAD_ID, &ui)
+    }
+
+    /// Sync server URL + token, encrypted with the vault key.
+    pub fn sync_config(&self) -> Result<Option<SyncConfig>> {
+        self.get_local_encrypted("sync_config", SYNC_CONFIG_AAD_ID)
+    }
+
+    pub fn set_sync_config(&mut self, cfg: &SyncConfig) -> Result<()> {
+        self.set_local_encrypted("sync_config", SYNC_CONFIG_AAD_ID, cfg)
+    }
+
+    pub fn clear_sync_config(&mut self) -> Result<()> {
+        self.del_local("sync_config")
+    }
+
+    pub fn last_seq(&self) -> Result<i64> {
+        Ok(self
+            .get_local("last_seq")?
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0))
+    }
+
+    pub fn set_last_seq(&mut self, seq: i64) -> Result<()> {
+        self.set_local("last_seq", seq.to_string().as_bytes())
+    }
+
+    // ------------------------------------------------------------------ sync plumbing
+
+    /// Envelopes for every locally changed record (plus the key bundle once).
+    pub fn pending_envelopes(&self) -> Result<Vec<Envelope>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT record_id, updated_at, device_id, deleted, ciphertext FROM records WHERE dirty = 1 ORDER BY updated_at",
+        )?;
+        let mut out: Vec<Envelope> = stmt
+            .query_map([], |r| {
+                Ok(Envelope {
+                    record_id: r.get(0)?,
+                    updated_at: r.get(1)?,
+                    device_id: r.get(2)?,
+                    deleted: r.get::<_, i64>(3)? != 0,
+                    ciphertext: crypto::b64(&r.get::<_, Vec<u8>>(4)?),
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        if self.get_local("keyring_pushed")?.is_none() {
+            out.insert(
+                0,
+                Envelope {
+                    record_id: KEYRING_RECORD_ID.into(),
+                    updated_at: now_ms(),
+                    device_id: self.device_id.clone(),
+                    deleted: false,
+                    ciphertext: crypto::b64(serde_json::to_string(&self.bundle)?.as_bytes()),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Mark envelopes as successfully pushed: they become the new sync base.
+    pub fn mark_pushed(&mut self, envs: &[Envelope]) -> Result<()> {
+        self.in_transaction(|v| {
+            for e in envs {
+                if e.record_id == KEYRING_RECORD_ID {
+                    v.set_local("keyring_pushed", b"1")?;
+                    continue;
+                }
+                let ct = crypto::unb64(&e.ciphertext)?;
+                v.conn.execute(
+                    "UPDATE records SET dirty = 0, base = ciphertext
+                     WHERE record_id = ?1 AND ciphertext = ?2 AND updated_at = ?3",
+                    params![e.record_id, ct, e.updated_at],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Apply envelopes pulled from the server (in `seq` order).
+    pub fn apply_remote(&mut self, envs: &[Envelope]) -> Result<ApplyReport> {
+        let mut rep = ApplyReport::default();
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            for e in envs {
+                self.apply_one(e, &mut rep)?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        self.reload()?;
+        Ok(rep)
+    }
+
+    fn apply_one(&mut self, e: &Envelope, rep: &mut ApplyReport) -> Result<()> {
+        if e.record_id == KEYRING_RECORD_ID {
+            if let Ok(bytes) = crypto::unb64(&e.ciphertext) {
+                if let Ok(kb) = serde_json::from_slice::<KeyBundle>(&bytes) {
+                    if kb.vault_id == self.vault_id {
+                        if kb == self.bundle {
+                            self.set_local("keyring_pushed", b"1")?;
+                        } else {
+                            // Password changed on another device (or ours is newer).
+                            self.set_local("remote_keybundle", &bytes)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let Ok(remote_ct) = crypto::unb64(&e.ciphertext) else {
+            rep.rejected += 1;
+            return Ok(());
+        };
+        // Authenticate before accepting anything. Deletions must carry a sealed
+        // tombstone, otherwise the server could erase records by flipping a flag.
+        let remote = if e.deleted {
+            if !crypto::verify_tombstone(&self.key, &self.vault_id, &e.record_id, &remote_ct) {
+                rep.rejected += 1;
+                return Ok(());
+            }
+            None
+        } else {
+            match self.decrypt_payload(&e.record_id, &remote_ct) {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    rep.rejected += 1;
+                    return Ok(());
+                }
+            }
+        };
+        let take_remote = |me: &Self| -> Result<()> {
+            me.write_row(
+                &e.record_id,
+                e.updated_at,
+                &e.device_id,
+                e.deleted,
+                &remote_ct,
+                if e.deleted { None } else { Some(&remote_ct) },
+                false,
+            )
+        };
+        let Some(local) = self.row(&e.record_id)? else {
+            take_remote(self)?;
+            rep.applied += 1;
+            return Ok(());
+        };
+        if !local.dirty {
+            if local.ciphertext != remote_ct || local.deleted != e.deleted {
+                take_remote(self)?;
+                rep.applied += 1;
+            }
+            return Ok(());
+        }
+        // ---- local has unsynced changes ----
+        if !e.deleted && local.base.as_deref() == Some(remote_ct.as_slice()) {
+            return Ok(()); // remote is our own already-known base
+        }
+        match (local.deleted, remote) {
+            (true, None) => {
+                take_remote(self)?;
+                rep.applied += 1;
+            }
+            (true, Some(_)) => {
+                // We deleted, they edited → keep their edit (never lose notes).
+                take_remote(self)?;
+                rep.applied += 1;
+                rep.conflicts += 1;
+            }
+            (false, None) => {
+                // They deleted, we edited → keep ours (stays dirty, re-pushed).
+                rep.conflicts += 1;
+            }
+            (false, Some(remote)) => {
+                let local_payload = self.decrypt_payload(&e.record_id, &local.ciphertext)?;
+                if content_value(&local_payload)? == content_value(&remote)? {
+                    take_remote(self)?;
+                    return Ok(());
+                }
+                rep.conflicts += 1;
+                let local_wins = (local.updated_at, local.device_id.as_str())
+                    > (e.updated_at, e.device_id.as_str());
+                let loser = if local_wins {
+                    // Keep ours (dirty); remember theirs as the new base.
+                    self.write_row(
+                        &e.record_id,
+                        local.updated_at,
+                        &local.device_id,
+                        false,
+                        &local.ciphertext,
+                        Some(&remote_ct),
+                        true,
+                    )?;
+                    remote
+                } else {
+                    take_remote(self)?;
+                    rep.applied += 1;
+                    local_payload
+                };
+                if self.store_conflict_copy(loser)? {
+                    rep.conflict_copies += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Preserve the losing side of a page / secret conflict as a new record so
+    /// no edit is ever silently lost.
+    fn store_conflict_copy(&mut self, loser: RecordPayload) -> Result<bool> {
+        let stamp = format_utc(now_ms());
+        let payload = match loser {
+            RecordPayload::Page(mut p) => {
+                let original = p.id;
+                let base = format!("{} (Conflict {stamp})", p.display_name);
+                let mut name = base.clone();
+                let mut i = 2;
+                while self.page_name_taken_on_disk(&name)? {
+                    name = format!("{base} {i}");
+                    i += 1;
+                }
+                p.id = Uuid::new_v4();
+                p.display_name = name;
+                p.key = page_key(&p.display_name);
+                p.conflict_of = Some(original);
+                p.aliases.clear();
+                RecordPayload::Page(p)
+            }
+            RecordPayload::Secret(mut s) => {
+                s.id = Uuid::new_v4();
+                s.label = secrets::sanitize_label(&format!("{} (Conflict {stamp})", s.label));
+                RecordPayload::Secret(s)
+            }
+            // Attachments and vault metadata: last write wins.
+            RecordPayload::Attachment(_) | RecordPayload::Meta(_) => return Ok(false),
+        };
+        let ts = now_ms();
+        let payload = match payload {
+            RecordPayload::Page(mut p) => {
+                p.modified_at = ts;
+                p.device_id = self.device_id.clone();
+                RecordPayload::Page(p)
+            }
+            RecordPayload::Secret(mut s) => {
+                s.modified_at = ts;
+                s.device_id = self.device_id.clone();
+                RecordPayload::Secret(s)
+            }
+            other => other,
+        };
+        let rid = match &payload {
+            RecordPayload::Page(p) => p.id.to_string(),
+            RecordPayload::Secret(s) => s.id.to_string(),
+            _ => return Ok(false),
+        };
+        let ct = self.encrypt_payload(&rid, &payload)?;
+        self.write_row(&rid, ts, &self.device_id, false, &ct, None, true)?;
+        Ok(true)
+    }
+
+    /// Page-name check against the database (memory may be stale mid-merge).
+    fn page_name_taken_on_disk(&self, name: &str) -> Result<bool> {
+        let key = page_key(name);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT record_id, ciphertext FROM records WHERE deleted = 0")?;
+        let rows: Vec<(String, Vec<u8>)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (id, ct) in rows {
+            if id == KEYRING_RECORD_ID || id == META_RECORD_ID {
+                continue;
+            }
+            if let Ok(RecordPayload::Page(p)) = self.decrypt_payload(&id, &ct) {
+                if p.key == key {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Raw record rows on disk (for tests / diagnostics).
+    pub fn raw_record_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))?)
+    }
+}

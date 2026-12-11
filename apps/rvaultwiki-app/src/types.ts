@@ -1,0 +1,278 @@
+// Mirrors the serialised Rust types (snake_case keys).
+
+export type Uuid = string;
+
+export interface VaultFile {
+  path: string;
+  file_name: string;
+  label: string;
+}
+
+export interface VaultStats {
+  pages: number;
+  secrets: number;
+  attachments: number;
+  pages_with_detected_secrets: number;
+}
+
+export interface VaultInfo {
+  path: string;
+  vault_id: string;
+  name: string;
+  default_page_id: Uuid | null;
+  stats: VaultStats;
+  has_sync: boolean;
+}
+
+export interface PageRef {
+  id: Uuid;
+  display_name: string;
+  modified_at: number;
+  /** The page opted out of automatic bare-word linking (explicit [[Title]] still works). */
+  no_autolink: boolean;
+}
+
+export interface Page {
+  id: Uuid;
+  display_name: string;
+  key: string;
+  aliases: string[];
+  categories: string[];
+  body_md: string;
+  should_highlight_links: boolean;
+  created_at: number;
+  modified_at: number;
+  deleted: boolean;
+  device_id: string;
+  conflict_of?: Uuid | null;
+  /** Title/aliases are not auto-linked in other pages. */
+  no_autolink: boolean;
+  /** Lowercase words/phrases that must not auto-link on this page. */
+  unlinked_words: string[];
+  /** SHA-256 fingerprints of values dismissed as "not a secret" on this page. */
+  dismissed_secrets: string[];
+}
+
+export interface LinkSpan {
+  start: number;
+  end: number;
+  /** Same span in UTF-16 code units (JavaScript string indices). */
+  start_utf16: number;
+  end_utf16: number;
+  page_id: Uuid | null;
+  target: string;
+  explicit: boolean;
+  /** A CamelCase WikiWord auto-link (`page_id` is null until that page exists). */
+  camel_case: boolean;
+}
+
+/** Vault-wide auto-link preferences. */
+export interface LinkSettings {
+  autolink_camelcase: boolean;
+  ignored_autolink_words: string[];
+}
+
+export type SecretKind = "ApiKey" | "BearerToken" | "Password" | "PrivateKey" | "ConnectionString" | "GenericSecret";
+
+export const SECRET_KINDS: { value: SecretKind; label: string }[] = [
+  { value: "ApiKey", label: "API key" },
+  { value: "BearerToken", label: "Token" },
+  { value: "Password", label: "Password" },
+  { value: "PrivateKey", label: "Private key" },
+  { value: "ConnectionString", label: "Connection string" },
+  { value: "GenericSecret", label: "Secret" },
+];
+
+/** A stored secret as listed in the drawer (never contains the value). */
+export interface SecretView {
+  id: Uuid;
+  page_id: Uuid;
+  label: string;
+  kind: SecretKind;
+  kind_label: string;
+  masked: string;
+  notes: string;
+  username: string | null;
+  url: string | null;
+  created_at: number;
+  modified_at: number;
+}
+
+export interface SecretCandidate {
+  start: number;
+  end: number;
+  start_utf16: number;
+  end_utf16: number;
+  kind: SecretKind;
+  suggested_label: string;
+  masked_preview: string;
+  suggested_username: string | null;
+  suggested_url: string | null;
+  /** SHA-256 hex of the value (for per-page dismissals). */
+  fingerprint: string;
+}
+
+/** User-edited details sent along when moving a detected secret out of the page. */
+export interface SecretMeta {
+  label?: string;
+  kind?: SecretKind;
+  username?: string;
+  url?: string;
+  notes?: string;
+  /** Edited value; omit to keep the text found in the page. */
+  value?: string;
+}
+
+/** Pre-fill for "Move Selection to Secret…". */
+export interface SelectionSuggestion {
+  label: string;
+  kind: SecretKind;
+  username: string | null;
+  url: string | null;
+  value: string;
+  value_start_utf16: number;
+  value_end_utf16: number;
+}
+
+export interface AttachmentInfo {
+  id: Uuid;
+  page_id: Uuid;
+  filename: string;
+  mime_type: string;
+  size: number;
+  created_at: number;
+}
+
+export interface PageBundle {
+  page: Page;
+  links: LinkSpan[];
+  backlinks: PageRef[];
+  secrets: SecretView[];
+  candidates: SecretCandidate[];
+  attachments: AttachmentInfo[];
+}
+
+export interface PageUpdate {
+  id: Uuid;
+  display_name: string;
+  body_md: string;
+  aliases: string[];
+  categories: string[];
+}
+
+export type MatchField = "Name" | "Alias" | "Category" | "Body";
+
+export interface SearchHit {
+  id: Uuid;
+  display_name: string;
+  field: MatchField;
+  snippet: string;
+  score: number;
+  modified_at: number;
+}
+
+export interface UiState {
+  open_tab_page_ids: Uuid[];
+  active_tab_page_id: Uuid | null;
+  auto_lock_minutes: number;
+  auto_sync: boolean;
+}
+
+export interface SyncConfigView {
+  server_url: string;
+  has_token: boolean;
+  vault_id: string;
+}
+
+export interface SyncReport {
+  pulled: number;
+  pushed: number;
+  applied: number;
+  conflicts: number;
+  conflict_copies: number;
+  rejected: number;
+  retries: number;
+  latest_seq: number;
+}
+
+export interface QuickUnlockStatus {
+  supported: boolean;
+  /** Device unlock (system keychain; Touch ID / Apple Watch on a Mac, Face ID / passcode on iPhone) is on. */
+  enabled: boolean;
+  /** An app PIN is set for this vault on this device. */
+  pin_enabled: boolean;
+  /** Name of the device prompt ("Face ID", "Touch ID", "Apple Watch", "Mac Password", "Passcode"); null on Windows / Linux. */
+  biometric: string | null;
+}
+
+/** QR code + summary for pairing another device (desktop Settings → Sync). */
+export interface PairingView {
+  /** `data:image/svg+xml;base64,…` QR code. */
+  qr: string;
+  vault_name: string;
+  server_url: string;
+}
+
+/** What a scanned / pasted setup code says (without its token). */
+export interface PairingPreview {
+  server_url: string;
+  vault_id: string;
+  vault_name: string;
+}
+
+export interface InspectReport {
+  format_version: string | null;
+  pages: number;
+  pages_by_uti: Record<string, number>;
+  rtfd_variants: Record<string, number>;
+  attachments: number;
+  pages_with_aliases: number;
+  aliases: number;
+  pages_with_categories: number;
+  encrypted_pages: number;
+  pages_missing_data: number;
+  pages_with_secret_candidates: number;
+  secret_candidates: number;
+  secret_candidates_by_kind: Record<string, number>;
+  has_default_page: boolean;
+}
+
+export interface ImportSummary {
+  pages: number;
+  attachments: number;
+  pages_with_secret_candidates: number;
+  secret_candidates: number;
+  default_page_set: boolean;
+  encrypted_pages: number;
+  oversized_attachments_skipped: number;
+  /** Untouched starter Index page removed because the import brought its own. */
+  removed_starter_page: Uuid | null;
+}
+
+export interface ImportOutcome {
+  summary: ImportSummary;
+  vault: VaultInfo;
+}
+
+/** Download / install progress while `installUpdate` runs (desktop only). */
+export interface UpdateProgress {
+  phase: "downloading" | "installing";
+  downloaded: number;
+  total?: number | null;
+}
+
+export interface UpdateStatus {
+  available: boolean;
+  configured: boolean;
+  version: string | null;
+  notes: string | null;
+  current_version: string;
+  message: string | null;
+}
+
+/** Kind of build (from the Rust `platform_info` command). */
+export interface PlatformInfo {
+  kind: "desktop" | "mobile";
+  os: string;
+  mobile: boolean;
+}

@@ -1,0 +1,451 @@
+//! Data model. Every type here is stored **only** as an encrypted record
+//! inside the `.vault` SQLite file (see [`crate::vault`]).
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+/// Record id of the password-wrapped key bundle published to the sync server.
+pub const KEYRING_RECORD_ID: &str = "__keyring__";
+/// Record id of the (synced) vault metadata record.
+pub const META_RECORD_ID: &str = "__meta__";
+/// Default home page name (VoodooPad's convention).
+pub const DEFAULT_PAGE_NAME: &str = "Index";
+/// Largest attachment accepted (bytes, before encryption).
+pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// Normalised link key for a page name or alias: trimmed, whitespace
+/// collapsed, lowercase. `"  Pop!_OS  Notes "` → `"pop!_os notes"`.
+pub fn page_key(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// One wiki page (Markdown body).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct Page {
+    #[zeroize(skip)]
+    pub id: Uuid,
+    pub display_name: String,
+    /// Lowercase link key (see [`page_key`]).
+    pub key: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub body_md: String,
+    #[serde(default = "default_true")]
+    pub should_highlight_links: bool,
+    pub created_at: i64,
+    pub modified_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    /// Device that made the last edit (used for deterministic sync tie-breaks).
+    #[serde(default)]
+    pub device_id: String,
+    /// Set on a page created to preserve the losing side of a sync conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub conflict_of: Option<Uuid>,
+    /// Opt this page out of *automatic* linking of its title and aliases in
+    /// other pages. Explicit `[[Title]]` links still resolve.
+    #[serde(default)]
+    pub no_autolink: bool,
+    /// Words / phrases (stored as [`page_key`]s) that must not be auto-linked
+    /// on *this* page. Explicit `[[Title]]` links are unaffected.
+    #[serde(default)]
+    pub unlinked_words: Vec<String>,
+    /// SHA-256 hex fingerprints of detected values the user marked "not a
+    /// secret" on this page (never the values themselves).
+    #[serde(default)]
+    pub dismissed_secrets: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Page {
+    pub fn new(display_name: &str, body_md: &str) -> Self {
+        let now = crate::now_ms();
+        Self {
+            id: Uuid::new_v4(),
+            display_name: display_name.trim().to_string(),
+            key: page_key(display_name),
+            aliases: Vec::new(),
+            categories: Vec::new(),
+            body_md: body_md.to_string(),
+            should_highlight_links: true,
+            created_at: now,
+            modified_at: now,
+            deleted: false,
+            device_id: String::new(),
+            conflict_of: None,
+            no_autolink: false,
+            unlinked_words: Vec::new(),
+            dismissed_secrets: Vec::new(),
+        }
+    }
+
+    /// Every link key this page answers to (its own key plus alias keys).
+    pub fn link_keys(&self) -> Vec<String> {
+        let mut out = vec![page_key(&self.display_name)];
+        for a in &self.aliases {
+            let k = page_key(a);
+            if !k.is_empty() && !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+}
+
+/// What sort of secret a [`PageSecret`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SecretKind {
+    ApiKey,
+    BearerToken,
+    Password,
+    PrivateKey,
+    ConnectionString,
+    GenericSecret,
+}
+
+impl SecretKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SecretKind::ApiKey => "API key",
+            SecretKind::BearerToken => "Token",
+            SecretKind::Password => "Password",
+            SecretKind::PrivateKey => "Private key",
+            SecretKind::ConnectionString => "Connection string",
+            SecretKind::GenericSecret => "Secret",
+        }
+    }
+}
+
+/// A secret attached to a page. Its value is never shown in the page text,
+/// never indexed for search and never logged; `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSecret {
+    pub id: Uuid,
+    pub page_id: Uuid,
+    pub label: String,
+    pub kind: SecretKind,
+    pub value: Zeroizing<String>,
+    #[serde(default)]
+    pub notes: String,
+    /// Account / user name or e-mail this secret belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Site / host the secret is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub created_at: i64,
+    pub modified_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl Zeroize for PageSecret {
+    fn zeroize(&mut self) {
+        self.label.zeroize();
+        self.value.zeroize();
+        self.notes.zeroize();
+        self.username.zeroize();
+        self.url.zeroize();
+    }
+}
+
+impl std::fmt::Debug for PageSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageSecret")
+            .field("id", &self.id)
+            .field("page_id", &self.page_id)
+            .field("kind", &self.kind)
+            .field("value", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PageSecret {
+    pub fn new(page_id: Uuid, label: &str, kind: SecretKind, value: &str) -> Self {
+        let now = crate::now_ms();
+        Self {
+            id: Uuid::new_v4(),
+            page_id,
+            label: label.to_string(),
+            kind,
+            value: Zeroizing::new(value.to_string()),
+            notes: String::new(),
+            username: None,
+            url: None,
+            created_at: now,
+            modified_at: now,
+            deleted: false,
+            device_id: String::new(),
+        }
+    }
+}
+
+/// A file attached to a page (images, PDFs, imported RTFD attachments…).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct Attachment {
+    #[zeroize(skip)]
+    pub id: Uuid,
+    #[zeroize(skip)]
+    pub page_id: Uuid,
+    pub filename: String,
+    pub mime_type: String,
+    #[serde(with = "b64bytes")]
+    pub data: Vec<u8>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub modified_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attachment")
+            .field("id", &self.id)
+            .field("page_id", &self.page_id)
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Attachment {
+    pub fn new(page_id: Uuid, filename: &str, mime_type: &str, data: Vec<u8>) -> Self {
+        let now = crate::now_ms();
+        Self {
+            id: Uuid::new_v4(),
+            page_id,
+            filename: filename.to_string(),
+            mime_type: mime_type.to_string(),
+            data,
+            created_at: now,
+            deleted: false,
+            modified_at: now,
+            device_id: String::new(),
+        }
+    }
+
+    /// Metadata without the file bytes (for listings).
+    pub fn info(&self) -> AttachmentInfo {
+        AttachmentInfo {
+            id: self.id,
+            page_id: self.page_id,
+            filename: self.filename.clone(),
+            mime_type: self.mime_type.clone(),
+            size: self.data.len(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    pub id: Uuid,
+    pub page_id: Uuid,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: usize,
+    pub created_at: i64,
+}
+
+/// Synced, vault-wide metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct VaultMeta {
+    pub vault_name: String,
+    #[zeroize(skip)]
+    pub default_page_id: Option<Uuid>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+    /// Automatically link CamelCase WikiWords (e.g. `MyNewPage`) even when no
+    /// page with that name exists yet (VoodooPad-style). On by default.
+    #[serde(default = "default_true")]
+    #[zeroize(skip)]
+    pub autolink_camelcase: bool,
+    /// Words (stored as [`page_key`]s) that are never auto-linked anywhere in
+    /// the vault ("Never auto-link …" on a CamelCase word). Explicit
+    /// `[[Word]]` links still resolve.
+    #[serde(default)]
+    pub ignored_autolink_words: Vec<String>,
+}
+
+impl Default for VaultMeta {
+    fn default() -> Self {
+        Self {
+            vault_name: String::new(),
+            default_page_id: None,
+            updated_at: 0,
+            device_id: String::new(),
+            autolink_camelcase: true,
+            ignored_autolink_words: Vec::new(),
+        }
+    }
+}
+
+/// Per-device UI state (open tabs etc.). Stored encrypted in the local vault
+/// file only, so every machine remembers its own tabs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiState {
+    #[serde(default)]
+    pub open_tab_page_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub active_tab_page_id: Option<Uuid>,
+    /// Idle minutes before the app locks itself (1..=240).
+    #[serde(default = "default_auto_lock")]
+    pub auto_lock_minutes: u32,
+    #[serde(default)]
+    pub auto_sync: bool,
+}
+
+fn default_auto_lock() -> u32 {
+    10
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            open_tab_page_ids: Vec::new(),
+            active_tab_page_id: None,
+            auto_lock_minutes: default_auto_lock(),
+            auto_sync: false,
+        }
+    }
+}
+
+/// One decrypted record as stored inside a ciphertext.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum RecordPayload {
+    Page(Page),
+    Secret(PageSecret),
+    Attachment(Attachment),
+    Meta(VaultMeta),
+}
+
+impl RecordPayload {
+    /// `(timestamp, device id)` used for last-write-wins ordering.
+    pub fn version(&self) -> (i64, &str) {
+        match self {
+            RecordPayload::Page(p) => (p.modified_at, &p.device_id),
+            RecordPayload::Secret(s) => (s.modified_at, &s.device_id),
+            RecordPayload::Attachment(a) => (a.modified_at.max(a.created_at), &a.device_id),
+            RecordPayload::Meta(m) => (m.updated_at, &m.device_id),
+        }
+    }
+}
+
+mod b64bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&crate::crypto::b64(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let s = String::deserialize(d)?;
+        crate::crypto::unb64(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_normalised() {
+        assert_eq!(page_key("  Pop!_OS   Notes "), "pop!_os notes");
+        assert_eq!(page_key("NOTES"), "notes");
+        let mut p = Page::new("Home Server", "");
+        p.aliases = vec!["HomeLab".into(), "home server".into(), " ".into()];
+        assert_eq!(p.link_keys(), vec!["home server", "homelab"]);
+    }
+
+    #[test]
+    fn secret_debug_is_redacted() {
+        let s = PageSecret::new(Uuid::new_v4(), "x", SecretKind::Password, "hunter2-value");
+        assert!(!format!("{s:?}").contains("hunter2"));
+        let a = Attachment::new(Uuid::new_v4(), "a.txt", "text/plain", b"abc".to_vec());
+        let j = serde_json::to_string(&a).unwrap();
+        assert!(j.contains("YWJj"));
+        let back: Attachment = serde_json::from_str(&j).unwrap();
+        assert_eq!(back.data, b"abc");
+    }
+
+    #[test]
+    fn page_defaults_on_deserialize() {
+        let p: Page = serde_json::from_str(&format!(
+            r#"{{"id":"{}","display_name":"A","key":"a","created_at":1,"modified_at":2}}"#,
+            Uuid::new_v4()
+        ))
+        .unwrap();
+        assert!(p.should_highlight_links);
+        assert!(p.aliases.is_empty() && !p.deleted);
+        // Fields added later default cleanly for pre-existing vault payloads.
+        assert!(!p.no_autolink);
+        assert!(p.unlinked_words.is_empty() && p.dismissed_secrets.is_empty());
+    }
+
+    #[test]
+    fn page_autolink_fields_round_trip() {
+        let mut p = Page::new("Write", "");
+        p.no_autolink = true;
+        p.unlinked_words = vec!["write".into()];
+        p.dismissed_secrets = vec!["ab12".into()];
+        let back: Page = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        assert!(back.no_autolink);
+    }
+
+    #[test]
+    fn vault_meta_link_settings_are_backwards_compatible() {
+        let old = r#"{"vault_name":"Old","default_page_id":null,"updated_at":1,"device_id":"d"}"#;
+        let m: VaultMeta = serde_json::from_str(old).unwrap();
+        assert!(
+            m.autolink_camelcase,
+            "older vaults get CamelCase linking on"
+        );
+        assert!(m.ignored_autolink_words.is_empty());
+        assert!(VaultMeta::default().autolink_camelcase);
+        let mut m2 = m.clone();
+        m2.autolink_camelcase = false;
+        m2.ignored_autolink_words = vec!["mynewpage".into()];
+        let back: VaultMeta = serde_json::from_str(&serde_json::to_string(&m2).unwrap()).unwrap();
+        assert_eq!(back, m2);
+    }
+
+    #[test]
+    fn secret_record_metadata_is_backwards_compatible() {
+        let id = Uuid::new_v4();
+        let old = format!(
+            r#"{{"id":"{id}","page_id":"{id}","label":"x","kind":"Password","value":"example-pass-1234","created_at":1,"modified_at":2}}"#
+        );
+        let s: PageSecret = serde_json::from_str(&old).unwrap();
+        assert!(s.username.is_none() && s.url.is_none() && s.notes.is_empty());
+        // Absent metadata is not written back out.
+        let j = serde_json::to_string(&s).unwrap();
+        assert!(!j.contains("username") && !j.contains("\"url\""));
+        let mut s2 = s.clone();
+        s2.username = Some("user@example.com".into());
+        s2.url = Some("https://example.com".into());
+        s2.notes = "synthetic".into();
+        let back: PageSecret = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
+        assert_eq!(back, s2);
+        assert!(!format!("{back:?}").contains("example-pass-1234"));
+    }
+}
