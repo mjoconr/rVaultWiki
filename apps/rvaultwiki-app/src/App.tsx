@@ -66,6 +66,62 @@ function draftFrom(b: PageBundle): Draft {
   return { id: b.page.id, ...saved, saved };
 }
 
+/**
+ * Carry spans computed on `from` over to the edited text `to` while a fresh
+ * scan is pending, so highlights and the "Detected N secrets" banner stay put
+ * instead of vanishing on every keystroke. The edit is taken as the single
+ * region between the common prefix and the common suffix:
+ * - a span wholly before it is unchanged, one wholly after it shifts by the
+ *   length difference;
+ * - a span the edit touches is re-found by its own text, but only when that
+ *   text occurs exactly once in `to` (otherwise the span is dropped until the
+ *   fresh scan returns).
+ */
+function carrySpans<T>(from: string, to: string, items: T[], range: (t: T) => [number, number], move: (t: T, s: number, e: number) => T): T[] {
+  if (from === to) return items;
+  if (items.length === 0) return items;
+  const min = Math.min(from.length, to.length);
+  let p = 0;
+  while (p < min && from.charCodeAt(p) === to.charCodeAt(p)) p++;
+  let q = 0;
+  while (q < min - p && from.charCodeAt(from.length - 1 - q) === to.charCodeAt(to.length - 1 - q)) q++;
+  const oldEnd = from.length - q; // end of the edited region in `from`
+  const delta = to.length - from.length;
+  const out: T[] = [];
+  for (const it of items) {
+    const [s, e] = range(it);
+    if (!(e > s) || e > from.length) continue;
+    if (e <= p) {
+      out.push(it);
+    } else if (s >= oldEnd) {
+      out.push(move(it, s + delta, e + delta));
+    } else {
+      const text = from.slice(s, e);
+      const at = to.indexOf(text);
+      if (at >= 0 && to.indexOf(text, at + 1) < 0) out.push(move(it, at, at + text.length));
+    }
+  }
+  return out;
+}
+
+const carryLinks = (from: string, to: string, links: LinkSpan[]) =>
+  carrySpans(
+    from,
+    to,
+    links,
+    (l) => [l.start_utf16, l.end_utf16],
+    (l, s, e) => ({ ...l, start_utf16: s, end_utf16: e }),
+  );
+
+const carryCandidates = (from: string, to: string, cands: SecretCandidate[]) =>
+  carrySpans(
+    from,
+    to,
+    cands,
+    (c) => [c.start_utf16, c.end_utf16],
+    (c, s, e) => ({ ...c, start_utf16: s, end_utf16: e }),
+  );
+
 /** Links and secret detections computed for one exact (page, text) pair. */
 interface Scan {
   id: string;
@@ -103,9 +159,13 @@ export default function App() {
   const [recent, setRecent] = useState<PageRef[]>([]);
   const [bundle, setBundle] = useState<PageBundle | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
-  // Only ever used while it matches the open page *and* its current text, so
-  // detections from the previous page can never show on a newly opened one.
+  // Only ever used while it belongs to the open page, so detections from the
+  // previous page can never show on a newly opened one. While the text has
+  // been edited since the scan, its spans are carried over to the new text
+  // (see `carrySpans`) until the debounced rescan replaces them.
   const [scan, setScan] = useState<Scan | null>(null);
+  // Monotonic id of the latest scan request: older results that land late are ignored.
+  const scanSeq = useRef(0);
   // Bumped to re-run the scan after a link/secret preference changes.
   const [rescan, setRescan] = useState(0);
   const [reviewTick, setReviewTick] = useState(0);
@@ -436,7 +496,10 @@ export default function App() {
   scanRef.current = scan;
   const rescanSeen = useRef(rescan);
   useEffect(() => {
-    if (!vault || draftId === null) return;
+    if (!vault || draftId === null) {
+      scanSeq.current++; // locked / no page: drop anything still in flight
+      return;
+    }
     const cur = draftRef.current;
     if (!cur || cur.id !== draftId || cur.body !== dBody) return;
     // Opening a page already returns its links and secrets (`get_page`): don't
@@ -444,17 +507,25 @@ export default function App() {
     const have = scanRef.current;
     const forced = rescanSeen.current !== rescan;
     rescanSeen.current = rescan;
-    if (!forced && have && have.id === draftId && have.body === dBody) return;
-    let alive = true;
+    if (!forced && have && have.id === draftId && have.body === dBody) {
+      // Back on the text `have` was computed on (e.g. undo): an in-flight scan
+      // of other text must not replace it.
+      scanSeq.current++;
+      return;
+    }
+    const seq = ++scanSeq.current;
     Promise.all([backend.findLinks(dBody, draftId), backend.detectSecretsInText(dBody, draftId)])
-      .then(([links, candidates]) => alive && setScan({ id: draftId, body: dBody, links, candidates }))
+      .then(([links, candidates]) => {
+        // Ignore results superseded by a newer scan, or for a page no longer open.
+        if (seq !== scanSeq.current || draftRef.current?.id !== draftId) return;
+        setScan({ id: draftId, body: dBody, links, candidates });
+      })
       .catch(() => {});
-    return () => {
-      alive = false;
-    };
   }, [dBody, draftId, vault, rescan]);
-  // Spans are only valid for the exact page text they were computed on.
-  const scanValid = draft !== null && scan !== null && scan.id === draft.id && scan.body === draft.body;
+  // The scan belongs to the open page (its text may have changed since).
+  const scanForPage = draft !== null && scan !== null && scan.id === draft.id;
+  // …and was computed on exactly the text now in the editor.
+  const scanValid = scanForPage && draft !== null && scan !== null && scan.body === draft.body;
 
   // ---------------------------------------------------------------- sync
 
@@ -1104,9 +1175,14 @@ export default function App() {
     title: id === draft?.id ? draft.title || "Untitled" : (titleCache.current[id] ?? "…"),
     dirty: id === draft?.id && isDirty(draft),
   }));
-  const links = scanValid ? scan.links : [];
+  // Until the debounced rescan lands, carry the last scan's spans over to the
+  // text being typed, so link / secret highlights and the banner don't blink.
+  const links = !scanForPage || !scan || !draft ? [] : scanValid ? scan.links : carryLinks(scan.body, draft.body, scan.links);
   // Text already moved into a `[[secret:…]]` chip is never offered again.
-  const candidates = scanValid ? withoutChipSpans(scan.body, scan.candidates) : [];
+  const candidates =
+    !scanForPage || !scan || !draft
+      ? []
+      : withoutChipSpans(draft.body, scanValid ? scan.candidates : carryCandidates(scan.body, draft.body, scan.candidates));
   const secretCount = bundle?.secrets.length ?? 0;
   const conflictOf = bundle?.page.conflict_of;
 
@@ -1333,8 +1409,8 @@ export default function App() {
                 )}
                 {preview && (
                   <PageView
-                    body={scanValid ? draft.body : (bundle?.page.body_md ?? draft.body)}
-                    links={scanValid ? scan.links : (bundle?.links ?? [])}
+                    body={draft.body}
+                    links={links}
                     onWiki={(id, newTab) => void openPage(id, { newTab })}
                     onNewPage={(name, newTab) => void openByName(name, newTab)}
                     onSecret={openSecret}
