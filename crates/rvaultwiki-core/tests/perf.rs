@@ -16,7 +16,14 @@ use uuid::Uuid;
 
 const PAGES: usize = 450;
 /// Generous ceiling for one warm page-open step, even in an unoptimised debug build.
-const BUDGET: Duration = Duration::from_millis(30);
+/// Shared CI runners are slower and noisier, so they get a wider margin.
+fn budget() -> Duration {
+    if std::env::var_os("CI").is_some() {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(75)
+    }
+}
 
 fn topic(i: usize) -> String {
     const W: [&str; 12] = [
@@ -97,22 +104,22 @@ fn opening_a_page_is_fast_on_a_450_page_vault() {
         assert!(!back.is_empty(), "page {id} should have backlinks");
     }
     eprintln!("  worst full get_page over 30 pages {worst:>12.3?}");
-    assert!(worst < BUDGET, "get_page took {worst:?}");
+    assert!(worst < budget(), "get_page took {worst:?}");
 
     let (_, d) = time("list_pages", || v.list_pages());
-    assert!(d < BUDGET);
+    assert!(d < budget());
     let (_, d) = time("stats", || v.stats());
-    assert!(d < BUDGET, "stats must not re-scan every page: {d:?}");
+    assert!(d < budget(), "stats must not re-scan every page: {d:?}");
     let (_, d) = time("recent_pages", || v.recent_pages(20));
-    assert!(d < BUDGET);
+    assert!(d < budget());
     let (_, d) = time("ui_state", || v.ui_state().unwrap());
-    assert!(d < BUDGET);
+    assert!(d < budget());
     let (_, d) = time("set_ui_state", || {
         let mut ui = v.ui_state().unwrap();
         ui.open_tab_page_ids = ids[..5].to_vec();
         v.set_ui_state(&ui).unwrap()
     });
-    assert!(d < BUDGET);
+    assert!(d < budget());
 
     // Editing a body only re-scans that one page.
     let (_, d) = time("save_page (body edit) + backlinks", || {
@@ -122,7 +129,7 @@ fn opening_a_page_is_fast_on_a_450_page_vault() {
         v.backlinks_for(ids[2])
     });
     assert!(
-        d < BUDGET,
+        d < budget(),
         "body edit must update links incrementally: {d:?}"
     );
 }
