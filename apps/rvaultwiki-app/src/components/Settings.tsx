@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
-import type { ImportSummary, LinkSettings, InspectReport, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UpdateStatus, VaultInfo } from "../types";
+import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UpdateStatus, VaultInfo } from "../types";
 import { Modal } from "./Modal";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
-import { ConnectVaultDialog, PairDeviceDialog } from "./Pairing";
+import { ConnectVaultDialog, InviteCard, PairDeviceDialog } from "./Pairing";
 import { useIsMobileApp } from "../hooks";
 
 type Tab = "general" | "sync" | "security" | "backup" | "about";
@@ -209,66 +209,95 @@ function Sync(p: Props) {
     }
   };
 
+  const applied = (o: InviteOutcome) => {
+    void load();
+    p.onVault(o.vault);
+    const who = o.invite.label ? ` (${o.invite.label})` : "";
+    const keys = o.shortcuts_cleared ? " Touch ID / Face ID / PIN shortcuts were turned off — set them up again under Security." : "";
+    if (o.report) {
+      setOk(`Connected to ${o.invite.server_url}${who} — pushed ${o.report.pushed} item${o.report.pushed === 1 ? "" : "s"}. Vault ID updated.${keys}`);
+    } else {
+      setOk(`Connected to ${o.invite.server_url}${who}, but the first sync didn't finish: ${o.sync_error ?? "unknown error"} It will retry automatically.${keys}`);
+    }
+  };
+
   return (
     <div className="settings-pane">
-      <p className="hint">
-        The sync server only ever sees encrypted data. Run <code>rvault-sync-server</code> (rVaultSync, shared with rContact) on your own
-        server (see README), create a token with <code>rvault-sync-server token create &lt;vault-id&gt;</code>, and paste it here.
-      </p>
+      <h4>Sync</h4>
+      <p className="hint">Everything is encrypted on this device before it is sent. The server only ever stores scrambled data.</p>
+      <Msg ok={ok} err={err} />
+      {cfg ? (
+        <div className="sync-status on">
+          <div className="sync-status-text">
+            <strong>● Syncing with {cfg.server_url}</strong>
+            {p.lastSync && (
+              <span className="muted small">
+                Last sync: pulled {p.lastSync.pulled}, pushed {p.lastSync.pushed}
+                {p.lastSync.conflict_copies > 0 && `, ${p.lastSync.conflict_copies} conflict copies created`}.
+              </span>
+            )}
+          </div>
+          <div className="row wrap">
+            <button className="primary" onClick={() => void syncNow()} disabled={busy}>
+              {busy ? "Syncing…" : "Sync Now"}
+            </button>
+            <button className="danger" onClick={() => void disconnect()}>
+              Turn off sync
+            </button>
+          </div>
+          <label className="check">
+            <input type="checkbox" checked={p.ui.auto_sync} onChange={(e) => p.onUi({ ...p.ui, auto_sync: e.target.checked })} /> Sync
+            automatically (on unlock, after edits and every 2 minutes)
+          </label>
+        </div>
+      ) : (
+        <>
+          <InviteCard onApplied={applied} />
+          <div className="or-divider">Or configure manually</div>
+        </>
+      )}
+      <h4>Server settings</h4>
+      {!cfg && (
+        <p className="hint">
+          Run <code>rvault-sync-server</code> (rVaultSync, shared with rContact) on your own server, create a token with{" "}
+          <code>rvault-sync-server token create &lt;vault-id&gt;</code>, and paste it here.
+        </p>
+      )}
       <label>
-        Vault ID (for the server token and other computers)
-        <span className="row">
-          <input className="mono" readOnly value={p.vault.vault_id} onFocus={(e) => e.target.select()} />
-          <button onClick={() => void navigator.clipboard?.writeText(p.vault.vault_id).then(() => setOk("Vault ID copied."))}>Copy</button>
-        </span>
-      </label>
-      <label>
-        Sync server URL
+        Sync server address
         <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://sync.example.com" />
       </label>
       <label>
         Sync token {cfg?.has_token && <span className="muted">(saved — leave blank to keep)</span>}
         <input type="password" className="mono" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" />
       </label>
-      <div className="row wrap">
-        <button className="primary" onClick={() => void saveCfg()}>
-          Save
-        </button>
-        <button onClick={() => void syncNow()} disabled={!cfg || busy}>
-          {busy ? "Syncing…" : "Sync Now"}
-        </button>
-        {cfg && (
-          <button className="danger" onClick={() => void disconnect()}>
-            Turn off sync
-          </button>
-        )}
-      </div>
-      <label className="check">
-        <input type="checkbox" checked={p.ui.auto_sync} disabled={!cfg} onChange={(e) => p.onUi({ ...p.ui, auto_sync: e.target.checked })} /> Sync
-        automatically (on unlock, after edits and every 2 minutes)
+      <label>
+        Vault ID (needed to add this vault on another device)
+        <span className="row">
+          <input className="mono" readOnly value={p.vault.vault_id} onFocus={(e) => e.target.select()} />
+          <button onClick={() => void navigator.clipboard?.writeText(p.vault.vault_id).then(() => setOk("Vault ID copied."))}>Copy</button>
+        </span>
       </label>
-      {p.lastSync && (
-        <p className="muted small">
-          Last sync: pulled {p.lastSync.pulled}, pushed {p.lastSync.pushed}
-          {p.lastSync.conflict_copies > 0 && `, ${p.lastSync.conflict_copies} conflict copies created`}.
-        </p>
-      )}
-      <h4>{mobileApp ? "Setup code" : "Pair iPhone / Device"}</h4>
+      <div className="row wrap">
+        <button className={cfg ? "" : "primary"} onClick={() => void saveCfg()}>
+          Save Sync Settings
+        </button>
+      </div>
+      <h4>Add another device</h4>
       <p className="hint">
         {mobileApp
-          ? "Scan or paste a setup code from your computer to update this vault's sync server and token, or paste a server invite code (rvault-invite:v1:…) to connect this vault in one step."
-          : "Show a QR code your iPhone scans to download this vault (still encrypted) and keep it in sync. The code holds the server address, vault ID and sync token — never your master password. Got an invite code from your sync-server admin? Paste it with the button below."}
+          ? "Scan or paste a setup code from your computer to update this vault's sync server address and token."
+          : "Show a QR code your iPhone scans to download this vault (still encrypted) and keep it in sync. The code holds the server address, vault ID and sync token — never your master password."}
       </p>
       <div className="row wrap">
         {!mobileApp && (
           <button className="primary" onClick={() => setPairing("pair")} disabled={!cfg}>
-            📱 Pair iPhone / Device (QR)
+            📱 Pair iPhone (QR Code)
           </button>
         )}
-        <button onClick={() => setPairing("code")}>{mobileApp ? "📷 Scan / Paste Setup or Invite Code" : "Paste Setup / Invite Code…"}</button>
+        <button onClick={() => setPairing("code")}>{mobileApp ? "📷 Scan or Paste Setup Code" : "Paste Setup Code…"}</button>
       </div>
-      {!cfg && !mobileApp && <p className="muted small">Save the sync server and token first, then pair a device.</p>}
-      <Msg ok={ok} err={err} />
+      {!cfg && <p className="hint">Save the sync server address and token first, then you can pair another device.</p>}
       {pairing === "pair" && <PairDeviceDialog onClose={() => setPairing(null)} notify={(m) => setOk(m)} />}
       {pairing === "code" && (
         <ConnectVaultDialog
@@ -282,15 +311,7 @@ function Sync(p: Props) {
           }}
           onInviteApplied={(o) => {
             setPairing(null);
-            void load();
-            p.onVault(o.vault);
-            const who = o.invite.label ? ` (${o.invite.label})` : "";
-            const keys = o.shortcuts_cleared ? " Touch ID / Face ID / PIN shortcuts were turned off — set them up again under Security." : "";
-            if (o.report) {
-              setOk(`Connected to ${o.invite.server_url}${who} — pushed ${o.report.pushed} item${o.report.pushed === 1 ? "" : "s"}. Vault ID updated.${keys}`);
-            } else {
-              setOk(`Connected to ${o.invite.server_url}${who}, but the first sync didn't finish: ${o.sync_error ?? "unknown error"} It will retry automatically.${keys}`);
-            }
+            applied(o);
           }}
         />
       )}

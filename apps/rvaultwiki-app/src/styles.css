@@ -60,7 +60,9 @@ textarea.masked { -webkit-text-security: disc; }
 .lock-brand h1 { margin: 0; font-size: 24px; }
 .lock-brand p { margin: 2px 0 0; }
 .lock-logo { font-size: 38px; }
-.lock-actions { display: flex; flex-direction: column; gap: 6px; margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px; }
+.lock-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; border-top: 1px solid var(--border); padding-top: 14px; }
+.lock-actions button { flex: 1 1 140px; padding: 9px 12px; }
+.import-link { margin: 12px 0 0; font-size: 12px; color: var(--muted); text-align: center; }
 table.counts { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13px; }
 table.counts td { padding: 3px 6px; border-bottom: 1px solid #eef0f3; white-space: pre; }
 table.counts td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
@@ -280,6 +282,15 @@ label.check.remember-quick { margin: 4px 0 8px; }
 .pair-summary dd { margin: 0; overflow-wrap: anywhere; }
 .pair-note { background: var(--warn-soft); color: var(--warn); border: 1px solid #f3d3a5; border-radius: var(--radius); padding: 8px 10px; font-size: 12px; }
 .wide-btn { width: 100%; margin-bottom: 12px; }
+
+/* ---------- Settings -> Sync (same structure as rContact) ---------- */
+.invite-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin: 4px 0 8px; background: var(--accent-soft); }
+.invite-card h4 { margin: 0 0 2px; font-size: 1.05em; }
+.or-divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 10px 0; }
+.or-divider::before, .or-divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+.sync-status { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+.sync-status.on { border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+.sync-status-text { display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
 /* Camera scanning: the iOS camera view sits *behind* the web view, so the page
    is made see-through and only the scan frame overlay stays visible. */
 html.scanning, html.scanning body { background: transparent !important; }

@@ -46,8 +46,8 @@ developer certificate.
 ## 4. Pair the iPhone with your vault (QR)
 
 1. Desktop (vault unlocked, sync server + token saved): **⚙ Settings → Sync →
-   📱 Pair iPhone / Device (QR)**.
-2. iPhone lock screen: **📷 Pair from Computer (QR / Setup Code) → Scan Setup QR**.
+   📱 Pair iPhone (QR Code)**.
+2. iPhone lock screen: **Connect to Existing Vault (QR / Setup Code) → 📷 Scan Setup QR**.
 3. Type the master password once → **Connect & Unlock**.
 
 The code holds only the sync server address, vault ID/name and sync token — never the

@@ -305,18 +305,31 @@ export function LockScreen(props: {
         ) : (
           <p className="muted">
             {mobileApp
-              ? "No vaults on this iPhone yet. Tap Pair from Computer and scan the QR code shown in Settings → Sync on your computer, or start a new vault."
-              : "No vaults on this computer yet."}
+              ? "No vaults on this iPhone yet. Tap Connect to Existing Vault and scan the QR code from your computer, or start a new vault."
+              : "No vaults yet. Start a new vault, connect to an existing synced vault, or import a VoodooPad document."}
           </p>
         )}
         <div className="lock-actions">
-          <button onClick={() => setDialog("connect")} className={mobileApp ? "primary" : ""}>
-            {mobileApp ? "📷 Pair from Computer (QR / Setup Code)" : "🔗 Join with a Setup Code from another device"}
+          <button className="primary" onClick={() => setDialog("new")}>
+            ＋ New Vault
           </button>
-          <button onClick={() => setDialog("new")}>＋ New Vault</button>
-          <button onClick={() => setDialog("join")}>⇅ Add Synced Vault (type the details)</button>
-          {!mobileApp && <button onClick={() => setDialog("import")}>⇪ Import VoodooPad (.vpdoc)</button>}
+          <button className="primary" onClick={() => setDialog("connect")}>
+            Connect to Existing Vault (QR / Setup Code)
+          </button>
         </div>
+        <p className="import-link">
+          <button type="button" className="link-btn" onClick={() => setDialog("join")}>
+            Add a synced vault by typing the details…
+          </button>
+        </p>
+        {!mobileApp && (
+          <p className="import-link">
+            Migrating from VoodooPad?{" "}
+            <button type="button" className="link-btn" onClick={() => setDialog("import")}>
+              Import a .vpdoc document…
+            </button>
+          </p>
+        )}
         {up && (
           <p className="lock-version">
             {appVersion ? `rVaultWiki v${appVersion}` : "rVaultWiki"}

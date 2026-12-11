@@ -12,7 +12,7 @@ import { Modal } from "./Modal";
 export const PAIRING_SECURITY_NOTE =
   "Contains your sync server address, vault ID and access token — never your master password. Only scan it with your own device.";
 
-/** Desktop: Settings → Sync → "Pair iPhone / Device (QR)". */
+/** Desktop: Settings → Sync → "Pair iPhone (QR Code)". */
 export function PairDeviceDialog(props: { onClose: () => void; notify: (msg: string) => void }) {
   const [view, setView] = useState<PairingView | null>(null);
   const [err, setErr] = useState("");
@@ -35,9 +35,9 @@ export function PairDeviceDialog(props: { onClose: () => void; notify: (msg: str
     }
   };
   return (
-    <Modal title="Pair iPhone / Device (QR)" onClose={props.onClose}>
+    <Modal title="Pair iPhone (QR Code)" onClose={props.onClose}>
       <p className="hint">
-        On the iPhone: open rVaultWiki, tap <strong>Pair from Computer (QR / Setup Code)</strong>, then <strong>Scan Setup QR</strong> and point
+        On the iPhone: open rVaultWiki, tap <strong>Connect to Existing Vault</strong>, then <strong>Scan Setup QR</strong> and point
         the camera here. You type your master password once, on the iPhone.
       </p>
       {err && <p className="error">{err}</p>}
@@ -73,7 +73,7 @@ export function PairDeviceDialog(props: { onClose: () => void; notify: (msg: str
 }
 
 /** Full-screen camera view: the web view is made see-through (see `html.scanning` in styles.css). */
-function ScanOverlay(props: { onCancel: () => void }) {
+function ScanOverlay(props: { onCancel: () => void; title?: string; sub?: string }) {
   useEffect(() => {
     document.documentElement.classList.add("scanning");
     return () => document.documentElement.classList.remove("scanning");
@@ -81,8 +81,8 @@ function ScanOverlay(props: { onCancel: () => void }) {
   return createPortal(
     <div className="scan-overlay" role="dialog" aria-label="Scan setup QR code">
       <div className="scan-top">
-        <p>Point the camera at the QR code shown on your computer.</p>
-        <p className="scan-sub">Settings → Sync → Pair iPhone / Device (QR)</p>
+        <p>{props.title ?? "Point the camera at the QR code shown on your computer."}</p>
+        <p className="scan-sub">{props.sub ?? "Settings → Sync → Pair iPhone (QR Code)"}</p>
       </div>
       <div className="scan-frame" aria-hidden="true" />
       <div className="scan-bottom">
@@ -92,6 +92,99 @@ function ScanOverlay(props: { onCancel: () => void }) {
       </div>
     </div>,
     document.body,
+  );
+}
+
+/**
+ * "Use an Invite Code" card (Settings → Sync, shown while sync is off): one
+ * pasted or scanned `rvault-invite:v1:…` code from the sync-server admin
+ * connects the open vault and uploads it. Mirrors rContact's card.
+ */
+export function InviteCard(props: { onApplied: (o: InviteOutcome) => void }) {
+  const mobileApp = useIsMobileApp();
+  const [code, setCode] = useState("");
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [scanning, setScanning] = useState(false);
+  const cancelled = useRef(false);
+  const [err, setErr] = useState("");
+
+  const scan = async () => {
+    setErr("");
+    cancelled.current = false;
+    setScanning(true);
+    try {
+      setCode(await backend.scanSetupQr());
+    } catch (e) {
+      if (!cancelled.current) setErr(errorText(e));
+    } finally {
+      setScanning(false);
+    }
+  };
+  const cancelScan = () => {
+    cancelled.current = true;
+    setScanning(false);
+    backend.cancelScan().catch(() => {});
+  };
+  const connect = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const out = await backend.applySyncInvite(code.trim(), pw);
+      setCode("");
+      setPw("");
+      props.onApplied(out);
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="invite-card">
+      <h4>Use an Invite Code</h4>
+      <p className="hint">Paste an invite code from your sync server admin to connect this vault in one step.</p>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (code.trim() && pw && !busy) void connect();
+        }}
+      >
+        <label>
+          Invite code
+          <input
+            className="mono"
+            value={code}
+            placeholder="rvault-invite:v1:..."
+            autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            onChange={(e) => setCode(e.target.value)}
+          />
+        </label>
+        <label>
+          Master password (to connect this vault)
+          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
+        </label>
+        <p className="hint">
+          Your master password never leaves this device. It is needed once to re-lock your pages for the new sync vault. Touch ID / Face ID / PIN
+          shortcuts are turned off and can be set up again under Security.
+        </p>
+        {err && <p className="error">{err}</p>}
+        <div className="row wrap">
+          <button className="primary" type="submit" disabled={busy || !code.trim() || !pw}>
+            {busy ? "Connecting & syncing…" : "Connect & Sync"}
+          </button>
+          {mobileApp && (
+            <button type="button" onClick={() => void scan()} disabled={busy || scanning}>
+              📷 Scan QR
+            </button>
+          )}
+        </div>
+      </form>
+      {scanning && <ScanOverlay onCancel={cancelScan} title="Point the camera at the invite QR code." sub="Your sync server admin can show you one" />}
+    </div>
   );
 }
 
@@ -130,7 +223,7 @@ export function ConnectVaultDialog(props: {
       if (p.kind === "invite" && props.mode === "new-device") {
         setPreview(null);
         setErr(
-          "That's a server invite code for a new, empty vault, so there is nothing to download. Unlock one of your vaults and use Settings → Sync → Paste Setup / Invite Code instead.",
+          "That's a sync-server invite code for a new, empty vault, so there is nothing to download. Unlock one of your vaults, then use Settings → Sync → Use an Invite Code.",
         );
         return;
       }
@@ -190,7 +283,7 @@ export function ConnectVaultDialog(props: {
   };
 
   const isInvite = preview?.kind === "invite";
-  const title = props.mode === "existing" ? "Sync settings from a setup code or invite" : "Pair from Computer";
+  const title = props.mode === "existing" ? "Update sync settings from a setup code" : "Connect to an existing vault";
   return (
     <>
       <Modal title={title} onClose={props.onClose}>
@@ -198,8 +291,8 @@ export function ConnectVaultDialog(props: {
           <>
             <p className="hint">
               {props.mode === "new-device"
-                ? "On your computer open Settings → Sync → Pair iPhone / Device (QR), then scan it here. The vault is downloaded still encrypted and opened with your master password."
-                : "On the other device open Settings → Sync → Pair iPhone / Device (QR) and scan or paste its setup code. Or paste a server invite code (rvault-invite:v1:…) from your sync-server admin."}
+                ? "On your computer open Settings → Sync → Pair iPhone (QR Code), then scan it here. The vault is downloaded still encrypted and opened with your master password."
+                : "On the other device open Settings → Sync → Pair iPhone (QR Code) and scan or paste its setup code. Or paste a server invite code (rvault-invite:v1:…) from your sync-server admin."}
             </p>
             {mobileApp && (
               <button className="primary big wide-btn" onClick={() => void scan()} disabled={scanning}>
@@ -207,12 +300,12 @@ export function ConnectVaultDialog(props: {
               </button>
             )}
             <label>
-              {mobileApp ? "Or paste code" : props.mode === "existing" ? "Paste setup code or invite code" : "Paste setup code"}
+              {mobileApp ? "Or paste setup code" : "Paste setup code"}
               <textarea
                 value={code}
                 rows={3}
                 className="mono"
-                placeholder={props.mode === "existing" ? "rvaultwiki://pair?…  or  rvault-invite:v1:…" : "rvaultwiki://pair?…"}
+                placeholder="rvaultwiki://pair?…"
                 autoComplete="off"
                 autoCapitalize="off"
                 autoCorrect="off"

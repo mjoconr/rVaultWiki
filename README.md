@@ -44,8 +44,8 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
   on iPhone only after **Face ID / the device passcode** (this-device-only Keychain item). An optional
   **4–12 digit app PIN** (Argon2id-wrapped key, wiped after 5 wrong tries) works on every platform with a
   credential store. Changing the master password turns both off.
-- **iPhone app** (Tauri 2 iOS) with a phone layout and **QR pairing**: Settings → Sync → *Pair iPhone / Device (QR)*
-  on the computer, *Pair from Computer → Scan Setup QR* on the iPhone. The code holds the sync server address,
+- **iPhone app** (Tauri 2 iOS) with a phone layout and **QR pairing**: Settings → Sync → *Pair iPhone (QR Code)*
+  on the computer, *Connect to Existing Vault → Scan Setup QR* on the iPhone. The code holds the sync server address,
   vault ID and sync token — never the master password. See [docs/IOS_BUILD.md](docs/IOS_BUILD.md).
 - **Updates before login:** the desktop lock screen offers a newer signed release (*Update & Restart*).
   Other features: idle auto-lock (1–240 min, with a backend backstop), password change,
@@ -158,11 +158,11 @@ vaults keep working.
 Connecting computers:
 
 1. On the first computer, open **Settings → Sync**, enter the server URL and token, then press **Sync Now**.
-2. On the next computer, choose **Add Synced Vault** on the lock screen and enter the URL, vault ID, token and master password.
+2. On the next computer, choose **Add a synced vault by typing the details…** on the lock screen and enter the URL, vault ID, token and master password.
 
 **One-step invite code.** If the server admin gives you a code that starts with
 `rvault-invite:v1:` (made with `rvault-sync-server invite create --app rVaultWiki`),
-unlock the vault you want to sync, open **Settings → Sync → Paste Setup / Invite Code…**,
+unlock the vault you want to sync, open **Settings → Sync → Use an Invite Code**,
 paste it and type your master password. The vault takes the invite's vault ID, stores the
 server address and token, and uploads everything (still encrypted). The invite never
 contains a password or key; its token is a credential, so send it over a private channel.
