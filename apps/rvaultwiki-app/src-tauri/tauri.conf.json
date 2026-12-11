@@ -38,7 +38,8 @@
     ],
     "iOS": {
       "developmentTeam": "D4M4UVCKA6",
-      "minimumSystemVersion": "15.0"
+      "minimumSystemVersion": "15.0",
+      "bundleVersion": "1"
     },
     "createUpdaterArtifacts": true,
     "longDescription": "rVaultWiki is an encrypted, syncing VoodooPad-style personal wiki for macOS, Linux and iPhone, with automatic page links, a secrets drawer that keeps API keys and passwords out of page text, and a VoodooPad 5 importer."
