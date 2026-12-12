@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { LinkSpan, SecretCandidate } from "../types";
-import { htmlToMarkdown } from "../lib/markdown";
+import type { AttachmentInfo, LinkSpan, SecretCandidate, SecretView } from "../types";
+import { cleanSecretLabel, htmlToMarkdown } from "../lib/markdown";
 import { hasMod, modKey } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
@@ -34,6 +34,14 @@ interface Props {
   candidates: SecretCandidate[];
   onOpenLink: (l: LinkSpan, newTab: boolean) => void;
   onOpenSecret: (secretId: string) => void;
+  /** This page's secrets: a 🔒 pill always shows the secret's current label. */
+  secrets?: SecretView[];
+  /** This page's attachments (names for `[…](attachment:<id>)` pills with no text). */
+  attachments?: AttachmentInfo[];
+  /** A 📎 pill was clicked: show that attachment in the drawer. */
+  onOpenAttachment?: (attachmentId: string) => void;
+  /** Save an attachment to disk (pill context menu). */
+  onSaveAttachment?: (attachmentId: string) => void;
   onOpenUrl: (url: string) => void;
   onPasteFiles: (files: File[]) => void;
   onError: (msg: string) => void;
@@ -93,7 +101,11 @@ function locate(root: HTMLElement, idx: number): { node: Text; offset: number } 
   return last ? { node: last, offset: last.data.length } : null;
 }
 
-type Action = { kind: "link"; link: LinkSpan } | { kind: "secret"; id: string } | { kind: "url"; url: string };
+type Action =
+  | { kind: "link"; link: LinkSpan }
+  | { kind: "secret"; id: string }
+  | { kind: "attachment"; id: string }
+  | { kind: "url"; url: string };
 
 interface Segment {
   text: string;
@@ -106,12 +118,27 @@ interface Segment {
 
 const SECRET_CHIP_RE = /\[\[secret:([^|\]\n]+)(?:\|([^\]\n]*))?\]\]/g;
 
+/**
+ * Everything the editor folds into a pill: a `[[secret:<id>|Label]]` reference,
+ * or an attachment link `[name](attachment:<id>)` / `![name](attachment:<id>)`.
+ */
+const FOLD_RE = /\[\[secret:([^|\]\n]+)(?:\|([^\]\n]*))?\]\]|(!?)\[([^\]\n]*)\]\(<?attachment:([0-9a-fA-F-]{36})>?\)/g;
+
 /** Shown in place of a `[[secret:<id>|Label]]` reference. */
 export const SECRET_CHIP_ICON = "🔒";
+/** Shown in place of a file attachment link, and of an image attachment. */
+export const ATTACHMENT_CHIP_ICON = "📎";
+export const IMAGE_CHIP_ICON = "🖼";
+
+/** The current names of this page's secrets and attachments, by id. */
+export interface ChipNames {
+  secrets?: Record<string, string>;
+  attachments?: Record<string, string>;
+}
 
 /**
- * A `[[secret:<id>|Label]]` reference (page-text offsets `s`..`e`) that the
- * editor shows as a compact `🔒 Label` chip (view offsets `ds`..`de`).
+ * A reference (page-text offsets `s`..`e`) that the editor shows as a compact
+ * pill such as `🔒 Label` or `📎 file.p12` (view offsets `ds`..`de`).
  */
 interface Fold {
   s: number;
@@ -119,6 +146,7 @@ interface Fold {
   ds: number;
   de: number;
   id: string;
+  kind: "secret" | "attachment";
 }
 
 /** What the text area shows: the page text with secret references folded into chips. */
@@ -128,21 +156,39 @@ export interface FoldedView {
 }
 
 /**
- * Fold every `[[secret:<id>|Label]]` in the page text into `🔒 Label`. The page
- * text itself (what is saved and synced) never changes.
+ * Fold every `[[secret:<id>|Label]]` in the page text into `🔒 Label` and every
+ * attachment link into `📎 name`. A secret's pill shows its *current* label from
+ * `names` (falling back to the label stored in the text, e.g. once the secret
+ * is deleted); an attachment pill shows the link text, else the file's name.
+ * The page text itself (what is saved and synced) never changes.
  */
-export function foldSecrets(stored: string): FoldedView {
+export function foldSecrets(stored: string, names: ChipNames = {}): FoldedView {
   const folds: Fold[] = [];
   let text = "";
   let pos = 0;
-  for (const m of stored.matchAll(SECRET_CHIP_RE)) {
+  for (const m of stored.matchAll(FOLD_RE)) {
     const s = m.index ?? 0;
     const e = s + m[0].length;
-    const label = (m[2] ?? "").replace(/\s+/g, " ").trim() || "Secret";
+    const norm = (v: string | undefined) => (v ?? "").replace(/\s+/g, " ").trim();
+    let id: string;
+    let kind: Fold["kind"];
+    let icon: string;
+    let label: string;
+    if (m[5]) {
+      id = m[5].toLowerCase();
+      kind = "attachment";
+      icon = m[3] ? IMAGE_CHIP_ICON : ATTACHMENT_CHIP_ICON;
+      label = norm(m[4]) || names.attachments?.[id] || "Attachment";
+    } else {
+      id = m[1].trim();
+      kind = "secret";
+      icon = SECRET_CHIP_ICON;
+      label = norm(names.secrets?.[id]) || norm(m[2]) || "Secret";
+    }
     text += stored.slice(pos, s);
     const ds = text.length;
-    text += `${SECRET_CHIP_ICON}\u00a0${label}`;
-    folds.push({ s, e, ds, de: text.length, id: m[1].trim() });
+    text += `${icon}\u00a0${label}`;
+    folds.push({ s, e, ds, de: text.length, id, kind });
     pos = e;
   }
   if (folds.length === 0) return { text: stored, folds };
@@ -278,8 +324,8 @@ function inlineTargets(view: FoldedView): { s: number; e: number; cls: string; a
   const out: { s: number; e: number; cls: string; action: Action }[] = view.folds.map((f) => ({
     s: f.ds,
     e: f.de,
-    cls: "hl-chip",
-    action: { kind: "secret", id: f.id } as Action,
+    cls: f.kind === "attachment" ? "hl-chip hl-attach" : "hl-chip",
+    action: { kind: f.kind, id: f.id } as Action,
   }));
   for (const m of text.matchAll(SECRET_CHIP_RE)) {
     const s = m.index ?? 0;
@@ -321,7 +367,8 @@ function segments(view: FoldedView, links: LinkSpan[], candidates: [number, numb
  * Monospace Markdown editor: a transparent textarea over a layer that draws
  * the text, colours links blue and flags detected secrets. Secret references
  * (`[[secret:<id>|Label]]` in the saved text) show as compact `🔒 Label`
- * chips; clicking one opens that secret in the Secrets drawer. A plain click on a
+ * chips, and attachment links (`[name](attachment:<id>)`) as `📎 name` chips;
+ * clicking one opens that secret / attachment in the drawer. A plain click on a
  * link opens it in a new tab (Cmd/Ctrl-click: this tab; Option/Alt-click, or
  * arrowing into it, edits the link instead). Paste is plain text;
  * Cmd/Ctrl+Shift+V converts HTML.
@@ -340,7 +387,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   // The text area shows the page with `[[secret:…]]` references folded into
   // compact chips; every offset handed in or out is a page-text offset.
-  const view = useMemo(() => foldSecrets(props.value), [props.value]);
+  const names = useMemo<ChipNames>(
+    () => ({
+      secrets: Object.fromEntries((props.secrets ?? []).map((s) => [s.id, cleanSecretLabel(s.label)])),
+      attachments: Object.fromEntries((props.attachments ?? []).map((a) => [a.id.toLowerCase(), a.filename])),
+    }),
+    [props.secrets, props.attachments],
+  );
+  const namesRef = useRef(names);
+  namesRef.current = names;
+  const view = useMemo(() => foldSecrets(props.value, names), [props.value, names]);
   const viewRef = useRef(view);
   viewRef.current = view;
   /** Caret (page-text offset) to restore after React rewrote the text area. */
@@ -355,7 +411,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
     const r = applyViewEdit(props.value, v, next, caret);
     // When the result folds back to exactly what is shown, the caret stays put.
-    if (foldSecrets(r.stored).text !== next) pendingCaret.current = r.caret;
+    if (foldSecrets(r.stored, namesRef.current).text !== next) pendingCaret.current = r.caret;
     props.onChange(r.stored);
   };
 
@@ -668,6 +724,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     // Plain click → a new tab (or the tab already showing it); ⌘/Ctrl-click → this tab.
     if (a.kind === "link") props.onOpenLink(a.link, !hasMod(e));
     else if (a.kind === "secret") props.onOpenSecret(a.id);
+    else if (a.kind === "attachment") props.onOpenAttachment?.(a.id);
     else props.onOpenUrl(a.url);
   };
 
@@ -755,6 +812,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       items.push({ label: "Open URL", onClick: () => props.onOpenUrl(a.url) });
     } else if (a?.kind === "secret") {
       items.push({ label: "Show in Secrets", onClick: () => props.onOpenSecret(a.id) });
+    } else if (a?.kind === "attachment") {
+      items.push({ label: "Show in Attachments", onClick: () => props.onOpenAttachment?.(a.id) });
+      if (props.onSaveAttachment) items.push({ label: "Save Attachment As…", onClick: () => props.onSaveAttachment?.(a.id) });
     } else {
       // Plain text: offer Make Link for the selection, or the word under the pointer.
       let t: { title: string; start: number; end: number } | null = null;
@@ -808,7 +868,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       const tip =
         a?.kind === "link" && !a.link.page_id
           ? `Click to create ‘${a.link.target}’ in a new tab · ${modKey}-click here`
-          : "";
+          : a?.kind === "secret"
+            ? "Click to show this secret in the Secrets drawer"
+            : a?.kind === "attachment"
+              ? "Click to show this attachment · right-click to save it"
+              : "";
       if (el.title !== tip) el.title = tip;
     });
   };

@@ -7,6 +7,8 @@ import { hasMod } from "../hooks";
 interface Props {
   body: string;
   links: LinkSpan[];
+  /** Current secret labels by id, so 🔒 pills follow a renamed secret. */
+  secretLabels?: Record<string, string>;
   onWiki: (id: string, newTab: boolean) => void;
   onNewPage: (name: string, newTab: boolean) => void;
   onSecret: (id: string) => void;
@@ -16,7 +18,7 @@ interface Props {
 
 /** Rendered (read-only) page with clickable wiki links. */
 export function PageView(props: Props) {
-  const html = useMemo(() => renderMarkdown(props.body, props.links), [props.body, props.links]);
+  const html = useMemo(() => renderMarkdown(props.body, props.links, props.secretLabels), [props.body, props.links, props.secretLabels]);
   const root = useRef<HTMLDivElement>(null);
 
   // Load encrypted attachment images on demand.

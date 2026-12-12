@@ -1365,6 +1365,49 @@ pub fn suggest_from_selection(selection: &str) -> SelectionSuggestion {
 }
 
 #[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    /// A label is copied from the text as written: the first character is
+    /// never trimmed, whichever way the key is formatted.
+    #[test]
+    fn labels_keep_their_first_character() {
+        for text in [
+            "APPLE_CERTIFICATE_PASSWORD: hunter2xyz!",
+            "APPLE_CERTIFICATE_PASSWORD=hunter2xyz!",
+            "- APPLE_CERTIFICATE_PASSWORD: hunter2xyz!",
+            "**APPLE_CERTIFICATE_PASSWORD**: hunter2xyz!",
+            "\"APPLE_CERTIFICATE_PASSWORD\": \"hunter2xyz!\"",
+            "\nAPPLE_CERTIFICATE_PASSWORD: hunter2xyz!\n",
+            "Developer ID\nAPPLE_CERTIFICATE_PASSWORD\nhunter2xyz!",
+        ] {
+            assert_eq!(
+                suggest_from_selection(text).label,
+                "APPLE_CERTIFICATE_PASSWORD",
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            detect_secrets("APPLE_CERTIFICATE_PASSWORD: hunter2xyz!")[0].suggested_label,
+            "APPLE_CERTIFICATE_PASSWORD"
+        );
+        // A selection that starts one character late yields a label that starts late: the text decides.
+        assert_eq!(
+            suggest_from_selection("PPLE_CERTIFICATE_PASSWORD: hunter2xyz!").label,
+            "PPLE_CERTIFICATE_PASSWORD"
+        );
+        assert_eq!(
+            sanitize_label("APPLE_CERTIFICATE_PASSWORD"),
+            "APPLE_CERTIFICATE_PASSWORD"
+        );
+        assert_eq!(
+            placeholder(Uuid::nil(), " A [b]|c "),
+            "[[secret:00000000-0000-0000-0000-000000000000|A b c]]"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

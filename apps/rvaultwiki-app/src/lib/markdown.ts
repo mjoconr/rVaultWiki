@@ -16,15 +16,38 @@ function escapeMdText(s: string): string {
 }
 
 /**
+ * A secret's label as it is written inside `[[secret:<id>|label]]`: no
+ * brackets, pipes or line breaks, runs of spaces collapsed, at most 60
+ * characters, `Secret` when nothing is left (the same rules as the Rust core).
+ */
+export function cleanSecretLabel(label: string): string {
+  const cleaned = label.replace(/[[\]|\r\n\t]/g, " ").split(/\s+/).filter(Boolean).join(" ");
+  return Array.from(cleaned).slice(0, 60).join("") || "Secret";
+}
+
+/** Page body with the label of `[[secret:<id>|…]]` `id` rewritten to `label`; null when nothing changes. */
+export function relabelSecretRefs(body: string, id: string, label: string): string | null {
+  const clean = cleanSecretLabel(label);
+  let changed = false;
+  const out = body.replace(/\[\[secret:([^|\]\n]+)(?:\|([^\]\n]*))?\]\]/g, (m, mid: string, old: string | undefined) => {
+    if (mid.trim() !== id || old === clean) return m;
+    changed = true;
+    return `[[secret:${mid}|${clean}]]`;
+  });
+  return changed ? out : null;
+}
+
+/**
  * Rewrite the source so links become ordinary Markdown links with private
  * schemes the view knows how to handle:
  *
  * * auto-links / `[[Existing]]` → `[text](wiki:<id>)`
  * * `[[New Page]]`              → `[New Page](wikinew:New%20Page)`
- * * `[[secret:<id>|Label]]`     → `[🔒 Label](secret:<id>)`
+ * * `[[secret:<id>|Label]]`     → `[🔒 Label](secret:<id>)` (Label = the secret's current label when known)
+ * * `[name](attachment:<id>)`   → `[📎 name](attachment:<id>)`
  * * `![x](<attachment:…>)` keeps working (angle brackets are stripped)
  */
-export function linkify(body: string, links: LinkSpan[]): string {
+export function linkify(body: string, links: LinkSpan[], secretLabels: Record<string, string> = {}): string {
   const sorted = [...links].sort((a, b) => b.start_utf16 - a.start_utf16);
   let out = body;
   for (const l of sorted) {
@@ -38,14 +61,19 @@ export function linkify(body: string, links: LinkSpan[]): string {
     const href = l.page_id ? `wiki:${l.page_id}` : `wikinew:${encodeURIComponent(l.target)}`;
     out = `${out.slice(0, l.start_utf16)}[${escapeMdText(label)}](${href})${out.slice(l.end_utf16)}`;
   }
-  out = out.replace(SECRET_PLACEHOLDER, (_m, id: string, label: string) => `[🔒 ${escapeMdText(label || "Secret")}](secret:${id})`);
+  out = out.replace(SECRET_PLACEHOLDER, (_m, id: string, label: string) => {
+    const live = secretLabels[id] ?? secretLabels[id.toLowerCase()];
+    return `[🔒 ${escapeMdText(live ? cleanSecretLabel(live) : label || "Secret")}](secret:${id})`;
+  });
   out = out.replace(/\]\(<(attachment:[0-9a-fA-F-]{36})>\)/g, "]($1)");
+  // A file link becomes a 📎 pill (images, `![…](attachment:…)`, stay pictures).
+  out = out.replace(/(^|[^!])\[([^\]\n]*)\]\((attachment:[0-9a-fA-F-]{36})\)/g, (_m, pre: string, text: string, href: string) => `${pre}[📎 ${text || "Attachment"}](${href})`);
   return out;
 }
 
 /** Render a page body to sanitised HTML. */
-export function renderMarkdown(body: string, links: LinkSpan[]): string {
-  const html = marked.parse(linkify(body, links), { async: false }) as string;
+export function renderMarkdown(body: string, links: LinkSpan[], secretLabels: Record<string, string> = {}): string {
+  const html = marked.parse(linkify(body, links, secretLabels), { async: false }) as string;
   return DOMPurify.sanitize(html, {
     ALLOWED_URI_REGEXP: ALLOWED_URI,
     ADD_TAGS: ["details", "summary"],

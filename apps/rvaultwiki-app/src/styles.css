@@ -140,6 +140,8 @@ mark.hl-link, mark.hl-url { background: transparent; color: var(--accent); text-
 mark.hl-newlink { background: transparent; color: #5b6fd6; text-decoration: underline dashed; text-underline-offset: 2px; }
 /* a [[secret:…]] reference, folded to "🔒 Label": a pill drawn without changing the text's width */
 mark.hl-chip { background: #e9effb; color: var(--accent); border-radius: 4px; box-shadow: 0 0 0 1px #c6d4f0; text-decoration: none; }
+/* an attachment link, folded to "📎 name": the same pill */
+mark.hl-attach { color: var(--accent); }
 mark.hl-secret { background: #ffe1cc; }
 
 /* rendered page */
@@ -149,6 +151,7 @@ mark.hl-secret { background: #ffe1cc; }
 .markdown a { color: var(--accent); text-decoration: none; border-bottom: 1px solid #c8d9f6; cursor: pointer; }
 .markdown a[href^="wikinew:"] { color: #8a6a2a; border-bottom-style: dashed; }
 .markdown a[href^="secret:"] { background: #f1f3f6; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; color: var(--text); }
+.markdown a[href^="attachment:"] { background: #e9effb; border: 1px solid #c6d4f0; border-radius: 4px; padding: 0 4px; color: var(--accent); }
 .markdown code { background: #f2f4f7; padding: 1px 4px; border-radius: 3px; font-size: 12.5px; }
 .markdown pre { background: #f6f8fa; border: 1px solid #e6e9ed; padding: 10px 12px; border-radius: var(--radius); overflow: auto; }
 .markdown pre code { background: none; padding: 0; }
@@ -416,6 +419,7 @@ html.scanning #root { visibility: hidden; }
 .quick-secret select { width: 100%; }
 @media (prefers-color-scheme: dark) {
   mark.hl-chip { background: rgba(90, 130, 220, 0.22); box-shadow: 0 0 0 1px rgba(120, 160, 240, 0.45); }
+  .markdown a[href^="attachment:"] { background: rgba(90, 130, 220, 0.22); border-color: rgba(120, 160, 240, 0.45); }
 }
 
 /* ---------- vaults (switcher, Manage Vaults) ---------- */

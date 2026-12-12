@@ -75,6 +75,8 @@ interface Props {
   onReplaceInEditor: (start: number, end: number, expected: string, placeholder: string) => void;
   onOpenUrl: (url: string) => void;
   onChanged: () => void;
+  /** A secret was saved under a new label: refresh, then update its references in the page. */
+  onRenamed: (id: string, label: string) => void;
   onInsert: (text: string) => void;
   onAttach: () => void;
   toast: (msg: string) => void;
@@ -93,6 +95,18 @@ function utf16Range(body: string, c: SecretCandidate): { from: number; to: numbe
   const dec = new TextDecoder();
   const bytes = enc.encode(body);
   return { from: dec.decode(bytes.slice(0, c.start)).length, to: dec.decode(bytes.slice(0, c.end)).length };
+}
+
+/** Where an attachment link `[name](attachment:<id>)` / `![name](attachment:<id>)` sits in the page (UTF-16 indices), if anywhere. */
+function attachmentRange(body: string, id: string): { from: number; to: number } | null {
+  const re = /!?\[[^\]\n]*\]\(<?attachment:([0-9a-fA-F-]{36})>?\)/g;
+  for (const m of body.matchAll(re)) {
+    if (m[1].toLowerCase() === id.toLowerCase()) {
+      const from = m.index ?? 0;
+      return { from, to: from + m[0].length };
+    }
+  }
+  return null;
 }
 
 /** Where `[[secret:<id>|…]]` / `[[secret:<id>]]` sits in the page (UTF-16 indices), if anywhere. */
@@ -115,16 +129,16 @@ export function SecretsDrawer(props: Props) {
   const editorRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
 
-  // A clicked 🔒 chip in the note: bring that secret's card into view.
+  // A clicked 🔒 / 📎 chip in the note: bring that secret's (or attachment's) card into view.
   useEffect(() => {
     if (!props.open || !props.highlight) return;
     const id = props.highlight;
     const t = window.setTimeout(() => {
-      const card = Array.from(listRef.current?.querySelectorAll<HTMLElement>("li[data-secret-id]") ?? []).find((el) => el.dataset.secretId === id);
+      const card = Array.from(listRef.current?.querySelectorAll<HTMLElement>("li[data-item-id]") ?? []).find((el) => el.dataset.itemId === id);
       card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }, 0);
     return () => window.clearTimeout(t);
-  }, [props.open, props.highlight, props.secrets]);
+  }, [props.open, props.highlight, props.secrets, props.attachments]);
 
   // Revealed values never stay visible behind a closed drawer.
   useEffect(() => {
@@ -174,6 +188,15 @@ export function SecretsDrawer(props: Props) {
     }
     return out;
   }, [props.body, props.secrets]);
+
+  const attachChips = useMemo(() => {
+    const out: Record<string, { from: number; to: number }> = {};
+    for (const a of props.attachments) {
+      const r = attachmentRange(props.body, a.id);
+      if (r) out[a.id] = r;
+    }
+    return out;
+  }, [props.body, props.attachments]);
 
   // "Review…" on the page banner: open the form for the first detection.
   useEffect(() => {
@@ -338,11 +361,12 @@ export function SecretsDrawer(props: Props) {
             draft={addDraft}
             onDraft={props.onNewDraftChange}
             onClose={() => (editing ? setEditing(null) : props.onNewDraftChange(null))}
-            onSaved={(placeholder) => {
+            onSaved={(placeholder, renamed) => {
               if (editing) setEditing(null);
               else props.onNewDraftChange(null);
               setRevealed({});
-              props.onChanged();
+              if (renamed) props.onRenamed(renamed.id, renamed.label);
+              else props.onChanged();
               if (placeholder) props.onInsert(placeholder);
             }}
           />
@@ -351,7 +375,7 @@ export function SecretsDrawer(props: Props) {
       <ul className="secret-list" ref={listRef}>
         {props.secrets.length === 0 && <li className="muted">No secrets on this page.</li>}
         {props.secrets.map((s) => (
-          <li key={s.id} data-secret-id={s.id} className={props.highlight === s.id ? "highlight" : ""}>
+          <li key={s.id} data-item-id={s.id} className={props.highlight === s.id ? "highlight" : ""}>
             <div className="secret-top">
               {chips[s.id] ? (
                 <button
@@ -419,9 +443,23 @@ export function SecretsDrawer(props: Props) {
       <ul className="secret-list">
         {props.attachments.length === 0 && <li className="muted">No attachments.</li>}
         {props.attachments.map((a) => (
-          <li key={a.id}>
+          <li key={a.id} data-item-id={a.id} className={props.highlight === a.id ? "highlight" : ""}>
             <div className="secret-top">
-              <b className="ellipsis">{a.filename}</b>
+              {attachChips[a.id] ? (
+                <button
+                  type="button"
+                  className="jump-link secret-jump"
+                  title="Jump to the link in the note"
+                  onClick={() => {
+                    const r = attachChips[a.id];
+                    if (r) props.onJump(r.from, r.to);
+                  }}
+                >
+                  <b className="ellipsis">{a.filename}</b> <span className="jump-ind" aria-hidden="true">↗</span>
+                </button>
+              ) : (
+                <b className="ellipsis">{a.filename}</b>
+              )}
               <span className="tag">{formatBytes(a.size)}</span>
             </div>
             <div className="row wrap">
@@ -457,7 +495,7 @@ function SecretEditor(props: {
   draft: NewSecretDraft;
   onDraft: (d: NewSecretDraft | null) => void;
   onClose: () => void;
-  onSaved: (placeholder?: string) => void;
+  onSaved: (placeholder?: string, renamed?: { id: string; label: string }) => void;
 }) {
   const s = props.secret;
   const [local, setLocal] = useState<NewSecretDraft>({
@@ -502,8 +540,9 @@ function SecretEditor(props: {
     setBusy(true);
     try {
       if (s) {
-        await backend.updateSecret(s.id, label, kind, changeValue ? value : null, notes, username, url);
-        props.onSaved();
+        const updated = await backend.updateSecret(s.id, label.trim(), kind, changeValue ? value : null, notes, username, url);
+        // A new label also has to reach the `[[secret:…|label]]` references in the page.
+        props.onSaved(undefined, updated.label !== s.label ? { id: s.id, label: updated.label } : undefined);
       } else {
         const created = await backend.addSecret(props.pageId, label, kind, value, notes, username, url);
         props.onSaved(insertRef ? `[[secret:${created.id}|${created.label}]]` : undefined);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
@@ -32,7 +32,7 @@ import { InsertTableDialog } from "./components/InsertTable";
 import { ImportSummaryText } from "./components/InspectTable";
 import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
 import { SecretAuthPrompt } from "./secretAuth";
-import { logDumpSnippet, tableSnippet } from "./lib/markdown";
+import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
 
 interface Draft {
   id: string;
@@ -230,6 +230,7 @@ export default function App() {
     setJump({ from, to, nonce: jumpNonce.current });
   }, []);
   const jumpDone = useCallback((nonce: number) => setJump((cur) => (cur && cur.nonce === nonce ? null : cur)), []);
+  const secretLabels = useMemo(() => Object.fromEntries((bundle?.secrets ?? []).map((s) => [s.id, s.label])), [bundle?.secrets]);
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
   const saving = useRef<Promise<void> | null>(null);
@@ -818,6 +819,7 @@ export default function App() {
     }
   }, [toast]);
 
+  // Clicking a 🔒 or 📎 pill opens the drawer on that card (ids are unique across both lists).
   const openSecret = useCallback((id: string) => {
     setDrawer(true);
     setHighlightSecret(id);
@@ -1273,6 +1275,32 @@ export default function App() {
     }
   }, [draft, insert, reloadBundle, toast]);
 
+  /**
+   * A secret was saved under a new label. The page text holds the label inside
+   * each `[[secret:<id>|label]]` reference, so rewrite those too (the editor and
+   * preview pills already follow the live label). Goes through the editor's
+   * undo-able text path when it is showing, else straight into the draft;
+   * either way the page becomes dirty and autosaves.
+   */
+  const secretRenamed = useCallback(
+    async (id: string, label: string) => {
+      await reloadBundle();
+      const d = draftRef.current;
+      if (!d) return;
+      const next = relabelSecretRefs(d.body, id, label);
+      if (next === null) return;
+      let from = 0;
+      const max = Math.min(d.body.length, next.length);
+      while (from < max && d.body.charCodeAt(from) === next.charCodeAt(from)) from += 1;
+      let tail = 0;
+      while (tail < max - from && d.body.charCodeAt(d.body.length - 1 - tail) === next.charCodeAt(next.length - 1 - tail)) tail += 1;
+      const to = d.body.length - tail;
+      const ok = editor.current?.replaceRange(from, to, d.body.slice(from, to), next.slice(from, next.length - tail)) ?? false;
+      if (!ok) setDraft((cur) => (cur && cur.id === d.id ? { ...cur, body: next } : cur));
+    },
+    [reloadBundle],
+  );
+
   const saveAttachmentAs = useCallback(
     async (id: string) => {
       const info = bundle?.attachments.find((a) => a.id === id);
@@ -1618,6 +1646,10 @@ export default function App() {
                     candidates={candidates}
                     onOpenLink={(l, newTab) => (l.page_id ? void openPage(l.page_id, { newTab }) : void openByName(l.target, newTab))}
                     onOpenSecret={openSecret}
+                    secrets={bundle?.secrets}
+                    attachments={bundle?.attachments}
+                    onOpenAttachment={openSecret}
+                    onSaveAttachment={(id) => void saveAttachmentAs(id)}
                     onOpenUrl={(url) => backend.openUrl(url).catch((err) => toast(String(err)))}
                     onPasteFiles={(f) => void attachFiles(f)}
                     onError={toast}
@@ -1637,6 +1669,7 @@ export default function App() {
                   <PageView
                     body={draft.body}
                     links={links}
+                    secretLabels={secretLabels}
                     onWiki={(id, newTab) => void openPage(id, { newTab })}
                     onNewPage={(name, newTab) => void openByName(name, newTab)}
                     onSecret={openSecret}
@@ -1682,6 +1715,7 @@ export default function App() {
             onReplaceInEditor={replaceInEditor}
             onOpenUrl={(url) => backend.openUrl(url).catch((err) => toast(String(err)))}
             onChanged={() => void reloadBundle()}
+            onRenamed={(id, label) => void secretRenamed(id, label)}
             onInsert={insert}
             onAttach={() => void attachFromDisk()}
             toast={toast}
