@@ -763,10 +763,12 @@ async fn detect_secrets_in_text(
     let text = Zeroizing::new(text);
     let id = page_id.as_deref().map(parse_id).transpose()?;
     with_vault!(state, v => {
-        let dismissed: &[String] = id
-            .and_then(|id| v.page(id))
-            .map_or(&[], |p| p.dismissed_secrets.as_slice());
-        Ok(secrets::detect_secrets_filtered(&text, dismissed))
+        let page = id.and_then(|id| v.page(id));
+        let dismissed: &[String] = page.map_or(&[], |p| p.dismissed_secrets.as_slice());
+        Ok(match page {
+            Some(p) => secrets::detect_secrets_titled(&text, dismissed, &p.display_name),
+            None => secrets::detect_secrets_filtered(&text, dismissed),
+        })
     })
 }
 
@@ -1019,6 +1021,14 @@ async fn copy_secret(
     require_secret_access(&app, &state, id).await?;
     let value = with_vault!(state, v => v.secret(id).map(|s| s.value.clone()).ok_or_else(|| "Secret not found".to_string()))?;
     put_secret_on_clipboard(&app, &state, value, clear_after_secs)
+}
+
+/// Plain text on the system clipboard, for "Paste as Secret" when the web
+/// view may not read the clipboard itself. The value is never logged.
+#[tauri::command]
+async fn read_clipboard_text(app: AppHandle, state: State<'_, AppState>) -> CmdResult<String> {
+    state.touch();
+    app.clipboard().read_text().map_err(|e| e.to_string())
 }
 
 fn put_secret_on_clipboard(
@@ -2173,6 +2183,7 @@ pub fn run() {
             extract_secret,
             extract_all_secrets,
             copy_secret,
+            read_clipboard_text,
             attachment_data_url,
             add_attachment_file,
             add_attachment_bytes,

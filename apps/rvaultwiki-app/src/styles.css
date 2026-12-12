@@ -131,7 +131,8 @@ button.subtle.active { background: var(--accent-soft); }
 /* links read as links right inside the page: blue + underlined */
 mark.hl-link, mark.hl-url { background: transparent; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 mark.hl-newlink { background: transparent; color: #5b6fd6; text-decoration: underline dashed; text-underline-offset: 2px; }
-mark.hl-chip { background: #eef1f6; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+/* a [[secret:…]] reference, folded to "🔒 Label": a pill drawn without changing the text's width */
+mark.hl-chip { background: #e9effb; color: var(--accent); border-radius: 4px; box-shadow: 0 0 0 1px #c6d4f0; text-decoration: none; }
 mark.hl-secret { background: #ffe1cc; }
 
 /* rendered page */
@@ -399,4 +400,13 @@ html.scanning #root { visibility: hidden; }
 @media (max-width: 720px) {
   .modal-backdrop.centered { align-items: center; padding: 16px; }
   .modal.update-modal { width: 100%; max-width: 420px; height: auto; max-height: 84vh; border-radius: 10px; }
+}
+
+/* ---------- Paste as Secret ---------- */
+.quick-secret-btn { white-space: nowrap; }
+.quick-secret-value { display: flex; gap: 6px; align-items: center; }
+.quick-secret-value input { flex: 1; min-width: 0; }
+.quick-secret select { width: 100%; }
+@media (prefers-color-scheme: dark) {
+  mark.hl-chip { background: rgba(90, 130, 220, 0.22); box-shadow: 0 0 0 1px rgba(120, 160, 240, 0.45); }
 }

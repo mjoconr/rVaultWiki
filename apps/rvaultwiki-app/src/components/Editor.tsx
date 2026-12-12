@@ -23,6 +23,8 @@ export interface EditorHandle {
   selectionInfo: () => EditorSelection | null;
   /** Replace `[start, end)` with `text` if it still reads `expected`; keeps undo. */
   replaceRange: (start: number, end: number, expected: string, text: string) => boolean;
+  /** The caret / selection in page-text offsets (also when nothing is selected). */
+  caret: () => EditorSelection | null;
 }
 
 interface Props {
@@ -102,7 +104,104 @@ interface Segment {
   cand?: number;
 }
 
-const SECRET_CHIP_RE = /\[\[secret:([^|\]\n]+)(?:\|[^\]\n]*)?\]\]/g;
+const SECRET_CHIP_RE = /\[\[secret:([^|\]\n]+)(?:\|([^\]\n]*))?\]\]/g;
+
+/** Shown in place of a `[[secret:<id>|Label]]` reference. */
+export const SECRET_CHIP_ICON = "🔒";
+
+/**
+ * A `[[secret:<id>|Label]]` reference (page-text offsets `s`..`e`) that the
+ * editor shows as a compact `🔒 Label` chip (view offsets `ds`..`de`).
+ */
+interface Fold {
+  s: number;
+  e: number;
+  ds: number;
+  de: number;
+  id: string;
+}
+
+/** What the text area shows: the page text with secret references folded into chips. */
+export interface FoldedView {
+  text: string;
+  folds: Fold[];
+}
+
+/**
+ * Fold every `[[secret:<id>|Label]]` in the page text into `🔒 Label`. The page
+ * text itself (what is saved and synced) never changes.
+ */
+export function foldSecrets(stored: string): FoldedView {
+  const folds: Fold[] = [];
+  let text = "";
+  let pos = 0;
+  for (const m of stored.matchAll(SECRET_CHIP_RE)) {
+    const s = m.index ?? 0;
+    const e = s + m[0].length;
+    const label = (m[2] ?? "").replace(/\s+/g, " ").trim() || "Secret";
+    text += stored.slice(pos, s);
+    const ds = text.length;
+    text += `${SECRET_CHIP_ICON}\u00a0${label}`;
+    folds.push({ s, e, ds, de: text.length, id: m[1].trim() });
+    pos = e;
+  }
+  if (folds.length === 0) return { text: stored, folds };
+  text += stored.slice(pos);
+  return { text, folds };
+}
+
+/** Page-text offset → view offset. Inside a reference: its start or end. */
+export function toView(v: FoldedView, i: number, bias: "start" | "end" = "end"): number {
+  let delta = 0;
+  for (const f of v.folds) {
+    if (i <= f.s) break;
+    if (i < f.e) return bias === "start" ? f.ds : f.de;
+    delta = f.de - f.e;
+  }
+  return i + delta;
+}
+
+/** View offset → page-text offset. Inside a chip: the reference's start or end. */
+export function toStored(v: FoldedView, d: number, bias: "start" | "end" = "end"): number {
+  let delta = 0;
+  for (const f of v.folds) {
+    if (d <= f.ds) break;
+    if (d < f.de) return bias === "start" ? f.s : f.e;
+    delta = f.e - f.de;
+  }
+  return d + delta;
+}
+
+/**
+ * Apply an edit made to the folded view (`prev` → `next`, caret now at
+ * `caret`) to the page text `stored`. A chip is atomic: deleting any part of
+ * it removes the whole reference, and typing inside one lands after it.
+ */
+export function applyViewEdit(stored: string, v: FoldedView, next: string, caret: number): { stored: string; caret: number } {
+  const prev = v.text;
+  // The text after the caret is usually untouched; fall back to a plain diff.
+  let suffix = Math.max(0, Math.min(next.length - caret, prev.length));
+  if (prev.slice(prev.length - suffix) !== next.slice(next.length - suffix)) {
+    suffix = 0;
+    const max = Math.min(prev.length, next.length);
+    while (suffix < max && prev.charCodeAt(prev.length - 1 - suffix) === next.charCodeAt(next.length - 1 - suffix)) suffix += 1;
+  }
+  let prefix = 0;
+  const maxPrefix = Math.min(prev.length - suffix, next.length - suffix);
+  while (prefix < maxPrefix && prev.charCodeAt(prefix) === next.charCodeAt(prefix)) prefix += 1;
+  const oldEnd = prev.length - suffix;
+  const inserted = next.slice(prefix, next.length - suffix);
+  let from: number;
+  let to: number;
+  if (prefix === oldEnd) {
+    // Pure insertion: never inside a reference.
+    from = to = toStored(v, prefix, "end");
+  } else {
+    from = toStored(v, prefix, "start");
+    to = toStored(v, oldEnd, "end");
+  }
+  return { stored: stored.slice(0, from) + inserted + stored.slice(to), caret: from + inserted.length };
+}
 const URL_RE = /https?:\/\/[^\s<>[\]"'`]+/g;
 
 /** Longest phrase "Make Link" accepts. */
@@ -173,9 +272,15 @@ function offsetAtPoint(root: HTMLElement, x: number, y: number): number | null {
   return null;
 }
 
-/** Find `[[secret:id|Label]]` chips and http(s) URLs in the text. */
-function inlineTargets(text: string): { s: number; e: number; cls: string; action: Action }[] {
-  const out: { s: number; e: number; cls: string; action: Action }[] = [];
+/** Find secret chips and http(s) URLs in the (folded) view text. */
+function inlineTargets(view: FoldedView): { s: number; e: number; cls: string; action: Action }[] {
+  const text = view.text;
+  const out: { s: number; e: number; cls: string; action: Action }[] = view.folds.map((f) => ({
+    s: f.ds,
+    e: f.de,
+    cls: "hl-chip",
+    action: { kind: "secret", id: f.id } as Action,
+  }));
   for (const m of text.matchAll(SECRET_CHIP_RE)) {
     const s = m.index ?? 0;
     out.push({ s, e: s + m[0].length, cls: "hl-chip", action: { kind: "secret", id: m[1].trim() } });
@@ -191,11 +296,12 @@ function inlineTargets(text: string): { s: number; e: number; cls: string; actio
 }
 
 /** Split the text into plain / link / chip / secret segments for the highlight layer. */
-function segments(text: string, links: LinkSpan[], candidates: SecretCandidate[]): Segment[] {
+function segments(view: FoldedView, links: LinkSpan[], candidates: [number, number][]): Segment[] {
+  const text = view.text;
   const marks: { s: number; e: number; cls: string; action?: Action; cand?: number }[] = [
+    ...inlineTargets(view),
     ...links.map((l) => ({ s: l.start_utf16, e: l.end_utf16, cls: l.page_id ? "hl-link" : "hl-newlink", action: { kind: "link", link: l } as Action })),
-    ...inlineTargets(text),
-    ...candidates.map((c, i) => ({ s: c.start_utf16, e: c.end_utf16, cls: "hl-secret", cand: i })),
+    ...candidates.map(([s, e], i) => ({ s, e, cls: "hl-secret", cand: i })),
   ]
     .filter((m) => m.e > m.s && m.e <= text.length)
     .sort((a, b) => a.s - b.s || b.e - b.s - (a.e - a.s));
@@ -213,7 +319,9 @@ function segments(text: string, links: LinkSpan[], candidates: SecretCandidate[]
 
 /**
  * Monospace Markdown editor: a transparent textarea over a layer that draws
- * the text, colours links blue and flags detected secrets. A plain click on a
+ * the text, colours links blue and flags detected secrets. Secret references
+ * (`[[secret:<id>|Label]]` in the saved text) show as compact `🔒 Label`
+ * chips; clicking one opens that secret in the Secrets drawer. A plain click on a
  * link opens it in a new tab (Cmd/Ctrl-click: this tab; Option/Alt-click, or
  * arrowing into it, edits the link instead). Paste is plain text;
  * Cmd/Ctrl+Shift+V converts HTML.
@@ -230,6 +338,42 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
 
+  // The text area shows the page with `[[secret:…]]` references folded into
+  // compact chips; every offset handed in or out is a page-text offset.
+  const view = useMemo(() => foldSecrets(props.value), [props.value]);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  /** Caret (page-text offset) to restore after React rewrote the text area. */
+  const pendingCaret = useRef<number | null>(null);
+
+  /** Apply what the text area now shows to the page text. */
+  const commitView = (next: string, caret: number) => {
+    const v = viewRef.current;
+    if (v.folds.length === 0) {
+      props.onChange(next);
+      return;
+    }
+    const r = applyViewEdit(props.value, v, next, caret);
+    // When the result folds back to exactly what is shown, the caret stays put.
+    if (foldSecrets(r.stored).text !== next) pendingCaret.current = r.caret;
+    props.onChange(r.stored);
+  };
+
+  useLayoutEffect(() => {
+    const el = ta.current;
+    const at = pendingCaret.current;
+    if (!el || at === null || el.value !== view.text) return;
+    pendingCaret.current = null;
+    const d = toView(view, Math.min(at, props.value.length), "end");
+    el.setSelectionRange(d, d);
+  }, [view, props.value]);
+
+  /** Page-text range for a view range. */
+  const storedRange = (s: number, e: number): [number, number] => {
+    const v = viewRef.current;
+    return [toStored(v, s, "start"), toStored(v, e, "end")];
+  };
+
   const insert = (text: string) => {
     const el = ta.current;
     if (!el) return;
@@ -238,10 +382,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (!document.execCommand("insertText", false, text)) {
       const { selectionStart: s, selectionEnd: e, value } = el;
       const next = value.slice(0, s) + text + value.slice(e);
-      props.onChange(next);
-      requestAnimationFrame(() => {
-        el.selectionStart = el.selectionEnd = s + text.length;
-      });
+      commitView(next, s + text.length);
     }
   };
 
@@ -249,19 +390,29 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     insert,
     selection: () => {
       const el = ta.current;
-      return el ? el.value.slice(el.selectionStart, el.selectionEnd) : "";
+      if (!el) return "";
+      const [s, e] = storedRange(el.selectionStart, el.selectionEnd);
+      return props.value.slice(s, e);
     },
     focus: () => ta.current?.focus(),
     selectionInfo: () => {
       const el = ta.current;
       if (!el || el.selectionStart === el.selectionEnd) return null;
-      return { text: el.value.slice(el.selectionStart, el.selectionEnd), start: el.selectionStart, end: el.selectionEnd };
+      const [s, e] = storedRange(el.selectionStart, el.selectionEnd);
+      return { text: props.value.slice(s, e), start: s, end: e };
+    },
+    caret: () => {
+      const el = ta.current;
+      if (!el) return null;
+      const [s, e] = storedRange(el.selectionStart, el.selectionEnd);
+      return { text: props.value.slice(s, e), start: s, end: e };
     },
     replaceRange: (start: number, end: number, expected: string, text: string) => {
       const el = ta.current;
-      if (!el || el.value.slice(start, end) !== expected) return false;
+      if (!el || props.value.slice(start, end) !== expected) return false;
       el.focus();
-      el.setSelectionRange(start, end);
+      const v = viewRef.current;
+      el.setSelectionRange(toView(v, start, "start"), toView(v, end, "end"));
       insert(text);
       return true;
     },
@@ -287,8 +438,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (!jump || !el || !root || handledJump.current === jump.nonce) return;
     handledJump.current = jump.nonce;
     const len = el.value.length;
-    const from = Math.max(0, Math.min(jump.from, len));
-    const to = Math.max(from, Math.min(jump.to, len));
+    const v = viewRef.current;
+    const from = Math.max(0, Math.min(toView(v, jump.from, "start"), len));
+    const to = Math.max(from, Math.min(toView(v, jump.to, "end"), len));
     el.setSelectionRange(from, to);
 
     // Measure on the backdrop layer, which lays the text out exactly like the textarea.
@@ -351,7 +503,23 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     [],
   );
 
-  const segs = useMemo(() => segments(props.value, props.links, props.candidates), [props.value, props.links, props.candidates]);
+  // Links and detections arrive in page-text offsets; the layer draws the view.
+  const vLinks = useMemo(
+    () =>
+      view.folds.length === 0
+        ? props.links
+        : props.links.map((l) => ({ ...l, start_utf16: toView(view, l.start_utf16, "start"), end_utf16: toView(view, l.end_utf16, "end") })),
+    [view, props.links],
+  );
+  const vCands = useMemo(
+    () =>
+      props.candidates.map((c): [number, number] => {
+        const [s, e] = candRange(props.value, c);
+        return [toView(view, s, "start"), toView(view, e, "end")];
+      }),
+    [view, props.value, props.candidates],
+  );
+  const segs = useMemo(() => segments(view, vLinks, vCands), [view, vLinks, vCands]);
 
   // The textarea can show a classic (non-overlay) scrollbar that narrows its
   // text column; the highlight layer has none. Give the layer the same
@@ -391,7 +559,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       e.preventDefault();
       const el = e.currentTarget;
       const t = selectionOrWord(el, el.selectionStart, el.selectionEnd);
-      if (t && !overlapsLink(t.start, t.end)) props.onMakeLink(t.title, t.start, t.end, false);
+      if (t && !overlapsLink(t.start, t.end)) props.onMakeLink(t.title, ...storedRange(t.start, t.end), false);
       else props.onError("Select a word or short phrase to make a link.");
       return;
     }
@@ -399,6 +567,47 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       e.preventDefault();
       insert("  ");
     }
+  };
+
+  /** Copy / cut / drag the real page text, so a copied chip keeps its secret reference. */
+  const storedSelection = (el: HTMLTextAreaElement): string | null => {
+    if (el.selectionStart === el.selectionEnd || viewRef.current.folds.length === 0) return null;
+    const [s, e] = storedRange(el.selectionStart, el.selectionEnd);
+    return props.value.slice(s, e);
+  };
+  const onCopy = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const text = storedSelection(e.currentTarget);
+    if (text === null) return;
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", text);
+  };
+  const onCut = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const text = storedSelection(e.currentTarget);
+    if (text === null) return;
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", text);
+    if (!document.execCommand("delete")) insert("");
+  };
+  const onDragStart = (e: React.DragEvent<HTMLTextAreaElement>) => {
+    const text = storedSelection(e.currentTarget);
+    if (text !== null) e.dataTransfer.setData("text/plain", text);
+  };
+
+  // A chip is one unit: a caret that lands inside it moves to its edge, in the
+  // direction it was travelling.
+  const lastCaret = useRef(0);
+  const onSelect = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    const at = el.selectionStart;
+    if (at !== el.selectionEnd) return;
+    const f = viewRef.current.folds.find((x) => at > x.ds && at < x.de);
+    let to = at;
+    if (f) {
+      const prev = lastCaret.current;
+      to = prev >= f.de ? f.ds : prev <= f.ds ? f.de : at - f.ds < f.de - at ? f.ds : f.de;
+      el.setSelectionRange(to, to);
+    }
+    lastCaret.current = to;
   };
 
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -462,11 +671,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     else props.onOpenUrl(a.url);
   };
 
-  /** Does `[s, e)` overlap a link, secret chip, URL or `[[…]]`? */
+  /** Does view range `[s, e)` overlap a link, secret chip, URL or `[[…]]`? */
   const overlapsLink = (s: number, e: number) =>
-    props.links.some((l) => l.start_utf16 < e && l.end_utf16 > s) ||
-    inlineTargets(props.value).some((t) => t.s < e && t.e > s) ||
-    Array.from(props.value.matchAll(/\[\[[^\]\n]*\]\]/g)).some((m) => (m.index ?? 0) < e && (m.index ?? 0) + m[0].length > s);
+    vLinks.some((l) => l.start_utf16 < e && l.end_utf16 > s) ||
+    inlineTargets(view).some((t) => t.s < e && t.e > s) ||
+    Array.from(view.text.matchAll(/\[\[[^\]\n]*\]\]/g)).some((m) => (m.index ?? 0) < e && (m.index ?? 0) + m[0].length > s);
 
   const selectionOrWord = (el: HTMLTextAreaElement, s: number, e: number) => {
     if (s !== e) {
@@ -484,20 +693,19 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     {
       label: named ? `Make Link to “${t.title}”` : "Make Link",
       hint: `${modKey}L`,
-      onClick: () => props.onMakeLink(t.title, t.start, t.end, false),
+      onClick: () => props.onMakeLink(t.title, ...storedRange(t.start, t.end), false),
     },
     {
       label: named ? `Make Link & Open “${t.title}”` : "Make Link & Open",
-      onClick: () => props.onMakeLink(t.title, t.start, t.end, true),
+      onClick: () => props.onMakeLink(t.title, ...storedRange(t.start, t.end), true),
     },
   ];
 
   /** The detected secret whose highlighted span holds UTF-16 offset `at`, if any. */
-  const candidateAt = (at: number): SecretCandidate | null =>
-    props.candidates.find((c) => {
-      const [from, to] = candRange(props.value, c);
-      return at >= from && at < to;
-    }) ?? null;
+  const candidateAt = (at: number): SecretCandidate | null => {
+    const i = vCands.findIndex(([from, to]) => at >= from && at < to);
+    return i >= 0 ? (props.candidates[i] ?? null) : null;
+  };
 
   const onContextMenu = (e: React.MouseEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
@@ -517,7 +725,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
     // Right-clicking a highlight makes WebKit select it; that isn't a user selection.
     const withinCand = !!cand && (() => {
-      const [from, to] = candRange(props.value, cand);
+      const [from, to] = vCands[props.candidates.indexOf(cand)] ?? [0, 0];
       return el.selectionStart >= from && el.selectionEnd <= to;
     })();
     // WebKit selects the word under a right-click; that isn't a user selection.
@@ -578,7 +786,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (items.length === 0 && !hasSel) return;
     e.preventDefault();
     if (hasSel) {
-      const sel = { text: el.value.slice(el.selectionStart, el.selectionEnd), start: el.selectionStart, end: el.selectionEnd };
+      const [s, e2] = storedRange(el.selectionStart, el.selectionEnd);
+      const sel = { text: props.value.slice(s, e2), start: s, end: e2 };
       items.push(
         { label: "Move Selection to Secret…", separator: items.length > 0, onClick: () => props.onMoveSelection(sel) },
         { label: "Cut", separator: true, onClick: () => { el.focus(); document.execCommand("cut"); } },
@@ -623,11 +832,15 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       <textarea
         ref={ta}
         className="editor-input"
-        value={props.value}
+        value={view.text}
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
-        onChange={(e) => props.onChange(e.target.value)}
+        onChange={(e) => commitView(e.target.value, e.target.selectionEnd)}
+        onCopy={onCopy}
+        onCut={onCut}
+        onDragStart={onDragStart}
+        onSelect={onSelect}
         onScroll={syncScroll}
         onKeyDown={onKeyDown}
         onPaste={onPaste}

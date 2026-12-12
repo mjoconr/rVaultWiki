@@ -12,6 +12,7 @@ import type {
   RemoteUpdate,
   SecretCandidate,
   SecretMeta,
+  SecretView,
   SyncReport,
   UiState,
   VaultInfo,
@@ -20,6 +21,7 @@ import { LockScreen, type LockScreenUpdate } from "./components/LockScreen";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection } from "./components/Editor";
 import { PageView } from "./components/PageView";
 import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./components/SecretsDrawer";
+import { QuickSecretDialog, headingAbove, userBefore, type QuickSecretRequest } from "./components/QuickSecret";
 import { Sidebar, TabBar, Toolbar, type SyncState } from "./components/Chrome";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { SettingsModal } from "./components/Settings";
@@ -200,6 +202,7 @@ export default function App() {
   // Half-typed "Add Secret" forms, per page id. In memory only (they can hold a password).
   const [secretDrafts, setSecretDrafts] = useState<Record<string, NewSecretDraft>>({});
   const [highlightSecret, setHighlightSecret] = useState<string | null>(null);
+  const [quickSecret, setQuickSecret] = useState<QuickSecretRequest | null>(null);
   const [switcher, setSwitcher] = useState(false);
   const [settings, setSettings] = useState(false);
   const [tableDialog, setTableDialog] = useState(false);
@@ -1088,6 +1091,92 @@ export default function App() {
     [],
   );
 
+  /**
+   * "Paste as Secret": the selection (or the clipboard) becomes a new secret on
+   * this page, linked by a chip where the cursor is.
+   */
+  const startQuickSecret = useCallback(async () => {
+    const d = draftRef.current;
+    if (!d) return;
+    const body = d.body;
+    const c = editor.current?.caret() ?? { text: "", start: body.length, end: body.length };
+    let start = c.start;
+    let end = c.end;
+    let value = "";
+    let label = "";
+    let username = "";
+    let source: QuickSecretRequest["source"] = "selection";
+    const sel = body.slice(start, end);
+    if (/\[\[secret:/.test(sel)) {
+      toast("The selection already holds a secret.");
+      return;
+    }
+    if (sel.trim()) {
+      // Trim the selection to its text.
+      start += sel.length - sel.trimStart().length;
+      end -= sel.length - sel.trimEnd().length;
+      value = body.slice(start, end);
+      if (/\s/.test(value)) {
+        // Several words or lines: ask the detector which part is the secret.
+        try {
+          const s = await backend.suggestSecretFromSelection(value);
+          const lead = value.length - value.replace(/^[\r\n]+/, "").length;
+          const from = start + lead + s.value_start_utf16;
+          const to = start + lead + s.value_end_utf16;
+          if (from >= start && to <= end && to > from) {
+            start = from;
+            end = to;
+            value = body.slice(start, end);
+            if (s.label && s.label !== "Secret" && s.label !== "Password") label = s.label;
+            username = s.username ?? "";
+          }
+        } catch {
+          // Keep the whole selection.
+        }
+      }
+    } else {
+      start = end = c.end;
+      source = "clipboard";
+      try {
+        value = await backend.readClipboardText();
+      } catch {
+        try {
+          value = await navigator.clipboard.readText();
+        } catch {
+          value = "";
+        }
+      }
+      value = value.trim();
+      if (!value || value.length > 4000) {
+        value = "";
+        source = "none";
+      }
+    }
+    if (!label) label = headingAbove(body, start) ?? d.title.trim();
+    if (!username) username = userBefore(body, start);
+    setQuickSecret({ pageId: d.id, start, end, expected: body.slice(start, end), value, label: label || "Secret", username, source });
+  }, [toast]);
+
+  const quickSecretSaved = useCallback(
+    (created: SecretView) => {
+      const req = quickSecret;
+      setQuickSecret(null);
+      if (!req) return;
+      const ref = `[[secret:${created.id}|${created.label}]]`;
+      setPreview(false);
+      requestAnimationFrame(() => {
+        const ed = editor.current;
+        if (!ed?.replaceRange(req.start, req.end, req.expected, ref)) {
+          toast("The page changed, so the secret was saved without a chip — insert its reference from the Secrets drawer.");
+        }
+        void reloadBundle();
+      });
+      if (drawer) openSecret(created.id);
+      toast(`Saved “${created.label}” to this page’s Secrets.`);
+    },
+    [quickSecret, drawer, openSecret, reloadBundle, toast],
+  );
+
   const attachFiles = useCallback(
     async (files: File[]) => {
       if (!draft) return;
@@ -1168,6 +1257,10 @@ export default function App() {
       } else if (k === "k") {
         e.preventDefault();
         setSwitcher(true);
+      } else if (k === "s" && e.shiftKey && !e.altKey) {
+        // ⌘⇧S / Ctrl+Shift+S: Paste as Secret.
+        e.preventDefault();
+        void startQuickSecret();
       } else if (k === "s") {
         e.preventDefault();
         void flush();
@@ -1190,7 +1283,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [vault, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock]);
+  }, [vault, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret]);
 
   // ---------------------------------------------------------------- render
 
@@ -1285,6 +1378,15 @@ export default function App() {
                   onChange={(e) => setDraft({ ...draft, title: e.target.value })}
                   aria-label="Page name"
                 />
+                <button
+                  className="quick-secret-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void startQuickSecret()}
+                  title={`Paste as Secret: the selection or clipboard becomes a secret linked here (${modKey}⇧S)`}
+                  aria-label="Paste as Secret"
+                >
+                  {compactHead ? "🔒＋" : "🔒 Paste Secret"}
+                </button>
                 <button
                   className={`subtle ${preview ? "active" : ""}`}
                   onClick={() => setPreview((p) => !p)}
@@ -1388,7 +1490,7 @@ export default function App() {
                       Delete Page
                     </button>
                     <span className="muted small">
-                      Paste is plain text · {modKey}⇧V pastes HTML as Markdown · Click a link to open it in a new tab · {modKey}-click opens it in this tab · {altKey}-click edits the link
+                      Paste is plain text · {modKey}⇧V pastes HTML as Markdown · {modKey}⇧S pastes a secret · Click a link to open it in a new tab · {modKey}-click opens it in this tab · {altKey}-click edits the link
                     </span>
                   </div>
                 </div>
@@ -1538,6 +1640,7 @@ export default function App() {
           onClose={() => setTableDialog(false)}
         />
       )}
+      {quickSecret && <QuickSecretDialog req={quickSecret} onCancel={() => setQuickSecret(null)} onSaved={quickSecretSaved} />}
       <SecretAuthPrompt />
       {toastMsg && (
         <div className="toast" role="status" onClick={() => setToastMsg(null)}>

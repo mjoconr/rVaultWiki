@@ -118,6 +118,8 @@ export const backend = {
     mutates(invoke<PageBundle>("extract_secret", { pageId, candidate, label, meta })),
   extractAllSecrets: (pageId: Uuid) => mutates(invoke<PageBundle>("extract_all_secrets", { pageId })),
   copySecret: (id: Uuid, clearAfterSecs = 30) => invoke<void>("copy_secret", { id, clearAfterSecs }),
+  /** Plain text on the system clipboard ("Paste as Secret"). */
+  readClipboardText: () => invoke<string>("read_clipboard_text"),
 
   // attachments
   attachmentDataUrl: (id: Uuid) => invoke<string>("attachment_data_url", { id }),

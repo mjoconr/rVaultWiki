@@ -113,6 +113,18 @@ export function SecretsDrawer(props: Props) {
   const [moving, setMoving] = useState<MoveTarget | null>(null);
   const addDraft = props.newDraft ?? EMPTY_SECRET_DRAFT;
   const editorRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  // A clicked 🔒 chip in the note: bring that secret's card into view.
+  useEffect(() => {
+    if (!props.open || !props.highlight) return;
+    const id = props.highlight;
+    const t = window.setTimeout(() => {
+      const card = Array.from(listRef.current?.querySelectorAll<HTMLElement>("li[data-secret-id]") ?? []).find((el) => el.dataset.secretId === id);
+      card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [props.open, props.highlight, props.secrets]);
 
   // Revealed values never stay visible behind a closed drawer.
   useEffect(() => {
@@ -336,10 +348,10 @@ export function SecretsDrawer(props: Props) {
           />
         )}
       </div>
-      <ul className="secret-list">
+      <ul className="secret-list" ref={listRef}>
         {props.secrets.length === 0 && <li className="muted">No secrets on this page.</li>}
         {props.secrets.map((s) => (
-          <li key={s.id} className={props.highlight === s.id ? "highlight" : ""}>
+          <li key={s.id} data-secret-id={s.id} className={props.highlight === s.id ? "highlight" : ""}>
             <div className="secret-top">
               {chips[s.id] ? (
                 <button
