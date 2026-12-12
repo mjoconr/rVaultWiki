@@ -4004,7 +4004,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rvaultwiki-app"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "rvaultwiki-core"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "argon2",
  "axum",
@@ -4060,7 +4060,7 @@ dependencies = [
 
 [[package]]
 name = "rvaultwiki-import"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "clap",
  "plist",
