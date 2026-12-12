@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
+import { syncIncompleteText, unreadableText } from "../lib/syncText";
 import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, VaultInfo } from "../types";
 import { Modal } from "./Modal";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
@@ -22,7 +23,7 @@ interface Props {
   lastSync: SyncReport | null;
   onUi: (ui: UiState) => void;
   onVault: (v: VaultInfo) => void;
-  onSyncNow: () => Promise<void>;
+  onSyncNow: () => Promise<SyncReport | undefined>;
   linkSettings: LinkSettings;
   onLinkSettings: (ls: LinkSettings) => void;
   onImported: (s: ImportSummary) => void;
@@ -263,8 +264,9 @@ function Sync(p: Props) {
     setOk("");
     setErr("");
     try {
-      await p.onSyncNow();
-      setOk("Synced.");
+      const r = await p.onSyncNow();
+      if (r && r.rejected > 0) setErr(syncIncompleteText(r.rejected));
+      else setOk("Synced.");
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -310,6 +312,10 @@ function Sync(p: Props) {
                 Last sync: pulled {p.lastSync.pulled}, pushed {p.lastSync.pushed}
                 {p.lastSync.conflict_copies > 0 && `, ${p.lastSync.conflict_copies} conflict copies created`}.
               </span>
+            )}
+            {p.lastSync && p.lastSync.rejected > 0 && <span className="error small">⚠ {syncIncompleteText(p.lastSync.rejected)}</span>}
+            {(p.vault.unreadable_records > 0 || p.vault.newer_records > 0) && (
+              <span className="error small">⚠ {unreadableText(p.vault.unreadable_records, p.vault.newer_records)}</span>
             )}
           </div>
           <div className="row wrap">

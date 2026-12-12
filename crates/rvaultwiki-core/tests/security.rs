@@ -107,7 +107,15 @@ fn tampered_records_are_rejected() {
     )
     .unwrap();
     drop(conn);
-    assert!(Vault::open(&path, PW).is_err());
+    // The swapped record fails authentication: it is skipped (listed as
+    // unreadable), never loaded, while the rest of the vault still opens.
+    let v = Vault::open(&path, PW).unwrap();
+    assert!(v.page(b.id).is_none());
+    assert_eq!(v.page(a.id).unwrap().body_md, "aaa");
+    let bad = v.unreadable_records();
+    assert_eq!(bad.len(), 1);
+    assert_eq!(bad[0].record_id, b.id.to_string());
+    assert!(!bad[0].unknown_kind);
 }
 
 #[test]

@@ -33,6 +33,7 @@ import { ImportSummaryText } from "./components/InspectTable";
 import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
 import { SecretAuthPrompt } from "./secretAuth";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
+import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
 interface Draft {
   id: string;
@@ -42,6 +43,9 @@ interface Draft {
   categories: string;
   /** Version last written to / read from the vault. */
   saved: { title: string; body: string; aliases: string; categories: string };
+  /** Content revision of `saved` in the vault (`PageBundle.rev`): sent as
+   *  `expected_rev` so a save never overwrites an edit made elsewhere. */
+  rev: string;
 }
 
 const DEFAULT_UI: UiState = {
@@ -77,7 +81,7 @@ function draftFrom(b: PageBundle): Draft {
     aliases: b.page.aliases.join(", "),
     categories: b.page.categories.join(", "),
   };
-  return { id: b.page.id, ...saved, saved };
+  return { id: b.page.id, ...saved, saved, rev: b.rev };
 }
 
 /**
@@ -217,6 +221,8 @@ export default function App() {
   const [sync, setSync] = useState<SyncState>("off");
   const [syncTitle, setSyncTitle] = useState("Sync is not set up");
   const [lastSync, setLastSync] = useState<SyncReport | null>(null);
+  /** "vault id:damaged:newer" of an unreadable-records warning the user dismissed. */
+  const [unreadableDismissed, setUnreadableDismissed] = useState("");
 
   const editor = useRef<EditorHandle>(null);
   /** The editor selection captured when the 🔑 toolbar button was pressed. */
@@ -233,7 +239,7 @@ export default function App() {
   const secretLabels = useMemo(() => Object.fromEntries((bundle?.secrets ?? []).map((s) => [s.id, s.label])), [bundle?.secrets]);
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
-  const saving = useRef<Promise<void> | null>(null);
+  const saving = useRef<Promise<boolean> | null>(null);
   const syncing = useRef(false);
   const quietWrites = useRef(false);
   const syncDebounce = useRef<number>(0);
@@ -280,13 +286,18 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  /** Write the draft if it changed. Serialised so saves never overlap. */
-  const flush = useCallback(async (): Promise<void> => {
-    if (saving.current) await saving.current;
+  /**
+   * Write the draft if it changed. Serialised so saves never overlap.
+   * Resolves `true` when nothing is left unsaved (saved, unchanged, or kept as a
+   * conflict copy) and `false` when the save failed — the draft is then left
+   * exactly as typed (title included), so callers must not discard it.
+   */
+  const flush = useCallback(async (): Promise<boolean> => {
+    while (saving.current) await saving.current;
     const d = draftRef.current;
-    if (!d || !isDirty(d)) return;
+    if (!d || !isDirty(d)) return true;
     const snapshot = { title: d.title, body: d.body, aliases: d.aliases, categories: d.categories };
-    const job = (async () => {
+    const job = (async (): Promise<boolean> => {
       try {
         const b = await backend.savePage({
           id: d.id,
@@ -294,21 +305,99 @@ export default function App() {
           body_md: snapshot.body,
           aliases: splitList(snapshot.aliases),
           categories: splitList(snapshot.categories),
+          expected_rev: d.rev,
         });
+        if (b.conflict_copy) {
+          await keepConflictCopy(d, snapshot, b);
+          return true;
+        }
+        const next = (cur: Draft | null) => (cur && cur.id === d.id ? { ...cur, saved: snapshot, rev: b.rev } : cur);
+        // Update the ref now, not on the next render: a flush queued behind
+        // this one must see the new revision.
+        draftRef.current = next(draftRef.current);
+        setDraft(next);
         setBundle((cur) => (cur && cur.page.id === b.page.id ? b : cur));
-        setDraft((cur) => (cur && cur.id === d.id ? { ...cur, saved: snapshot } : cur));
         if (snapshot.title !== d.saved.title || snapshot.aliases !== d.saved.aliases) void refreshPages();
         titleCache.current[d.id] = b.page.display_name;
+        return true;
       } catch (e) {
-        toast(`Couldn't save: ${errorText(e)}`);
-        // Revert an invalid title so autosave doesn't loop.
-        setDraft((cur) => (cur && cur.id === d.id ? { ...cur, title: cur.saved.title } : cur));
+        // Keep the draft exactly as typed (a bad title included) so nothing is lost.
+        toast(`Couldn't save “${snapshot.title.trim() || d.saved.title}”: ${errorText(e)} Your changes are still here.`);
+        return false;
       }
     })();
     saving.current = job;
-    await job;
-    saving.current = null;
+    try {
+      return await job;
+    } finally {
+      saving.current = null;
+    }
+    // `keepConflictCopy` (below) only uses refs, state setters and stable callbacks.
   }, [refreshPages, toast]);
+
+  /**
+   * The page changed elsewhere (sync / live sync) or was deleted while the
+   * draft was open: the backend saved the draft as a new "(Conflict …)" page
+   * and left the stored page alone. Show the stored page (or the copy, when the
+   * original is gone) and point the user at their version.
+   */
+  const keepConflictCopy = async (
+    d: Draft,
+    snapshot: { title: string; body: string; aliases: string; categories: string },
+    b: PageBundle,
+  ) => {
+    const copy = b.conflict_copy!;
+    const cur = draftRef.current;
+    // Typed more while the save was in flight: put that into the copy too.
+    if (cur && cur.id === d.id && (cur.title !== snapshot.title || cur.body !== snapshot.body || cur.aliases !== snapshot.aliases || cur.categories !== snapshot.categories)) {
+      try {
+        await backend.savePage({
+          id: copy.id,
+          display_name: copy.display_name,
+          body_md: cur.body,
+          aliases: splitList(cur.aliases),
+          categories: splitList(cur.categories),
+          expected_rev: copy.rev,
+        });
+      } catch (e) {
+        toast(`Couldn't save your latest typing into “${copy.display_name}”: ${errorText(e)}`);
+      }
+    }
+    const originalGone = b.page.id !== d.id;
+    if (draftRef.current?.id === d.id) {
+      draftRef.current = draftFrom(b);
+      setBundle(b);
+      setDraft(draftFrom(b));
+      setScan(scanFrom(b));
+      titleCache.current[b.page.id] = b.page.display_name;
+      if (originalGone) {
+        setUi((u) => {
+          const tabs = u.open_tab_page_ids.map((t) => (t === d.id ? b.page.id : t));
+          return { ...u, open_tab_page_ids: tabs.filter((t, i) => tabs.indexOf(t) === i), active_tab_page_id: b.page.id };
+        });
+      }
+    }
+    void refreshPages();
+    if (originalGone) {
+      toast(`This page was deleted on another device while you were editing it. Your text was kept as “${copy.display_name}”.`);
+    } else {
+      toast(
+        <span>
+          This page was changed on another device while you were editing it. Both versions were kept — yours is “{copy.display_name}”.{" "}
+          <button
+            className="toast-undo"
+            onClick={(e) => {
+              e.stopPropagation();
+              setToastMsg(null);
+              void openPageRef.current(copy.id, { newTab: true });
+            }}
+          >
+            Open your version
+          </button>
+        </span>,
+      );
+    }
+  };
 
   const loadPage = useCallback(async (id: string) => {
     const b = await backend.getPage(id);
@@ -321,15 +410,16 @@ export default function App() {
 
   /** Navigate to a page. `newTab` opens it beside the current tab. */
   const openPage = useCallback(
-    async (id: string, opts: { newTab?: boolean; history?: boolean } = {}) => {
-      await flush();
+    async (id: string, opts: { newTab?: boolean; history?: boolean } = {}): Promise<boolean> => {
+      // A failed save keeps the draft open (flush already said why).
+      if (!(await flush())) return false;
       const current = draftRef.current?.id ?? null;
-      if (current === id) return;
+      if (current === id) return true;
       try {
         await loadPage(id);
       } catch (e) {
         toast(errorText(e));
-        return;
+        return false;
       }
       if (opts.history !== false && current) setHistory((h) => ({ back: [...h.back, current].slice(-100), fwd: [] }));
       setUi((u) => {
@@ -342,9 +432,12 @@ export default function App() {
         tabs = tabs.filter((t, i) => tabs.indexOf(t) === i);
         return { ...u, open_tab_page_ids: tabs, active_tab_page_id: id };
       });
+      return true;
     },
     [flush, loadPage, toast],
   );
+  const openPageRef = useRef(openPage);
+  openPageRef.current = openPage;
 
   const openByName = useCallback(
     async (name: string, newTab = false) => {
@@ -392,6 +485,7 @@ export default function App() {
       if (active && !tabs.includes(active)) tabs.push(active);
       setUi({ ...u, open_tab_page_ids: tabs, active_tab_page_id: active });
       if (active) await loadPage(active).catch((e) => toast(errorText(e)));
+      if (v.unreadable_records > 0 || v.newer_records > 0) toast(unreadableText(v.unreadable_records, v.newer_records));
       if (imported) toast(<ImportSummaryText s={imported} />);
     },
     [loadPage, toast, reloadVaults],
@@ -424,44 +518,76 @@ export default function App() {
     resetVaultState();
   }, [resetVaultState]);
 
-  /** Save, lock, and show the lock screen (for `switchTo` when switching vaults). */
+  /**
+   * Last resort before an automatic lock when the draft can't be saved as
+   * typed (e.g. its new title is taken): save the text under the page's last
+   * saved title so the body is not lost with the lock.
+   */
+  const rescueDraft = useCallback(async (): Promise<boolean> => {
+    const d = draftRef.current;
+    if (!d || !isDirty(d) || d.title === d.saved.title) return false;
+    try {
+      await backend.savePage({
+        id: d.id,
+        display_name: d.saved.title,
+        body_md: d.body,
+        aliases: splitList(d.aliases),
+        categories: splitList(d.categories),
+        expected_rev: d.rev,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  /**
+   * Save, lock, and show the lock screen (`switchTo`: the vault to unlock next).
+   * Never wipes an unsaved draft: if it can't be saved the vault stays open
+   * (an automatic lock first tries saving the text under the old title).
+   * Resolves `true` once locked.
+   */
   const lock = useCallback(
-    async (switchTo?: string) => {
-      try {
-        await flush();
-      } finally {
-        await backend.lockVault().catch(() => {});
-        if (switchTo) {
-          allowAutoPrompt(switchTo); // offer its Touch ID / Face ID right away
-          setLastPath(switchTo);
+    async (opts: { switchTo?: string; auto?: boolean } = {}): Promise<boolean> => {
+      if (!(await flush())) {
+        const rescued = opts.auto && (await rescueDraft());
+        if (!rescued) {
+          toast(
+            opts.auto
+              ? "Auto-lock is waiting: the open page couldn't be saved. Fix the problem (or copy your text somewhere safe) — the vault still locks shortly as a safety measure."
+              : "The vault was not locked because the open page couldn't be saved. Fix the problem (e.g. pick another title) and try again.",
+          );
+          return false;
         }
-        resetToLocked();
       }
+      await backend.lockVault().catch(() => {});
+      if (opts.switchTo) {
+        allowAutoPrompt(opts.switchTo); // offer its Touch ID / Face ID right away
+        setLastPath(opts.switchTo);
+      }
+      resetToLocked();
+      return true;
     },
-    [flush, resetToLocked],
+    [flush, rescueDraft, resetToLocked, toast],
   );
 
   /** Switch vaults: save the open page, lock this vault, then unlock the chosen one on the lock screen. */
   const switchVault = useCallback(
     async (path: string) => {
       if (!vault || path === vault.path) return;
-      try {
-        await flush();
-      } catch (e) {
-        toast(`The open page could not be saved, so the vault was not switched: ${errorText(e)}`);
+      if (!(await flush())) {
+        toast("The open page could not be saved, so the vault was not switched. Your changes are still here.");
         return;
       }
-      await lock(path);
+      await lock({ switchTo: path });
     },
     [vault, flush, lock, toast],
   );
 
   /** "+ New Vault" while a vault is open: save first, then ask for name + password. */
   const startNewVault = useCallback(async () => {
-    try {
-      await flush();
-    } catch (e) {
-      toast(`The open page could not be saved: ${errorText(e)}`);
+    if (!(await flush())) {
+      toast("The open page could not be saved. Your changes are still here.");
       return;
     }
     setSettings(false);
@@ -494,9 +620,9 @@ export default function App() {
   // Whole-vault lock: once per app launch / calendar day (default), or after
   // the idle timeout when the user picked that in Settings → General.
   const idleMode = ui.lock_mode === "idle";
-  useIdleTimer(ui.auto_lock_minutes, !!vault && idleMode, () => void lock());
+  useIdleTimer(ui.auto_lock_minutes, !!vault && idleMode, () => void lock({ auto: true }));
   useDailyLock(!!vault && !idleMode, () => {
-    void lock().then(() => toast("Locked for the new day."));
+    void lock({ auto: true }).then((locked) => locked && toast("Locked for the new day."));
   });
 
   // ---------------------------------------------------------------- persistence
@@ -565,13 +691,13 @@ export default function App() {
   // ---------------------------------------------------------------- sync
 
   const doSync = useCallback(
-    async (quiet = false) => {
+    async (quiet = false): Promise<SyncReport | undefined> => {
       const v = await backend.vaultInfo().catch(() => null);
       if (!v?.has_sync) {
         if (!quiet) setSettings(true);
-        return;
+        return undefined;
       }
-      if (syncing.current) return;
+      if (syncing.current) return undefined;
       syncing.current = true;
       try {
         // The flush is part of this sync, so it must not schedule another.
@@ -585,14 +711,22 @@ export default function App() {
         const r = await backend.syncNow();
         setLastSync(r);
         setSync("idle");
-        setSyncTitle(`Synced ${new Date().toLocaleTimeString()} — pulled ${r.pulled}, pushed ${r.pushed}`);
+        if (r.rejected > 0) {
+          // Not an error (everything else synced), but never a silent success.
+          setSync("error");
+          setSyncTitle(syncIncompleteText(r.rejected));
+          toast(syncIncompleteText(r.rejected));
+        } else {
+          setSyncTitle(`Synced ${new Date().toLocaleTimeString()} — pulled ${r.pulled}, pushed ${r.pushed}`);
+        }
         if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
-        else if (!quiet) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
+        else if (!quiet && r.rejected === 0) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
         if (r.applied > 0) {
           await refreshPages();
           const d = draftRef.current;
           if (d && !isDirty(d)) await loadPage(d.id).catch(() => {});
         }
+        return r;
       } catch (e) {
         setSync("error");
         setSyncTitle(`Sync failed: ${errorText(e)}`);
@@ -684,7 +818,11 @@ export default function App() {
         } catch {
           toast("This page was changed on another device.");
         }
-        if (ev.payload.conflict_copies > 0) {
+        if (ev.payload.rejected > 0) {
+          setSync("error");
+          setSyncTitle(syncIncompleteText(ev.payload.rejected));
+          toast(syncIncompleteText(ev.payload.rejected));
+        } else if (ev.payload.conflict_copies > 0) {
           toast(`Sync kept both versions of ${ev.payload.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
         }
       })();
@@ -713,7 +851,8 @@ export default function App() {
 
   const closeTab = useCallback(
     async (id: string) => {
-      await flush();
+      // Closing the open page must not drop a draft that failed to save.
+      if (!(await flush()) && draftRef.current?.id === id) return;
       const tabs = ui.open_tab_page_ids;
       const idx = tabs.indexOf(id);
       const rest = tabs.filter((t) => t !== id);
@@ -732,16 +871,14 @@ export default function App() {
     const prev = history.back[history.back.length - 1];
     if (!prev || !draft) return;
     const cur = draft.id;
-    setHistory((h) => ({ back: h.back.slice(0, -1), fwd: [cur, ...h.fwd] }));
-    await openPage(prev, { history: false });
+    if (await openPage(prev, { history: false })) setHistory((h) => ({ back: h.back.slice(0, -1), fwd: [cur, ...h.fwd] }));
   }, [history, draft, openPage]);
 
   const goForward = useCallback(async () => {
     const next = history.fwd[0];
     if (!next || !draft) return;
     const cur = draft.id;
-    setHistory((h) => ({ back: [...h.back, cur], fwd: h.fwd.slice(1) }));
-    await openPage(next, { history: false });
+    if (await openPage(next, { history: false })) setHistory((h) => ({ back: [...h.back, cur], fwd: h.fwd.slice(1) }));
   }, [history, draft, openPage]);
 
   const goHome = useCallback(() => {
@@ -861,7 +998,7 @@ export default function App() {
     if (!draft) return;
     setBusy(true);
     try {
-      await flush();
+      if (!(await flush())) return;
       const b = await backend.extractAllSecrets(draft.id);
       setBundle(b);
       setDraft(draftFrom(b));
@@ -881,7 +1018,7 @@ export default function App() {
       if (!draft) return;
       setBusy(true);
       try {
-        await flush();
+        if (!(await flush())) throw new Error("Save the page first — it couldn't be saved.");
         const fresh = await backend.getPage(draft.id);
         const match =
           fresh.candidates.find((x) => x.fingerprint === c.fingerprint && x.start_utf16 === c.start_utf16) ??
@@ -1040,7 +1177,7 @@ export default function App() {
       const name = title.replace(/\s+/g, " ").trim();
       if (!d || !name) return;
       try {
-        await flush();
+        if (!(await flush())) return;
         const pagesNow = await backend.listPages();
         const existing = pagesNow.find((p) => p.display_name.toLowerCase() === name.toLowerCase());
         const id = existing ? existing.id : await backend.openPageByName(name, true);
@@ -1494,7 +1631,10 @@ export default function App() {
                 <input
                   className="page-title"
                   value={draft.title}
-                  onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                  onChange={(e) => {
+                    const title = e.target.value;
+                    setDraft((d) => (d ? { ...d, title } : d));
+                  }}
                   aria-label="Page name"
                 />
                 <button
@@ -1542,11 +1682,23 @@ export default function App() {
                   )}
                   <label>
                     Aliases (comma separated — also become links)
-                    <input value={draft.aliases} onChange={(e) => setDraft({ ...draft, aliases: e.target.value })} />
+                    <input
+                      value={draft.aliases}
+                      onChange={(e) => {
+                        const aliases = e.target.value;
+                        setDraft((d) => (d ? { ...d, aliases } : d));
+                      }}
+                    />
                   </label>
                   <label>
                     Categories
-                    <input value={draft.categories} onChange={(e) => setDraft({ ...draft, categories: e.target.value })} />
+                    <input
+                      value={draft.categories}
+                      onChange={(e) => {
+                        const categories = e.target.value;
+                        setDraft((d) => (d ? { ...d, categories } : d));
+                      }}
+                    />
                   </label>
                   <div className="autolink-opts">
                     <label className="check">
@@ -1614,6 +1766,13 @@ export default function App() {
                   </div>
                 </div>
               )}
+              {(vault.unreadable_records > 0 || vault.newer_records > 0) &&
+                unreadableDismissed !== `${vault.vault_id}:${vault.unreadable_records}:${vault.newer_records}` && (
+                  <div className="banner warn" role="status">
+                    <span>⚠ {unreadableText(vault.unreadable_records, vault.newer_records)}</span>
+                    <button onClick={() => setUnreadableDismissed(`${vault.vault_id}:${vault.unreadable_records}:${vault.newer_records}`)}>Dismiss</button>
+                  </div>
+                )}
               {conflictOf && (
                 <div className="banner info">
                   This is a conflict copy made by sync.{" "}

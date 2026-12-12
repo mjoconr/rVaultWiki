@@ -359,14 +359,26 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
 }
 
 /// Pull → merge → push, retrying on optimistic-concurrency conflicts.
+///
+/// Envelopes that fail authentication or can't be read are counted in
+/// [`SyncReport::rejected`] and the stored pull cursor never moves past the
+/// first of them, so they are fetched (and retried) again on the next sync —
+/// e.g. after the app is updated — instead of being skipped for good. Within
+/// one run the pull continues past them (an in-memory cursor), so a rejected
+/// envelope can never make this loop spin.
 pub async fn sync_vault(vault: &mut Vault, client: &SyncClient) -> Result<SyncReport> {
     let vault_id = vault.vault_id().to_string();
     let mut report = SyncReport::default();
+    // Highest server seq pulled and merged in this run (rejected envelopes
+    // included: there is nothing more this run can do with them).
+    let mut pulled_to = vault.last_seq()?;
+    // Stored cursor cap: just before the first rejected envelope.
+    let mut keep_cursor_at: Option<i64> = None;
     for attempt in 0..8 {
         report.retries = attempt;
         // 1. pull everything new
         loop {
-            let since = vault.last_seq()?;
+            let since = pulled_to;
             let page = client.pull(&vault_id, since).await?;
             let envs: Vec<Envelope> = page.envelopes.iter().map(|s| s.envelope.clone()).collect();
             report.pulled += envs.len();
@@ -375,24 +387,23 @@ pub async fn sync_vault(vault: &mut Vault, client: &SyncClient) -> Result<SyncRe
                 conflicts,
                 conflict_copies,
                 rejected,
+                first_rejected,
             } = vault.apply_remote(&envs)?;
             report.applied += applied;
             report.conflicts += conflicts;
             report.conflict_copies += conflict_copies;
             report.rejected += rejected;
-            let new_seq =
-                page.envelopes
-                    .last()
-                    .map(|e| e.seq)
-                    .unwrap_or(since)
-                    .max(if page.has_more {
-                        since
-                    } else {
-                        page.latest_seq
-                    });
-            vault.set_last_seq(new_seq)?;
+            if let (None, Some(i)) = (keep_cursor_at, first_rejected) {
+                keep_cursor_at = Some(match i.checked_sub(1) {
+                    Some(prev) => page.envelopes[prev].seq,
+                    None => since,
+                });
+            }
+            let new_seq = next_cursor(&page, since);
+            pulled_to = new_seq;
+            vault.set_last_seq(keep_cursor_at.unwrap_or(new_seq))?;
             report.latest_seq = new_seq;
-            if !page.has_more {
+            if !page.has_more || new_seq <= since {
                 break;
             }
         }
@@ -404,7 +415,7 @@ pub async fn sync_vault(vault: &mut Vault, client: &SyncClient) -> Result<SyncRe
         // Push in size-bounded batches (attachments can be large). Every batch
         // uses the same base_seq: a 409 means another device changed one of
         // *these* records since our pull, so we pull, merge and retry.
-        let base_seq = vault.last_seq()?;
+        let base_seq = pulled_to;
         let mut conflict = false;
         for batch in push_batches(&pending) {
             let req = PushRequest {
@@ -429,6 +440,19 @@ pub async fn sync_vault(vault: &mut Vault, client: &SyncClient) -> Result<SyncRe
     Err(Error::Sync(
         "too many concurrent updates, please try again".into(),
     ))
+}
+
+/// Cursor after merging one pull page fetched with `since`.
+fn next_cursor(page: &PullResponse, since: i64) -> i64 {
+    page.envelopes
+        .last()
+        .map(|e| e.seq)
+        .unwrap_or(since)
+        .max(if page.has_more {
+            since
+        } else {
+            page.latest_seq
+        })
 }
 
 /// Largest push request body we build (well under the server's limit).
@@ -471,7 +495,15 @@ pub async fn join_vault(
     let mut vault = Vault::create_from_bundle(path, bundle, password)?;
     let result = async {
         vault.set_sync_config(cfg)?;
-        sync_vault(&mut vault, &client).await
+        let report = sync_vault(&mut vault, &client).await?;
+        if report.rejected > 0 {
+            // A partial copy would look complete but silently miss records.
+            return Err(Error::Sync(format!(
+                "{} record(s) from the server could not be decrypted or verified, so the vault was not added. Make sure both devices run the latest version of the app, then try again.",
+                report.rejected
+            )));
+        }
+        Ok(report)
     }
     .await;
     match result {

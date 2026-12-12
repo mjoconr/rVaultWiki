@@ -384,6 +384,93 @@ async fn two_devices_converge_and_never_lose_edits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_envelopes_hold_the_cursor_and_block_joining() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, server) = start_server(Auth::Global).await;
+    let cfg = sync_cfg(&url);
+    let client = SyncClient::from_config(&cfg).unwrap();
+    let mut a = Vault::create_with_kdf(
+        dir.path().join("a.vault"),
+        "V",
+        PW,
+        KdfParams::insecure_for_tests(),
+    )
+    .unwrap();
+    a.create_page("First", "one").unwrap();
+    sync_vault(&mut a, &client).await.unwrap();
+    let (mut b, _) = join_vault(dir.path().join("b.vault"), a.vault_id(), PW, &cfg)
+        .await
+        .unwrap();
+
+    // A damaged / tampered envelope lands on the server…
+    let bad_seq = {
+        let mut st = server.lock().unwrap();
+        st.next_seq += 1;
+        let seq = st.next_seq;
+        let env = Envelope {
+            record_id: Uuid::new_v4().to_string(),
+            device_id: "other-device".into(),
+            updated_at: 1,
+            deleted: false,
+            ciphertext: base64::engine::general_purpose::STANDARD.encode([7u8; 64]),
+        };
+        st.rows.push((a.vault_id().to_string(), seq, env));
+        seq
+    };
+    // …followed by a good change from device B.
+    let second = b.create_page("Second", "two").unwrap();
+    let rb = sync_vault(&mut b, &client).await.unwrap();
+    assert_eq!(rb.rejected, 1, "B pulls the bad envelope too");
+    assert!(b.last_seq().unwrap() < bad_seq);
+
+    let r1 = sync_vault(&mut a, &client).await.unwrap();
+    assert_eq!(r1.rejected, 1);
+    assert!(r1.latest_seq > bad_seq, "the pull went past it in this run");
+    assert_eq!(
+        a.page(second.id).unwrap().body_md,
+        "two",
+        "later envelopes still apply"
+    );
+    assert!(
+        a.last_seq().unwrap() < bad_seq,
+        "stored cursor stays before it"
+    );
+
+    // The next sync retries it (and terminates), and pushing still works.
+    a.update_page_body(second.id, "two, edited on A").unwrap();
+    let r2 = sync_vault(&mut a, &client).await.unwrap();
+    assert_eq!(r2.rejected, 1);
+    assert!(r2.pushed >= 1);
+    assert!(a.last_seq().unwrap() < bad_seq);
+    sync_vault(&mut b, &client).await.unwrap();
+    assert_eq!(b.page(second.id).unwrap().body_md, "two, edited on A");
+
+    // A new device can't join while records can't be verified.
+    let c_path = dir.path().join("c.vault");
+    let err = join_vault(&c_path, a.vault_id(), PW, &cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("could not be decrypted or verified"),
+        "{err}"
+    );
+    assert!(!c_path.exists(), "no half-made vault is left behind");
+
+    // Once the bad envelope is gone (replaced / compacted) everything is clean.
+    server
+        .lock()
+        .unwrap()
+        .rows
+        .retain(|(_, seq, _)| *seq != bad_seq);
+    let r3 = sync_vault(&mut a, &client).await.unwrap();
+    assert_eq!(r3.rejected, 0);
+    assert_eq!(a.last_seq().unwrap(), r3.latest_seq);
+    assert!(a.last_seq().unwrap() > bad_seq);
+    join_vault(&c_path, a.vault_id(), PW, &cfg).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_vs_editing_keeps_the_edit() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _server) = start_server(Auth::Global).await;

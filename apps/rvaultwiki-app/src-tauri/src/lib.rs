@@ -26,14 +26,13 @@ use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use chrono::Datelike as _;
 use rvaultwiki_core::autolock::{self, LocalDay};
 use rvaultwiki_core::invite::{self, parse_sync_invite};
 use rvaultwiki_core::model::{AttachmentInfo, LockMode, Page, PageSecret, SecretKind, UiState};
 use rvaultwiki_core::pairing::PairingPayload;
 use rvaultwiki_core::secrets::{self, SecretCandidate};
 use rvaultwiki_core::sync::{self, SyncClient, SyncReport};
-use rvaultwiki_core::vault::{SyncConfig, VaultStats};
+use rvaultwiki_core::vault::{PageEdit, PageSaveOutcome, SyncConfig, VaultStats};
 use rvaultwiki_core::wiki::{LinkSpan, PageRef, SearchHit};
 use rvaultwiki_core::Vault;
 use serde::{Deserialize, Serialize};
@@ -126,14 +125,54 @@ impl SecretAuth {
     }
 }
 
-/// Today's local calendar date.
-fn local_day_at(t: chrono::DateTime<chrono::Local>) -> LocalDay {
-    let d = t.date_naive();
-    (d.year(), d.month(), d.day())
+/// Local calendar date at Unix time `unix_secs`, using the operating system's
+/// time-zone rules (C library `localtime`). Falls back to the UTC date if the
+/// C library can't convert the time.
+fn local_day_at(unix_secs: i64) -> LocalDay {
+    let t = unix_secs as libc::time_t;
+    // SAFETY: `tm` is plain old data (all-zero is a valid value), and both
+    // pointers are valid for the duration of the call. The re-entrant
+    // variants are used, so no shared static buffer is involved.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    #[cfg(unix)]
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    #[cfg(windows)]
+    let ok = unsafe { libc::localtime_s(&mut tm, &t) == 0 };
+    if !ok {
+        return utc_day_at(unix_secs);
+    }
+    (
+        tm.tm_year + 1900,
+        u32::try_from(tm.tm_mon + 1).unwrap_or(1),
+        u32::try_from(tm.tm_mday).unwrap_or(1),
+    )
 }
 
+/// UTC calendar date at Unix time `unix_secs` (Howard Hinnant's civil_from_days).
+fn utc_day_at(unix_secs: i64) -> LocalDay {
+    let z = unix_secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (
+        i32::try_from(y).unwrap_or(1970),
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
+fn unix_now_secs() -> i64 {
+    rvaultwiki_core::now_ms().div_euclid(1000)
+}
+
+/// Today's local calendar date.
 fn today() -> LocalDay {
-    local_day_at(chrono::Local::now())
+    local_day_at(unix_now_secs())
 }
 
 struct AppState {
@@ -302,8 +341,8 @@ fn spawn_auto_lock(app: AppHandle) {
         loop {
             tokio::time::sleep(AUTO_LOCK_TICK).await;
             let state = app.state::<AppState>();
-            let grace = chrono::Duration::from_std(BACKEND_GRACE).unwrap_or_default();
-            let Some(reason) = state.lock_due(local_day_at(chrono::Local::now() - grace)) else {
+            let grace = i64::try_from(BACKEND_GRACE.as_secs()).unwrap_or(0);
+            let Some(reason) = state.lock_due(local_day_at(unix_now_secs() - grace)) else {
                 continue;
             };
             let was_open = state.vault.lock().await.is_some();
@@ -346,6 +385,10 @@ struct VaultInfo {
     default_page_id: Option<Uuid>,
     stats: VaultStats,
     has_sync: bool,
+    /// Records skipped when the vault was loaded (damaged rows).
+    unreadable_records: usize,
+    /// Records of a type made by a newer app version (kept, not shown).
+    newer_records: usize,
 }
 
 /// A secret as listed in the drawer — never includes the value.
@@ -392,11 +435,26 @@ struct SyncConfigView {
 #[derive(Serialize)]
 struct PageBundle {
     page: Page,
+    /// [`Page::content_rev`] of `page`: sent back as `expected_rev` on save.
+    rev: String,
+    /// Set when `save_page` found the page changed elsewhere (or deleted)
+    /// since the draft was loaded: the draft was saved as this new page
+    /// instead, and `page` is the stored page, unchanged (or this copy when
+    /// the original is gone).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conflict_copy: Option<ConflictCopyView>,
     links: Vec<LinkSpan>,
     backlinks: Vec<PageRef>,
     secrets: Vec<SecretView>,
     candidates: Vec<SecretCandidate>,
     attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Serialize)]
+struct ConflictCopyView {
+    id: Uuid,
+    display_name: String,
+    rev: String,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +466,9 @@ struct PageUpdate {
     aliases: Vec<String>,
     #[serde(default)]
     categories: Vec<String>,
+    /// `rev` of the bundle the draft was loaded from / last saved as.
+    #[serde(default)]
+    expected_rev: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -425,12 +486,24 @@ fn info(v: &Vault) -> VaultInfo {
         default_page_id: v.default_page_id(),
         stats: v.stats(),
         has_sync: v.sync_config().ok().flatten().is_some(),
+        unreadable_records: v
+            .unreadable_records()
+            .iter()
+            .filter(|u| !u.unknown_kind)
+            .count(),
+        newer_records: v
+            .unreadable_records()
+            .iter()
+            .filter(|u| u.unknown_kind)
+            .count(),
     }
 }
 
 fn bundle(v: &Vault, id: Uuid) -> CmdResult<PageBundle> {
     let page = v.page(id).cloned().ok_or("Page not found")?;
     Ok(PageBundle {
+        rev: page.content_rev(),
+        conflict_copy: None,
         links: v.find_links(&page.body_md, Some(id)),
         backlinks: v.backlinks_for(id),
         secrets: v
@@ -946,13 +1019,28 @@ async fn create_page(
 #[tauri::command]
 async fn save_page(state: State<'_, AppState>, update: PageUpdate) -> CmdResult<PageBundle> {
     with_vault!(state, v => {
-        let mut page = v.page(update.id).cloned().ok_or("Page not found")?;
-        page.display_name = update.display_name;
-        page.body_md = update.body_md;
-        page.aliases = update.aliases;
-        page.categories = update.categories;
-        let saved = v.save_page(page).map_err(friendly)?;
-        bundle(v, saved.id)
+        let edit = PageEdit {
+            id: update.id,
+            display_name: update.display_name,
+            body_md: update.body_md,
+            aliases: update.aliases,
+            categories: update.categories,
+        };
+        match v
+            .save_page_edit(edit, update.expected_rev.as_deref())
+            .map_err(friendly)?
+        {
+            PageSaveOutcome::Saved(saved) => bundle(v, saved.id),
+            PageSaveOutcome::ConflictCopy { original, copy } => {
+                let mut b = bundle(v, original.map_or(copy.id, |o| o.id))?;
+                b.conflict_copy = Some(ConflictCopyView {
+                    id: copy.id,
+                    display_name: copy.display_name.clone(),
+                    rev: copy.content_rev(),
+                });
+                Ok(b)
+            }
+        }
     })
 }
 
@@ -2465,6 +2553,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_dates_without_chrono() {
+        assert_eq!(utc_day_at(0), (1970, 1, 1));
+        assert_eq!(utc_day_at(951_782_400), (2000, 2, 29));
+        assert_eq!(utc_day_at(1_798_761_599), (2026, 12, 31));
+        assert_eq!(utc_day_at(1_798_761_600), (2027, 1, 1));
+        assert_eq!(utc_day_at(-1), (1969, 12, 31));
+        // The local date is never more than a day away from the UTC date.
+        let now = unix_now_secs();
+        let local = local_day_at(now);
+        assert!([
+            utc_day_at(now - 86_400),
+            utc_day_at(now),
+            utc_day_at(now + 86_400)
+        ]
+        .contains(&local));
+        assert_eq!(today(), local_day_at(unix_now_secs()));
+    }
 
     #[test]
     fn vault_file_names_are_safe_and_unique() {

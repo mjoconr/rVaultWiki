@@ -58,6 +58,106 @@ pub struct ApplyReport {
     pub conflicts: usize,
     pub conflict_copies: usize,
     pub rejected: usize,
+    /// Index (into the applied batch) of the first rejected envelope. The sync
+    /// cursor must not move past it, so it is retried on the next sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_rejected: Option<usize>,
+}
+
+/// A stored record that could not be loaded when the vault was opened. The
+/// rest of the vault opens normally; the row itself is left untouched on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRecord {
+    pub record_id: String,
+    /// `true` when the record is authentic but has a record type this version
+    /// does not know (written by a newer version of the app).
+    pub unknown_kind: bool,
+    /// Short, content-free reason.
+    pub reason: String,
+}
+
+/// The user-editable fields of an open page draft.
+#[derive(Debug, Clone, Default)]
+pub struct PageEdit {
+    pub id: Uuid,
+    pub display_name: String,
+    pub body_md: String,
+    pub aliases: Vec<String>,
+    pub categories: Vec<String>,
+}
+
+/// Result of [`Vault::save_page_edit`].
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // returned once per save; not stored
+pub enum PageSaveOutcome {
+    /// The draft was saved (or already matched the stored page).
+    Saved(Page),
+    /// The stored page changed (or was deleted) since the draft was loaded,
+    /// so the draft was kept as a separate `(Conflict …)` page and the stored
+    /// page was left as it is.
+    ConflictCopy { original: Option<Page>, copy: Page },
+}
+
+/// A decrypted record: one this version understands, or an authentic record
+/// of a type added by a newer version (kept on disk, but not loaded).
+enum Decoded {
+    Known(Box<RecordPayload>),
+    Unknown(String),
+}
+
+/// Record kinds this version understands (`RecordPayload`'s serde tags).
+const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta"];
+
+/// Only the `kind` tag of a record (the `data` is skipped, not copied).
+#[derive(Deserialize)]
+struct KindOnly {
+    kind: String,
+}
+
+/// The tag of a record whose kind is not one of [`KNOWN_RECORD_KINDS`].
+fn unknown_kind(plain: &[u8]) -> Option<String> {
+    let k: KindOnly = serde_json::from_slice(plain).ok()?;
+    if KNOWN_RECORD_KINDS.contains(&k.kind.as_str()) {
+        return None;
+    }
+    Some(
+        k.kind
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(40)
+            .collect(),
+    )
+}
+
+/// Content-free description of why a record could not be loaded.
+fn unreadable_reason(e: &Error) -> String {
+    match e {
+        Error::Decrypt => "could not be decrypted (damaged or tampered)".into(),
+        Error::Json(_) => "could not be read (damaged or unsupported format)".into(),
+        Error::Invalid(m) => m.clone(),
+        _ => "could not be read".into(),
+    }
+}
+
+/// The normalisation [`Vault::save_page`] applies to user-edited fields.
+fn normalize_page_fields(page: &mut Page) {
+    page.display_name = page
+        .display_name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    page.aliases = page
+        .aliases
+        .iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    page.categories = page
+        .categories
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
 }
 
 /// Counts for the UI / CLI (no content).
@@ -92,6 +192,8 @@ pub struct Vault {
     index: SearchIndex,
     /// Derived link/secret-flag caches (RAM only; wiped with the vault).
     cache: Mutex<LinkCache>,
+    /// Records skipped by the last reload (damaged / unknown kind).
+    unreadable: Vec<UnreadableRecord>,
 }
 
 impl Drop for Vault {
@@ -279,6 +381,7 @@ impl Vault {
             attachments: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
+            unreadable: Vec::new(),
         })
     }
 
@@ -341,6 +444,7 @@ impl Vault {
             attachments: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
+            unreadable: Vec::new(),
         };
         v.reload()?;
         Ok(v)
@@ -352,8 +456,16 @@ impl Vault {
     }
 
     /// Re-read and decrypt every record into memory.
+    ///
+    /// One damaged row, or a record type added by a newer version of the app,
+    /// must not lock the user out of the whole vault: such rows are skipped,
+    /// listed in [`Self::unreadable_records`] and left untouched on disk (a
+    /// later sync can replace a damaged row with a good copy, and a newer app
+    /// version can read an unknown one). Only when *no* record authenticates
+    /// (a wrong key, e.g. a stale Quick Unlock key) does opening fail.
     fn reload(&mut self) -> Result<()> {
         self.wipe();
+        self.unreadable.clear();
         let rows: Vec<(String, Vec<u8>)> = {
             let mut stmt = self
                 .conn
@@ -361,26 +473,66 @@ impl Vault {
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
+        let mut readable = 0usize;
+        let mut auth_failed = 0usize;
         for (id, ct) in rows {
             if id == KEYRING_RECORD_ID {
                 continue;
             }
-            match self.decrypt_payload(&id, &ct)? {
-                RecordPayload::Page(p) => {
-                    self.index.upsert(&p);
-                    self.pages.insert(p.id, p);
+            match self.decode_payload(&id, &ct) {
+                Ok(Decoded::Known(payload)) => {
+                    readable += 1;
+                    match *payload {
+                        RecordPayload::Page(p) => {
+                            self.index.upsert(&p);
+                            self.pages.insert(p.id, p);
+                        }
+                        RecordPayload::Secret(s) => {
+                            self.secrets.insert(s.id, s);
+                        }
+                        RecordPayload::Attachment(a) => {
+                            self.attachments.insert(a.id, a);
+                        }
+                        RecordPayload::Meta(m) => self.meta = m,
+                    }
                 }
-                RecordPayload::Secret(s) => {
-                    self.secrets.insert(s.id, s);
+                Ok(Decoded::Unknown(kind)) => {
+                    readable += 1;
+                    self.unreadable.push(UnreadableRecord {
+                        record_id: id,
+                        unknown_kind: true,
+                        reason: format!(
+                            "unknown record type \"{kind}\" (made by a newer version of the app?)"
+                        ),
+                    });
                 }
-                RecordPayload::Attachment(a) => {
-                    self.attachments.insert(a.id, a);
+                Err(e) => {
+                    if matches!(e, Error::Decrypt) {
+                        auth_failed += 1;
+                    }
+                    self.unreadable.push(UnreadableRecord {
+                        record_id: id,
+                        unknown_kind: false,
+                        reason: unreadable_reason(&e),
+                    });
                 }
-                RecordPayload::Meta(m) => self.meta = m,
             }
+        }
+        if readable == 0 && auth_failed > 0 {
+            // Nothing authenticates: the key is wrong. Never open such a vault
+            // "empty" (a later write would mix two keys in one file).
+            self.wipe();
+            self.unreadable.clear();
+            return Err(Error::Decrypt);
         }
         self.sync_link_rules();
         Ok(())
+    }
+
+    /// Records that could not be loaded when the vault was (re)loaded:
+    /// damaged rows and record types from a newer app version.
+    pub fn unreadable_records(&self) -> &[UnreadableRecord] {
+        &self.unreadable
     }
 
     fn wipe(&mut self) {
@@ -500,12 +652,31 @@ impl Vault {
     }
 
     fn decrypt_payload(&self, record_id: &str, ct: &[u8]) -> Result<RecordPayload> {
+        match self.decode_payload(record_id, ct)? {
+            Decoded::Known(p) => Ok(*p),
+            Decoded::Unknown(kind) => {
+                Err(Error::Invalid(format!("unknown record type \"{kind}\"")))
+            }
+        }
+    }
+
+    /// Decrypt and parse a record, telling an authentic record of an unknown
+    /// (newer) type apart from a damaged one.
+    fn decode_payload(&self, record_id: &str, ct: &[u8]) -> Result<Decoded> {
         let plain = crypto::decrypt(
             &self.key,
             ct,
             &crypto::record_aad(&self.vault_id, record_id),
         )?;
-        let payload: RecordPayload = serde_json::from_slice(&plain)?;
+        let payload: RecordPayload = match serde_json::from_slice(&plain) {
+            Ok(p) => p,
+            Err(e) => {
+                return match unknown_kind(&plain) {
+                    Some(kind) => Ok(Decoded::Unknown(kind)),
+                    None => Err(e.into()),
+                }
+            }
+        };
         // The record id is authenticated (AAD); the id inside must agree.
         let inner = match &payload {
             RecordPayload::Page(p) => p.id.to_string(),
@@ -516,7 +687,7 @@ impl Vault {
         if inner != record_id {
             return Err(Error::Invalid("record id mismatch".into()));
         }
-        Ok(payload)
+        Ok(Decoded::Known(Box::new(payload)))
     }
 
     fn row(&self, record_id: &str) -> Result<Option<RecordRow>> {
@@ -679,24 +850,8 @@ impl Vault {
 
     /// Insert or update a page (name, aliases, categories, body…).
     pub fn save_page(&mut self, mut page: Page) -> Result<Page> {
-        page.display_name = page
-            .display_name
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        normalize_page_fields(&mut page);
         page.key = self.check_name_free(&page.display_name, Some(page.id))?;
-        page.aliases = page
-            .aliases
-            .iter()
-            .map(|a| a.trim().to_string())
-            .filter(|a| !a.is_empty())
-            .collect();
-        page.categories = page
-            .categories
-            .iter()
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .collect();
         if let Some(existing) = self.pages.get(&page.id) {
             if existing == &page {
                 return Ok(page);
@@ -713,6 +868,93 @@ impl Vault {
         self.cache().page_changed(self.pages.get(&page.id), &page);
         self.pages.insert(page.id, page.clone());
         Ok(page)
+    }
+
+    /// Save an open editor draft of page `edit.id`.
+    ///
+    /// `expected_rev` is the [`Page::content_rev`] the draft was loaded from
+    /// (or last saved as). When the stored page has different content now —
+    /// it was changed by sync / live sync, or deleted, while the draft was
+    /// open — the stored page is **not** overwritten: the draft is kept as a
+    /// new `(Conflict …)` page instead, so neither version is lost. A draft
+    /// that already matches the stored content is not saved again.
+    /// Without `expected_rev` the draft is saved over the stored page.
+    pub fn save_page_edit(
+        &mut self,
+        edit: PageEdit,
+        expected_rev: Option<&str>,
+    ) -> Result<PageSaveOutcome> {
+        let PageEdit {
+            id,
+            display_name,
+            body_md,
+            aliases,
+            categories,
+        } = edit;
+        let Some(current) = self.pages.get(&id).cloned() else {
+            if expected_rev.is_none() {
+                return Err(Error::NotFound(format!("page {id}")));
+            }
+            // Deleted elsewhere while the draft was open: keep the draft.
+            let mut p = Page::new(&display_name, &body_md);
+            p.aliases = aliases;
+            p.categories = categories;
+            let copy = self.save_conflict_page(p, None)?;
+            return Ok(PageSaveOutcome::ConflictCopy {
+                original: None,
+                copy,
+            });
+        };
+        let mut page = current.clone();
+        page.display_name = display_name;
+        page.body_md = body_md;
+        page.aliases = aliases;
+        page.categories = categories;
+        if let Some(expected) = expected_rev {
+            let stored = current.content_rev();
+            if stored != expected {
+                let mut normalized = page.clone();
+                normalize_page_fields(&mut normalized);
+                if normalized.content_rev() == stored {
+                    return Ok(PageSaveOutcome::Saved(current));
+                }
+                let copy = self.save_conflict_page(page, Some(current.id))?;
+                return Ok(PageSaveOutcome::ConflictCopy {
+                    original: Some(current),
+                    copy,
+                });
+            }
+        }
+        Ok(PageSaveOutcome::Saved(self.save_page(page)?))
+    }
+
+    /// Store `p` as a new `"<title> (Conflict <UTC time>)"` page.
+    fn save_conflict_page(&mut self, mut p: Page, original: Option<Uuid>) -> Result<Page> {
+        normalize_page_fields(&mut p);
+        let stamp = format_utc(now_ms());
+        let mut base = format!("{} (Conflict {stamp})", p.display_name);
+        if !matches!(
+            self.check_name_free(&base, None),
+            Ok(_) | Err(Error::AlreadyExists(_))
+        ) {
+            base = format!("Untitled (Conflict {stamp})");
+        }
+        let mut name = base.clone();
+        let mut i = 2;
+        while self.check_name_free(&name, None).is_err() {
+            if i > 1000 {
+                return Err(Error::Invalid("no free name for the conflict copy".into()));
+            }
+            name = format!("{base} {i}");
+            i += 1;
+        }
+        p.id = Uuid::new_v4();
+        p.display_name = name;
+        p.key = page_key(&p.display_name);
+        p.conflict_of = original;
+        p.aliases.clear();
+        p.created_at = now_ms();
+        self.save_page(p)
     }
 
     /// Update only the Markdown body of a page.
@@ -1570,6 +1812,14 @@ impl Vault {
                 })
             })?
             .collect::<std::result::Result<_, _>>()?;
+        // Never push a row that is damaged locally: other devices would reject
+        // it. (A record of a newer, unknown kind is authentic and stays.)
+        out.retain(|e| {
+            !self
+                .unreadable
+                .iter()
+                .any(|u| !u.unknown_kind && u.record_id == e.record_id)
+        });
         if self.get_local("keyring_pushed")?.is_none() {
             out.insert(
                 0,
@@ -1609,8 +1859,12 @@ impl Vault {
         let mut rep = ApplyReport::default();
         self.conn.execute_batch("BEGIN")?;
         let res = (|| -> Result<()> {
-            for e in envs {
+            for (i, e) in envs.iter().enumerate() {
+                let before = rep.rejected;
                 self.apply_one(e, &mut rep)?;
+                if rep.rejected > before && rep.first_rejected.is_none() {
+                    rep.first_rejected = Some(i);
+                }
             }
             Ok(())
         })();
@@ -1654,8 +1908,30 @@ impl Vault {
             }
             None
         } else {
-            match self.decrypt_payload(&e.record_id, &remote_ct) {
-                Ok(p) => Some(p),
+            match self.decode_payload(&e.record_id, &remote_ct) {
+                Ok(Decoded::Known(p)) => Some(*p),
+                Ok(Decoded::Unknown(_)) => {
+                    // Authentic, but a record type from a newer app version:
+                    // keep it as it is (a newer version reads it); there is
+                    // nothing this version can merge. Local unsynced changes
+                    // to the same record (not possible today) are kept.
+                    match self.row(&e.record_id)? {
+                        Some(local) if local.dirty => rep.conflicts += 1,
+                        _ => {
+                            self.write_row(
+                                &e.record_id,
+                                e.updated_at,
+                                &e.device_id,
+                                false,
+                                &remote_ct,
+                                Some(&remote_ct),
+                                false,
+                            )?;
+                            rep.applied += 1;
+                        }
+                    }
+                    return Ok(());
+                }
                 Err(_) => {
                     rep.rejected += 1;
                     return Ok(());
@@ -1705,7 +1981,14 @@ impl Vault {
                 rep.conflicts += 1;
             }
             (false, Some(remote)) => {
-                let local_payload = self.decrypt_payload(&e.record_id, &local.ciphertext)?;
+                let Ok(local_payload) = self.decrypt_payload(&e.record_id, &local.ciphertext)
+                else {
+                    // Our own copy is damaged / unreadable: the authentic
+                    // remote version replaces it.
+                    take_remote(self)?;
+                    rep.applied += 1;
+                    return Ok(());
+                };
                 if content_value(&local_payload)? == content_value(&remote)? {
                     take_remote(self)?;
                     return Ok(());

@@ -90,6 +90,35 @@ impl Page {
         }
     }
 
+    /// Opaque revision token of the user-editable content (title, aliases,
+    /// categories and body). Two pages with the same token have the same
+    /// content. Used as the expected revision when saving an open draft, so an
+    /// edit made elsewhere in the meantime (e.g. by sync) is never silently
+    /// overwritten. Metadata such as link preferences does not change it.
+    /// RAM / IPC only: never stored.
+    pub fn content_rev(&self) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut h = Sha256::new();
+        for part in [&self.display_name, &self.body_md] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        for list in [&self.aliases, &self.categories] {
+            h.update((list.len() as u64).to_le_bytes());
+            for item in list {
+                h.update((item.len() as u64).to_le_bytes());
+                h.update(item.as_bytes());
+            }
+        }
+        let digest = h.finalize();
+        let mut out = String::with_capacity(32);
+        for b in &digest[..16] {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
     /// Every link key this page answers to (its own key plus alias keys).
     pub fn link_keys(&self) -> Vec<String> {
         let mut out = vec![page_key(&self.display_name)];

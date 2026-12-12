@@ -41,6 +41,10 @@ export interface VaultInfo {
   default_page_id: Uuid | null;
   stats: VaultStats;
   has_sync: boolean;
+  /** Damaged records skipped when the vault was loaded. */
+  unreadable_records: number;
+  /** Records of a type made by a newer app version (kept, not shown). */
+  newer_records: number;
 }
 
 export interface PageRef {
@@ -162,8 +166,19 @@ export interface AttachmentInfo {
   created_at: number;
 }
 
+/** A draft that was saved as a new page because the original changed elsewhere. */
+export interface ConflictCopy {
+  id: Uuid;
+  display_name: string;
+  rev: string;
+}
+
 export interface PageBundle {
   page: Page;
+  /** Revision of `page`'s content: send it back as `expected_rev` when saving. */
+  rev: string;
+  /** Set by save_page when the page changed elsewhere since the draft was loaded. */
+  conflict_copy?: ConflictCopy;
   links: LinkSpan[];
   backlinks: PageRef[];
   secrets: SecretView[];
@@ -177,6 +192,8 @@ export interface PageUpdate {
   body_md: string;
   aliases: string[];
   categories: string[];
+  /** `rev` the draft was loaded from / last saved as. */
+  expected_rev?: string;
 }
 
 export type MatchField = "Name" | "Alias" | "Category" | "Body";
@@ -280,6 +297,7 @@ export interface RemoteUpdate {
   pushed: number;
   applied: number;
   conflict_copies: number;
+  rejected: number;
   seq: number;
 }
 
