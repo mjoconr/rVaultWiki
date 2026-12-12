@@ -665,7 +665,7 @@ function About({ updater }: { updater: Updater }) {
           {check?.busy ? "Checking…" : "Check for Updates"}
         </button>
       </div>
-      {check && !check.busy && <p className="muted">{check.text}</p>}
+      {check && !check.busy && !updater.status?.available && <p className="muted">{check.text}</p>}
     </div>
   );
 }

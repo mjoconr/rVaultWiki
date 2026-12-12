@@ -1760,6 +1760,7 @@ export default function App() {
       )}
       {quickSecret && <QuickSecretDialog req={quickSecret} onCancel={() => setQuickSecret(null)} onSaved={quickSecretSaved} />}
       <SecretAuthPrompt />
+      {!mobileApp && <UpdateDialog updater={updater} />}
       {toastMsg && (
         <div className="toast" role="status" onClick={() => setToastMsg(null)}>
           {toastMsg}
