@@ -7,6 +7,7 @@ import { backend, errorText } from "../api";
 import type { InviteOutcome, PairingPreview, PairingView, VaultInfo } from "../types";
 import { useIsMobileApp } from "../hooks";
 import { Modal } from "./Modal";
+import { PasswordInput } from "./PasswordInput";
 
 /** Shown next to every QR code / setup code. */
 export const PAIRING_SECURITY_NOTE =
@@ -104,6 +105,7 @@ export function InviteCard(props: { onApplied: (o: InviteOutcome) => void }) {
   const mobileApp = useIsMobileApp();
   const [code, setCode] = useState("");
   const [pw, setPw] = useState("");
+  const [pwReset, setPwReset] = useState(0);
   const [busy, setBusy] = useState(false);
   const [scanning, setScanning] = useState(false);
   const cancelled = useRef(false);
@@ -133,6 +135,7 @@ export function InviteCard(props: { onApplied: (o: InviteOutcome) => void }) {
       const out = await backend.applySyncInvite(code.trim(), pw);
       setCode("");
       setPw("");
+      setPwReset((n) => n + 1);
       props.onApplied(out);
     } catch (e) {
       setErr(errorText(e));
@@ -165,7 +168,7 @@ export function InviteCard(props: { onApplied: (o: InviteOutcome) => void }) {
         </label>
         <label>
           Master password (to connect this vault)
-          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
+          <PasswordInput value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" resetKey={pwReset} />
         </label>
         <p className="hint">
           Your master password never leaves this device. It is needed once to re-lock your pages for the new sync vault. Touch ID / Face ID / PIN
@@ -360,7 +363,7 @@ export function ConnectVaultDialog(props: {
                 </label>
                 <label>
                   Master password
-                  <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" autoFocus />
+                  <PasswordInput value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" autoFocus />
                 </label>
                 <p className="hint">The master password is never in the QR code — type it once here. It decrypts the vault on this device only.</p>
                 {err && <p className="error">{err}</p>}
@@ -387,7 +390,7 @@ export function ConnectVaultDialog(props: {
                 </p>
                 <label>
                   Master password
-                  <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" autoFocus />
+                  <PasswordInput value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" autoFocus />
                 </label>
                 {err && <p className="error">{err}</p>}
                 <div className="row end">

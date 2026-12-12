@@ -6,6 +6,7 @@ import { Modal } from "./Modal";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
 import { ConnectVaultDialog, InviteCard, PairDeviceDialog } from "./Pairing";
+import { PasswordInput } from "./PasswordInput";
 import { useIsMobileApp } from "../hooks";
 import type { Updater } from "./UpdateDialog";
 import { DeleteVaultDialog } from "./DeleteVaultDialog";
@@ -401,6 +402,8 @@ function Security(p: Props) {
   const [newPin2, setNewPin2] = useState("");
   const [ok, setOk] = useState("");
   const [err, setErr] = useState("");
+  // Bumped whenever the password fields are cleared, so their Show / Hide goes back to hidden.
+  const [pwReset, setPwReset] = useState(0);
   const reload = () => backend.quickUnlockStatus().then(setQu).catch(() => setQu(null));
   useEffect(() => {
     void reload();
@@ -431,6 +434,7 @@ function Security(p: Props) {
       setOldPw("");
       setNewPw("");
       setNewPw2("");
+      setPwReset((n) => n + 1);
       await reload();
       const parts = ["Password changed."];
       if (hadShortcuts) parts.push(`${deviceName} and PIN unlock were turned off on this device — turn them on again below.`);
@@ -445,6 +449,7 @@ function Security(p: Props) {
     run(async () => {
       await backend.setQuickUnlock(enabled, enabled ? quPw : undefined);
       setQuPw("");
+      setPwReset((n) => n + 1);
       await reload();
     }, enabled ? `${deviceName} unlock is on for this vault on this device.` : `${deviceName} unlock is off — the stored key was deleted.`);
 
@@ -457,6 +462,7 @@ function Security(p: Props) {
     return run(async () => {
       await backend.setUnlockPin(on ? quPw : null, on ? newPin : null);
       setQuPw("");
+      setPwReset((n) => n + 1);
       setNewPin("");
       setNewPin2("");
       await reload();
@@ -472,9 +478,9 @@ function Security(p: Props) {
   return (
     <div className="settings-pane">
       <h4>Change master password</h4>
-      <input type="password" placeholder="Current password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} autoComplete="current-password" />
-      <input type="password" placeholder="New password (8+ characters)" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" />
-      <input type="password" placeholder="Repeat new password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" />
+      <PasswordInput placeholder="Current password" aria-label="Current password" value={oldPw} onChange={(e) => setOldPw(e.target.value)} autoComplete="current-password" resetKey={pwReset} />
+      <PasswordInput placeholder="New password (8+ characters)" aria-label="New password" value={newPw} onChange={(e) => setNewPw(e.target.value)} autoComplete="new-password" resetKey={pwReset} />
+      <PasswordInput placeholder="Repeat new password" aria-label="Repeat new password" value={newPw2} onChange={(e) => setNewPw2(e.target.value)} autoComplete="new-password" resetKey={pwReset} />
       <button onClick={() => void change()} disabled={!oldPw || !newPw}>
         Change Password
       </button>
@@ -492,7 +498,7 @@ function Security(p: Props) {
           {!(qu.enabled && qu.pin_enabled) && (
             <label>
               Master password (to turn unlock shortcuts on)
-              <input type="password" value={quPw} onChange={(e) => setQuPw(e.target.value)} autoComplete="current-password" />
+              <PasswordInput value={quPw} onChange={(e) => setQuPw(e.target.value)} autoComplete="current-password" resetKey={pwReset} />
             </label>
           )}
           <div className="security-sub">

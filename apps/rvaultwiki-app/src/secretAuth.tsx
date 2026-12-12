@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { backend, errorText } from "./api";
 import { Modal } from "./components/Modal";
+import { PasswordInput } from "./components/PasswordInput";
 import type { SecretAuthStatus, Uuid } from "./types";
 
 /** What the user is doing with a secret (used for prompt wording). */
@@ -144,19 +145,31 @@ export function SecretAuthPrompt() {
             ? `Enter this vault's app PIN to ${verb} this secret.`
             : `Enter your master password to ${verb} secrets. They stay available for ${req.minutes} minute${req.minutes === 1 ? "" : "s"}.`}
         </p>
+        {pin ? (
         <input
           ref={inputRef}
           type="password"
-          inputMode={pin ? "numeric" : undefined}
-          pattern={pin ? "[0-9]*" : undefined}
-          maxLength={pin ? 12 : undefined}
-          autoComplete={pin ? "off" : "current-password"}
-          placeholder={pin ? "PIN" : "Master password"}
-          aria-label={pin ? "PIN" : "Master password"}
+          inputMode="numeric"
+          pattern="[0-9]*"
+          maxLength={12}
+          autoComplete="off"
+          placeholder="PIN"
+          aria-label="PIN"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           disabled={busy}
         />
+        ) : (
+          <PasswordInput
+            ref={inputRef}
+            autoComplete="current-password"
+            placeholder="Master password"
+            aria-label="Master password"
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            disabled={busy}
+          />
+        )}
         {err && <p className="error">{err}</p>}
         <span className="row">
           <button type="submit" className="primary" disabled={!value || busy}>

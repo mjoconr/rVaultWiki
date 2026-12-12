@@ -4,6 +4,7 @@ import { backend, errorText } from "../api";
 import type { ImportSummary, InspectReport, KnownVaults, QuickUnlockStatus, VaultFile, VaultInfo } from "../types";
 import { platformInfo, useIsMobileApp } from "../hooks";
 import { Modal } from "./Modal";
+import { PasswordInput } from "./PasswordInput";
 import { InspectTable } from "./InspectTable";
 import { ConnectVaultDialog } from "./Pairing";
 import { openExistingVault, VaultManager } from "./Vaults";
@@ -270,12 +271,12 @@ export function LockScreen(props: {
               <>
                 <label>
                   Master password
-                  <input
-                    type="password"
+                  <PasswordInput
                     autoFocus={!mobileApp}
                     value={pw}
                     onChange={(e) => setPw(e.target.value)}
                     autoComplete="current-password"
+                    resetKey={path}
                   />
                 </label>
                 {(mobileApp || macAuth) && quick?.supported && !quick.enabled && (
@@ -392,11 +393,11 @@ function PasswordPair(props: { pw: string; pw2: string; setPw: (s: string) => vo
     <>
       <label>
         Master password (8+ characters)
-        <input type="password" value={props.pw} onChange={(e) => props.setPw(e.target.value)} autoComplete="new-password" />
+        <PasswordInput value={props.pw} onChange={(e) => props.setPw(e.target.value)} autoComplete="new-password" />
       </label>
       <label>
         Repeat password
-        <input type="password" value={props.pw2} onChange={(e) => props.setPw2(e.target.value)} autoComplete="new-password" />
+        <PasswordInput value={props.pw2} onChange={(e) => props.setPw2(e.target.value)} autoComplete="new-password" />
       </label>
       <p className="hint">There is no password recovery — if you forget it, the vault cannot be opened.</p>
     </>
@@ -496,7 +497,7 @@ function JoinDialog(props: { onClose: () => void; onDone: (v: VaultInfo) => void
         </label>
         <label>
           Master password
-          <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
+          <PasswordInput value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
         </label>
         <label>
           Name on this computer

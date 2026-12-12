@@ -141,6 +141,7 @@ export function DeleteVaultDialog(props: { vault: VaultInfo; onClose: () => void
                 <button
                   type="button"
                   className="pw-toggle"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setShow((s) => !s)}
                   aria-pressed={show}
                   aria-label={show ? "Hide password" : "Show password"}
@@ -159,6 +160,7 @@ export function DeleteVaultDialog(props: { vault: VaultInfo; onClose: () => void
                 type="button"
                 onClick={() => {
                   setErr("");
+                  setShow(false);
                   setStep(1);
                 }}
                 disabled={busy}
