@@ -258,9 +258,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+      # Separate from the old "ios" cache, which was built with Xcode 26.6:
+      # its cached build-script output records Xcode 26.6 toolchain library
+      # paths, and linking against the iOS 27 SDK then fails with
+      # "ld: library 'clang_rt.ios' not found".
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ios
+          key: ios-xcode27
       - uses: actions/setup-node@v4
         with:
           node-version: 22
