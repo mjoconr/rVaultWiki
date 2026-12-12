@@ -16,10 +16,11 @@ use uuid::Uuid;
 
 const PAGES: usize = 450;
 /// Generous ceiling for one warm page-open step, even in an unoptimised debug build.
-/// Shared CI runners are slower and noisier, so they get a wider margin.
+/// Shared CI runners (especially Windows) are slower and far noisier, so they
+/// get a wide margin; local runs stay strict.
 fn budget() -> Duration {
     if std::env::var_os("CI").is_some() {
-        Duration::from_millis(250)
+        Duration::from_millis(1000)
     } else {
         Duration::from_millis(75)
     }

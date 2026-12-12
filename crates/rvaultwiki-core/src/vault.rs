@@ -1035,9 +1035,10 @@ impl Vault {
             .pages
             .get(&page_id)
             .ok_or_else(|| Error::NotFound(format!("page {page_id}")))?;
-        Ok(secrets::detect_secrets_filtered(
+        Ok(secrets::detect_secrets_titled(
             &p.body_md,
             &p.dismissed_secrets,
+            &p.display_name,
         ))
     }
 

@@ -2,7 +2,8 @@
 //!
 //! Scans page Markdown for things that look like credentials — provider API
 //! keys, JWTs, `Authorization: Bearer` headers, PEM private keys, connection
-//! strings with embedded passwords and `password = …` style assignments — so
+//! strings with embedded passwords, `password = …` style assignments and
+//! lone `user - password` / `user: password` account lines — so
 //! the app can offer to move them into the page's encrypted Secrets drawer.
 //!
 //! The detector only ever returns byte ranges plus a **masked** preview; raw
@@ -251,15 +252,258 @@ fn dash_label_creds_re() -> &'static Regex {
     })
 }
 
-/// `user - password` alone on a line (the label is the line above).
-fn dash_bare_creds_re() -> &'static Regex {
+/// `user - password`, `user: password` or `user = password` alone on a line.
+/// Groups: 1 = account, 2 = separator, 3 = password token.
+fn account_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?m)^[ \t]*(?:[-*+>][ \t]+)?([A-Za-z0-9_.@+]{2,64})[ \t]+[-–—][ \t]+(\S{6,128})",
+            r"(?m)^[ \t]*(?:[-*+>][ \t]+)?([A-Za-z0-9_.@+/\-]{1,64}?)([ \t]+[-–—][ \t]+|[ \t]*[:=][ \t]*)(\S{6,128})",
         )
         .expect("valid regex")
     })
+}
+
+/// Account names that are almost always followed by a password.
+fn is_known_account(user: &str) -> bool {
+    matches!(
+        user.to_ascii_lowercase().as_str(),
+        "admin"
+            | "administrator"
+            | "root"
+            | "user"
+            | "guest"
+            | "support"
+            | "sa"
+            | "postgres"
+            | "mysql"
+            | "oracle"
+            | "ubuntu"
+            | "pi"
+            | "ec2-user"
+            | "centos"
+            | "debian"
+            | "sysadmin"
+            | "superuser"
+            | "operator"
+            | "ops"
+            | "ubnt"
+            | "manager"
+            | "backup"
+            | "ftp"
+            | "dbadmin"
+            | "webadmin"
+    )
+}
+
+/// Left-hand words that introduce ordinary values, never an account name.
+fn is_non_account_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    is_generic_key(&k)
+        || matches!(
+            k.as_str(),
+            "username"
+                | "login"
+                | "email"
+                | "e-mail"
+                | "account"
+                | "note"
+                | "notes"
+                | "status"
+                | "date"
+                | "time"
+                | "url"
+                | "uri"
+                | "link"
+                | "server"
+                | "host"
+                | "hostname"
+                | "ip"
+                | "ipv4"
+                | "ipv6"
+                | "mac"
+                | "port"
+                | "version"
+                | "ver"
+                | "build"
+                | "release"
+                | "tag"
+                | "commit"
+                | "branch"
+                | "ticket"
+                | "issue"
+                | "ref"
+                | "meeting"
+                | "file"
+                | "path"
+                | "dir"
+                | "folder"
+                | "phone"
+                | "mobile"
+                | "tel"
+                | "fax"
+                | "model"
+                | "serial"
+                | "sku"
+                | "id"
+                | "uuid"
+                | "color"
+                | "colour"
+                | "title"
+                | "subject"
+                | "location"
+                | "address"
+                | "firmware"
+                | "price"
+                | "cost"
+                | "total"
+                | "size"
+                | "type"
+                | "name"
+        )
+}
+
+fn shape_res() -> &'static [Regex] {
+    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
+            // Dates and ISO date-times.
+            r"^\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$",
+            // Times and time ranges.
+            r"^\d{1,2}:\d{2}",
+            // Version numbers.
+            r"^[vV]?\d+(?:\.\d+)+(?:[-+][0-9A-Za-z.\-]+)?$",
+            // IPv4 (with port / prefix).
+            r"^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/\d{1,2})?$",
+            // IPv6.
+            r"^[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}$",
+            // MAC address.
+            r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$",
+            // UUID.
+            r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+            // Hex colour.
+            r"^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$",
+            // Phone number.
+            r"^\+?[\d().\-]{7,}$",
+            // Ticket / issue keys such as ABC-1234.
+            r"^[A-Z][A-Z0-9]{1,9}-\d+$",
+            // A bare e-mail address.
+            r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$",
+            // A lower-case host / domain name.
+            r"^(?:www\.)?(?:[a-z0-9-]+\.)+[a-z]{2,6}$",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("valid regex"))
+        .collect()
+    })
+}
+
+/// Tokens that look like data rather than a password: dates, versions, IPs,
+/// MAC addresses, UUIDs, URLs, paths, phone numbers, colours, ticket keys,
+/// e-mail addresses, host names and existing `[[secret:…]]` references.
+fn not_a_password_shape(token: &str) -> bool {
+    token.contains("://")
+        || token.contains("[[")
+        || token.contains('\\')
+        || token.starts_with(['/', '~'])
+        || token.starts_with("./")
+        || is_placeholder(token)
+        || !token.chars().any(|c| c.is_alphabetic())
+        || shape_res().iter().any(|re| re.is_match(token))
+}
+
+/// Character classes in a token: lower, upper, digit, symbol.
+fn char_classes(token: &str) -> usize {
+    let lower = token.chars().any(|c| c.is_lowercase());
+    let upper = token.chars().any(|c| c.is_uppercase());
+    let digit = token.chars().any(|c| c.is_ascii_digit());
+    let symbol = token.chars().any(|c| !c.is_alphanumeric());
+    [lower, upper, digit, symbol].iter().filter(|b| **b).count()
+}
+
+/// A password-like token: 8+ characters with 3+ character classes, or 10+
+/// characters that keep switching between letters and digits/symbols.
+fn strong_password(token: &str) -> bool {
+    let n = token.chars().count();
+    if n < 8 || not_a_password_shape(token) {
+        return false;
+    }
+    let classes = char_classes(token);
+    if classes >= 3 {
+        return true;
+    }
+    let switches = token
+        .chars()
+        .map(char::is_alphabetic)
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter(|w| w[0] != w[1])
+        .count();
+    classes == 2 && n >= 10 && switches >= 3
+}
+
+/// Contains a "real" symbol (not just the `-`, `_` and `.` found in names).
+fn has_real_symbol(token: &str) -> bool {
+    token
+        .chars()
+        .any(|c| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+}
+
+/// After a lone `user - password` token only an aside such as `(lab)` may follow.
+fn account_tail_ok(rest: &str) -> bool {
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    let r = rest[..line_end]
+        .trim_start_matches(['.', ',', ';', ')', ']'])
+        .trim();
+    r.is_empty() || r.starts_with(['(', '[', '<', '#'])
+}
+
+/// Lines skipped when looking for the heading above a credential: other
+/// credentials, `[[secret:…]]` references, `key: value` details, URLs
+/// and e-mail addresses.
+fn is_detail_line(line: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^[ \t]*(?:[-*+>][ \t]+)?[^\s:=]{1,40}(?:[ \t]+[-–—][ \t]+|[ \t]*[:=][ \t]*)\S")
+            .expect("valid regex")
+    });
+    let bare = trim_md(line.trim_start_matches(['-', '*', '+', ' ', '\t']));
+    line.contains("[[secret:")
+        || re.is_match(line)
+        || url_re().find(bare).is_some_and(|m| m.as_str() == bare)
+        || email_re().find(bare).is_some_and(|m| m.as_str() == bare)
+}
+
+/// The heading a credential line belongs to: the nearest clean heading above
+/// it in the same block, looking past other credential / detail lines.
+fn heading_above(text: &str, line_start: usize) -> Option<String> {
+    for (seen, line) in text[..line_start].lines().rev().enumerate() {
+        if line.trim().is_empty() || seen >= 6 {
+            return None;
+        }
+        if is_detail_line(line) {
+            continue;
+        }
+        return clean_heading(line);
+    }
+    None
+}
+
+/// A neighbouring line (same block) already holds a `[[secret:…]]` reference.
+fn secret_ref_nearby(text: &str, line_start: usize) -> bool {
+    let above = text[..line_start]
+        .lines()
+        .rev()
+        .take_while(|l| !l.trim().is_empty())
+        .take(2)
+        .any(|l| l.contains("[[secret:"));
+    let below = text[line_start..]
+        .lines()
+        .skip(1)
+        .take_while(|l| !l.trim().is_empty())
+        .take(1)
+        .any(|l| l.contains("[[secret:"));
+    above || below
 }
 
 /// Does a password token from a `user - password` line look like a real
@@ -673,6 +917,8 @@ struct Found {
     from_key: bool,
     /// `(service, username)` from an inline `Service: user/pass` line.
     inline: Option<(String, String)>,
+    /// No heading was found: label it with the page title when there is one.
+    needs_title: bool,
 }
 
 /// Scan `text` for secrets. Results are sorted by position and never overlap.
@@ -683,6 +929,20 @@ pub fn detect_secrets(text: &str) -> Vec<SecretCandidate> {
 /// [`detect_secrets`], leaving out candidates whose SHA-256 fingerprint is in
 /// `dismissed` (a page's "not a secret" list).
 pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCandidate> {
+    detect_impl(text, dismissed, None)
+}
+
+/// [`detect_secrets_filtered`] for a page: a lone `user - password` line
+/// with no heading above it is labelled with the page `title`.
+pub fn detect_secrets_titled(
+    text: &str,
+    dismissed: &[String],
+    title: &str,
+) -> Vec<SecretCandidate> {
+    detect_impl(text, dismissed, Some(title))
+}
+
+fn detect_impl(text: &str, dismissed: &[String], title: Option<&str>) -> Vec<SecretCandidate> {
     let placeholders = placeholder_ranges(text);
     let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
     let mut found: Vec<Found> = Vec::new();
@@ -736,6 +996,7 @@ pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCa
                 label,
                 from_key: rule.key_group.is_some(),
                 inline: None,
+                needs_title: false,
             });
         }
     }
@@ -765,6 +1026,7 @@ pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCa
             label: service.to_string(),
             from_key: false,
             inline: Some((service.to_string(), user.as_str().to_string())),
+            needs_title: false,
         });
     }
     // `Service: user - password`, `Service - user - password`, and
@@ -778,6 +1040,7 @@ pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCa
                 label: service.to_string(),
                 from_key: false,
                 inline: Some((service.to_string(), user.to_string())),
+                needs_title: false,
             });
         };
         let ok = |range: &Range<usize>, user: &str, service: &str| {
@@ -811,27 +1074,60 @@ pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCa
                 push_dash(&mut found, service, user.as_str(), range);
             }
         }
-        for caps in dash_bare_creds_re().captures_iter(text) {
-            let (Some(user), Some(pass)) = (caps.get(1), caps.get(2)) else {
-                continue;
-            };
-            let line_start = caps.get(0).map_or(0, |m| m.start());
-            // The line directly above must be a short label/heading.
-            let Some(prev) = text[..line_start]
-                .trim_end_matches('\n')
-                .lines()
-                .last()
-                .filter(|_| line_start > 0 && !text[..line_start].ends_with("\n\n"))
+        // `user - password` / `user: password` on its own line. The label is
+        // the heading above it (looking past sibling credential lines), else
+        // the page title.
+        for caps in account_line_re().captures_iter(text) {
+            let (Some(user), Some(sep), Some(pass)) = (caps.get(1), caps.get(2), caps.get(3))
             else {
                 continue;
             };
-            let Some(service) = clean_heading(prev) else {
-                continue;
-            };
             let range = trimmed_pass_range(&pass);
-            if ok(&range, user.as_str(), &service) {
-                push_dash(&mut found, &service, user.as_str(), range);
+            let token = &text[range.clone()];
+            let user = user.as_str();
+            if placeholders.iter().any(|p| overlaps(p, &range))
+                || !account_tail_ok(&text[range.end..])
+                || !(plausible_dash_user(user)
+                    || (user.chars().count() < 4 && user.chars().all(char::is_alphanumeric)))
+                || is_non_account_key(user)
+                || not_a_password_shape(token)
+            {
+                continue;
             }
+            let line_start = caps.get(0).map_or(0, |m| m.start());
+            let is_dash = sep.as_str().trim().starts_with(['-', '–', '—']);
+            let heading = heading_above(text, line_start);
+            // `service/user`: the service names the secret when nothing else does.
+            let (service, account) = match user.split_once('/') {
+                Some((s, u)) if !s.is_empty() && !u.is_empty() && !user.contains('@') => {
+                    (Some(s.to_string()), u)
+                }
+                _ => (None, user),
+            };
+            let known = is_known_account(account);
+            let near = secret_ref_nearby(text, line_start);
+            let strong = strong_password(token);
+            let weak = plausible_dash_password(token);
+            let accept = (strong && has_real_symbol(token))
+                || (strong && (known || near))
+                || (weak && known)
+                || (is_dash && weak && heading.is_some());
+            if !accept {
+                continue;
+            }
+            let label = heading.clone().or(service);
+            found.push(Found {
+                priority: 7,
+                range,
+                kind: SecretKind::Password,
+                label: label.clone().unwrap_or_else(|| "Password".to_string()),
+                from_key: false,
+                inline: Some((
+                    label.clone().unwrap_or_else(|| "Password".to_string()),
+                    account.to_string(),
+                )),
+                needs_title: label.is_none(),
+            });
         }
     }
     found.sort_by_key(|f| (f.priority, f.range.start));
@@ -854,8 +1150,11 @@ pub fn detect_secrets_filtered(text: &str, dismissed: &[String]) -> Vec<SecretCa
                 return None;
             }
             let ctx = context_for(text, f.range.start);
+            let title = title
+                .map(|s| sanitize_label(s.trim()))
+                .filter(|s| f.needs_title && !s.is_empty() && s != "Secret");
             let (label, username) = match f.inline {
-                Some((service, user)) => (service, Some(user)),
+                Some((service, user)) => (title.unwrap_or(service), Some(user)),
                 None => {
                     let label = match (f.from_key, ctx.label.as_deref()) {
                         (true, Some(h)) if is_generic_key(&f.label) => h.to_string(),
@@ -1525,6 +1824,120 @@ mod tests {
         assert!(p
             .body_md
             .starts_with("Example Billing\nbilling@example.com\npassword: [[secret:"));
+    }
+
+    #[test]
+    fn lone_account_lines_with_password_like_tokens() {
+        for (t, user, pass) in [
+            ("admin - x9k#mP2!qW", "admin", "x9k#mP2!qW"),
+            ("root: aB3$kL9!", "root", "aB3$kL9!"),
+            ("jdoe - p4s$w0rd!", "jdoe", "p4s$w0rd!"),
+            ("ops@example.com - 9k!mP2xQ", "ops@example.com", "9k!mP2xQ"),
+            ("- support = tR7$vN3@kQ", "support", "tR7$vN3@kQ"),
+            ("* ubuntu – Lm4%zQ8&w (lab)", "ubuntu", "Lm4%zQ8&w"),
+            ("admin:x9k#mP2!qW", "admin", "x9k#mP2!qW"),
+            // Known account names accept a token without symbols.
+            ("root: Zq3Fake8x", "root", "Zq3Fake8x"),
+            ("postgres - fakepass42", "postgres", "fakepass42"),
+        ] {
+            let c = only(t);
+            assert_eq!(&t[c.start..c.end], pass, "{t:?}");
+            assert_eq!(c.suggested_username.as_deref(), Some(user), "{t:?}");
+            assert_eq!(c.kind, SecretKind::Password);
+            assert!(!c.masked_preview.contains(pass));
+        }
+    }
+
+    #[test]
+    fn account_line_label_comes_from_heading_or_title() {
+        // A sibling line already moved to Secrets does not hide the heading.
+        let t = "Test Router\nops - [[secret:00000000-0000-0000-0000-000000000001|Test Router]]\nadmin - x9k#mP2!qW\n";
+        let c = only(t);
+        assert_eq!(&t[c.start..c.end], "x9k#mP2!qW");
+        assert_eq!(c.suggested_label, "Test Router");
+        assert_eq!(c.suggested_username.as_deref(), Some("admin"));
+        // Detail lines between the heading and the credential are skipped.
+        let t = "Test Router\nhttps://router.example.com\nops - tR7$vN3@kQ\nadmin - x9k#mP2!qW";
+        let v = detect_secrets(t);
+        assert_eq!(v.len(), 2, "{v:?}");
+        assert!(v.iter().all(|c| c.suggested_label == "Test Router"));
+        assert_eq!(
+            v[0].suggested_url.as_deref(),
+            Some("https://router.example.com")
+        );
+        // No heading: the page title, else a generic label.
+        let c = detect_secrets_titled("admin - x9k#mP2!qW", &[], "Lab Notes").remove(0);
+        assert_eq!(c.suggested_label, "Lab Notes");
+        assert_eq!(only("admin - x9k#mP2!qW").suggested_label, "Password");
+        // A heading still beats the title.
+        let c =
+            detect_secrets_titled("Test Router\nadmin - x9k#mP2!qW", &[], "Lab Notes").remove(0);
+        assert_eq!(c.suggested_label, "Test Router");
+        // `service/user` names the service.
+        let c = only("backup/admin - x9k#mP2!qW");
+        assert_eq!(c.suggested_label, "backup");
+        assert_eq!(c.suggested_username.as_deref(), Some("admin"));
+        // A known account next to an existing secret reference.
+        let t =
+            "ops - [[secret:00000000-0000-0000-0000-000000000001|Test Router]]\njdoe - Zq3Fake8x";
+        assert_eq!(&t[only(t).start..only(t).end], "Zq3Fake8x");
+    }
+
+    #[test]
+    fn moving_an_account_line_keeps_the_username() {
+        let body = "Test Router\nops - [[secret:00000000-0000-0000-0000-000000000001|Test Router]]\nadmin - x9k#mP2!qW\nafter";
+        let mut p = Page::new("Lab Notes", body);
+        let c = detect_secrets(&p.body_md).remove(0);
+        let s = extract_from_page(&mut p, &c, "").unwrap();
+        assert_eq!(s.label, "Test Router");
+        assert_eq!(s.username.as_deref(), Some("admin"));
+        assert_eq!(s.value.as_str(), "x9k#mP2!qW");
+        assert_eq!(
+            p.body_md,
+            format!(
+                "Test Router\nops - [[secret:00000000-0000-0000-0000-000000000001|Test Router]]\nadmin - [[secret:{}|Test Router]]\nafter",
+                s.id
+            )
+        );
+        assert!(detect_secrets(&p.body_md).is_empty());
+    }
+
+    #[test]
+    fn account_line_false_positives() {
+        for t in [
+            "Server - production notes",
+            "meeting - 2026-12-12",
+            "version - v0.1.7",
+            "ip - 192.168.1.1",
+            "link - https://example.com/a-b",
+            "ticket - CASR-1234",
+            "file - /usr/local/bin/foo",
+            "ops - [[secret:00000000-0000-0000-0000-000000000001|Test Router]]",
+            "Server: production",
+            "model: RT2600ac",
+            "Test Router\nmodel: RT2600ac",
+            "mac - 00:1A:2B:3C:4D:5E",
+            "id - 123e4567-e89b-12d3-a456-426614174000",
+            "colour - #a1b2c3",
+            "phone: +61-400-123-456",
+            "date: 2026-12-12T10:30:00",
+            "release - release2026",
+            "time: 10:30am-11:00",
+            "host - db01.example.com",
+            "email: ops@example.com",
+            "build: v1.2.3-rc1",
+            "Test Router\nstatus - Deployed2Prod",
+            "Wi-Fi - see the label (back of box)",
+            "Upgrade - done today",
+            "jdoe - completed",
+            "Example Office\nnotes - Call4Help",
+        ] {
+            assert!(
+                detect_secrets(t).is_empty(),
+                "{t:?} -> {:?}",
+                detect_secrets(t)
+            );
+        }
     }
 
     #[test]
