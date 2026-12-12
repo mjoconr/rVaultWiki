@@ -5,6 +5,8 @@ name: Release
 #   * desktop installers for macOS (Apple Silicon + Intel), Windows and Linux
 #   * latest.json + signatures for the in-app auto-updater
 #   * standalone rvaultwiki-import binaries + SHA256SUMS.txt
+# and, when the APPLE_IOS_CERTIFICATE secrets are set, uploads an iOS build
+# to TestFlight (job ios-testflight).
 # The sync server is released separately from https://github.com/mjoconr/rVaultSync.
 # The release stays a draft while the jobs upload, and the final "publish" job
 # publishes it once every asset (incl. SHA256SUMS.txt) is attached, so
@@ -168,6 +170,144 @@ jobs:
         if: always() && runner.os == 'macOS'
         shell: bash
         run: rm -f "${RUNNER_TEMP}/AuthKey.p8"
+
+  # iOS build uploaded to TestFlight. Only runs once the Apple Distribution
+  # certificate secrets exist (APPLE_IOS_CERTIFICATE = base64 .p12,
+  # APPLE_IOS_CERTIFICATE_PASSWORD). Signing is automatic: the App Store
+  # Connect API key lets xcodebuild fetch/refresh the App Store provisioning
+  # profile itself, so no .mobileprovision secret is needed. It runs alongside
+  # the desktop jobs and never blocks publishing the GitHub release.
+  ios-gate:
+    name: iOS TestFlight (check secrets)
+    runs-on: ubuntu-22.04
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          HAS_IOS_CERT: ${{ secrets.APPLE_IOS_CERTIFICATE != '' && secrets.APPLE_IOS_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY_P8 != '' }}
+        run: |
+          echo "enabled=$HAS_IOS_CERT" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_IOS_CERT" != "true" ]; then
+            echo "::warning::APPLE_IOS_CERTIFICATE / APPLE_IOS_CERTIFICATE_PASSWORD / APPLE_API_KEY_P8 not set - skipping the iOS TestFlight build."
+          fi
+
+  ios-testflight:
+    name: iOS app (TestFlight)
+    needs: ios-gate
+    if: needs.ios-gate.outputs.enabled == 'true'
+    runs-on: macos-latest
+    env:
+      APP_DIR: apps/rvaultwiki-app
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_DEVELOPMENT_TEAM: D4M4UVCKA6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/rvaultwiki-app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci
+
+      - name: Install XcodeGen
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      # src-tauri/gen/ is not committed, so generate the Xcode project fresh
+      # on the runner (bundle id, team and Info.ios.plist come from the Tauri
+      # config). The generated "Build Rust Code" phase passes ${FORCE_COLOR}
+      # to the Tauri CLI, which is "0" in a non-interactive build and breaks it
+      # ("0 isn't a known arch"), so drop it and regenerate the project.
+      - name: Generate the iOS Xcode project
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          npx tauri ios init --ci
+          cd src-tauri/gen/apple
+          sed -i '' 's/ \${FORCE_COLOR}//' project.yml
+          if grep -q FORCE_COLOR project.yml; then echo "::error::could not patch FORCE_COLOR out of project.yml"; exit 1; fi
+          xcodegen generate --spec project.yml
+
+      - name: Import Apple Distribution certificate
+        env:
+          APPLE_IOS_CERTIFICATE: ${{ secrets.APPLE_IOS_CERTIFICATE }}
+          APPLE_IOS_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_IOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/ios-distribution.p12"
+          printf '%s' "$APPLE_IOS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT_PATH" -P "$APPLE_IOS_CERTIFICATE_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$CERT_PATH"
+          security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Apple Distribution" \
+            || { echo "::error::APPLE_IOS_CERTIFICATE does not contain an Apple Distribution identity"; exit 1; }
+
+      - name: Write App Store Connect API key
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      # CFBundleVersion must keep increasing on TestFlight: run_number * 100 +
+      # run_attempt is always far above the hand-uploaded builds (1-5) and a
+      # re-run of the same workflow run still gets a fresh number. (Not
+      # --build-number: that appends to the version, e.g. 0.1.8.901.)
+      # CFBundleShortVersionString comes from "version" in tauri.conf.json.
+      # APPLE_API_KEY/ISSUER/KEY_PATH make the Tauri CLI pass
+      # -allowProvisioningUpdates and the API key to xcodebuild (automatic signing).
+      - name: Build and export the iOS app (.ipa)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          unset FORCE_COLOR
+          BUILD_NUMBER=$(( GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT ))
+          echo "iOS CFBundleVersion: $BUILD_NUMBER"
+          npx tauri ios build --ci --target aarch64 --export-method app-store-connect \
+            --config "{\"bundle\":{\"iOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
+          IPA="$(find src-tauri/gen/apple/build -name '*.ipa' -print -quit)"
+          [ -n "$IPA" ] || { echo "::error::no .ipa was produced"; exit 1; }
+          echo "IPA_PATH=$PWD/$IPA" >> "$GITHUB_ENV"
+
+      - name: Upload to TestFlight
+        run: |
+          set -euo pipefail
+          xcrun altool --upload-app --type ios --file "$IPA_PATH" \
+            --apiKey "$APPLE_API_KEY" --apiIssuer "$APPLE_API_ISSUER"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rVaultWiki-ios-ipa
+          path: ${{ env.IPA_PATH }}
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Clean up keychain and API key
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+          rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8" "$RUNNER_TEMP/ios-distribution.p12"
 
   # Standalone command-line binaries (no GUI libraries needed).
   cli:
