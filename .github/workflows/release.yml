@@ -19,9 +19,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/update (e.g. v0.2.0)"
-        required: true
+        description: "Release tag to create/update (e.g. v0.2.0). Not needed when ios_only is ticked."
+        required: false
         type: string
+      ios_only:
+        description: "Only build the iOS app and upload it to TestFlight (no release, no desktop builds)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -39,6 +44,7 @@ jobs:
   # below all upload into the same release instead of racing to create it.
   create-release:
     name: Create draft release
+    if: ${{ !inputs.ios_only }}
     runs-on: ubuntu-22.04
     outputs:
       release_id: ${{ steps.release.outputs.id }}
@@ -171,12 +177,22 @@ jobs:
         shell: bash
         run: rm -f "${RUNNER_TEMP}/AuthKey.p8"
 
-  # iOS build uploaded to TestFlight. Only runs once the Apple Distribution
-  # certificate secrets exist (APPLE_IOS_CERTIFICATE = base64 .p12,
-  # APPLE_IOS_CERTIFICATE_PASSWORD). Signing is automatic: the App Store
-  # Connect API key lets xcodebuild fetch/refresh the App Store provisioning
-  # profile itself, so no .mobileprovision secret is needed. It runs alongside
-  # the desktop jobs and never blocks publishing the GitHub release.
+  # iOS build uploaded to TestFlight. Needs the repository secrets
+  # APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_KEY_P8 (App Store Connect API
+  # key), APPLE_IOS_CERTIFICATE + APPLE_IOS_CERTIFICATE_PASSWORD (base64 .p12
+  # of the "Apple Distribution" identity) and APPLE_IOS_PROVISIONING_PROFILE
+  # (base64 App Store .mobileprovision). It runs alongside the desktop jobs
+  # and never blocks publishing the GitHub release. Run it alone (no release,
+  # no desktop builds) via "Run workflow" with ios_only ticked.
+  #
+  # Signing: automatic (cloud) signing fails on export in CI with
+  # "Cloud signing permission error" / "No profiles for
+  # 'io.github.mjoconr.rvaultwiki' were found", and the App Store profile
+  # Xcode manages for this app cannot be used with manual export signing
+  # ("is Xcode managed, but signing settings require a manually managed
+  # profile"). So archive without exporting, then sign the archived .app
+  # directly with the imported Apple Distribution identity and the stored
+  # profile, and package the .ipa.
   ios-gate:
     name: iOS TestFlight (check secrets)
     runs-on: ubuntu-22.04
@@ -185,11 +201,11 @@ jobs:
     steps:
       - id: check
         env:
-          HAS_IOS_CERT: ${{ secrets.APPLE_IOS_CERTIFICATE != '' && secrets.APPLE_IOS_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY_P8 != '' }}
+          HAS_IOS_CERT: ${{ secrets.APPLE_IOS_CERTIFICATE != '' && secrets.APPLE_IOS_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY != '' && secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_IOS_PROVISIONING_PROFILE != '' }}
         run: |
           echo "enabled=$HAS_IOS_CERT" >> "$GITHUB_OUTPUT"
           if [ "$HAS_IOS_CERT" != "true" ]; then
-            echo "::warning::APPLE_IOS_CERTIFICATE / APPLE_IOS_CERTIFICATE_PASSWORD / APPLE_API_KEY_P8 not set - skipping the iOS TestFlight build."
+            echo "::warning::APPLE_IOS_CERTIFICATE / APPLE_IOS_CERTIFICATE_PASSWORD / APPLE_API_KEY / APPLE_API_ISSUER / APPLE_API_KEY_P8 / APPLE_IOS_PROVISIONING_PROFILE not all set - skipping the iOS TestFlight build."
           fi
 
   ios-testflight:
@@ -197,6 +213,7 @@ jobs:
     needs: ios-gate
     if: needs.ios-gate.outputs.enabled == 'true'
     runs-on: macos-latest
+    timeout-minutes: 60
     env:
       APP_DIR: apps/rvaultwiki-app
       APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -239,6 +256,7 @@ jobs:
           if grep -q FORCE_COLOR project.yml; then echo "::error::could not patch FORCE_COLOR out of project.yml"; exit 1; fi
           xcodegen generate --spec project.yml
 
+      # Put the Apple Distribution identity in a throw-away keychain.
       - name: Import Apple Distribution certificate
         env:
           APPLE_IOS_CERTIFICATE: ${{ secrets.APPLE_IOS_CERTIFICATE }}
@@ -247,18 +265,23 @@ jobs:
           set -euo pipefail
           KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
           CERT_PATH="$RUNNER_TEMP/ios-distribution.p12"
           printf '%s' "$APPLE_IOS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$CERT_PATH" -P "$APPLE_IOS_CERTIFICATE_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
+          security import "$CERT_PATH" -P "$APPLE_IOS_CERTIFICATE_PASSWORD" -A -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/security -k "$KEYCHAIN"
+          rm -f "$CERT_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          rm -f "$CERT_PATH"
+          security default-keychain -d user -s "$KEYCHAIN"
+          echo "IOS_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
           security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "Apple Distribution" \
             || { echo "::error::APPLE_IOS_CERTIFICATE does not contain an Apple Distribution identity"; exit 1; }
 
+      # App Store Connect API key, used by altool for validation and upload.
       - name: Write App Store Connect API key
         env:
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
@@ -271,29 +294,95 @@ jobs:
           echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
 
       # CFBundleVersion must keep increasing on TestFlight: run_number * 100 +
-      # run_attempt is always far above the hand-uploaded builds (1-5) and a
+      # run_attempt is always far above the hand-uploaded builds (1-6) and a
       # re-run of the same workflow run still gets a fresh number. (Not
       # --build-number: that appends to the version, e.g. 0.1.8.901.)
       # CFBundleShortVersionString comes from "version" in tauri.conf.json.
-      # APPLE_API_KEY/ISSUER/KEY_PATH make the Tauri CLI pass
-      # -allowProvisioningUpdates and the API key to xcodebuild (automatic signing).
-      - name: Build and export the iOS app (.ipa)
+      - name: Archive the iOS app and sign the .ipa directly
         working-directory: ${{ env.APP_DIR }}
+        env:
+          IOS_MOBILE_PROVISION: ${{ secrets.APPLE_IOS_PROVISIONING_PROFILE }}
         run: |
           set -euo pipefail
           unset FORCE_COLOR
           BUILD_NUMBER=$(( GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT ))
           echo "iOS CFBundleVersion: $BUILD_NUMBER"
-          npx tauri ios build --ci --target aarch64 --export-method app-store-connect \
+          npx tauri ios build --ci --target aarch64 --export-method app-store-connect --archive-only \
             --config "{\"bundle\":{\"iOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
-          IPA="$(find src-tauri/gen/apple/build -name '*.ipa' -print -quit)"
-          [ -n "$IPA" ] || { echo "::error::no .ipa was produced"; exit 1; }
-          echo "IPA_PATH=$PWD/$IPA" >> "$GITHUB_ENV"
 
-      - name: Upload to TestFlight
+          ARCHIVE="src-tauri/gen/apple/build/rvaultwiki-app_iOS.xcarchive"
+          APP="$ARCHIVE/Products/Applications/rVaultWiki.app"
+          [ -d "$APP" ] || { echo "::error::no archived rVaultWiki.app at $APP"; exit 1; }
+
+          WORK="$(mktemp -d)"
+          PROFILE="$WORK/appstore.mobileprovision"
+          printf '%s' "$IOS_MOBILE_PROVISION" | base64 --decode > "$PROFILE"
+          security cms -D -i "$PROFILE" > "$WORK/profile.plist"
+          PROFILE_APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$WORK/profile.plist")"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "Profile application-identifier: $PROFILE_APP_ID (app bundle id: $BUNDLE_ID)"
+          [ "$PROFILE_APP_ID" = "D4M4UVCKA6.io.github.mjoconr.rvaultwiki" ] \
+            || { echo "::error::provisioning profile is for $PROFILE_APP_ID, expected D4M4UVCKA6.io.github.mjoconr.rvaultwiki"; exit 1; }
+          [ "$PROFILE_APP_ID" = "$APPLE_DEVELOPMENT_TEAM.$BUNDLE_ID" ] \
+            || { echo "::error::provisioning profile is for $PROFILE_APP_ID, app is $BUNDLE_ID"; exit 1; }
+          cp "$PROFILE" "$APP/embedded.mobileprovision"
+          /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$WORK/profile.plist" > "$WORK/entitlements.plist"
+
+          IDENTITY="$(security find-identity -v -p codesigning "$IOS_KEYCHAIN" \
+            | sed -n 's/.*"\(Apple Distribution:[^"]*\)".*/\1/p' | head -n 1)"
+          [ -n "$IDENTITY" ] || { echo "::error::no Apple Distribution identity in the signing keychain"; exit 1; }
+
+          # Sign nested code first (frameworks, dylibs, extensions), then the app.
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -depth \( -name '*.framework' -o -name '*.dylib' \) -print0 \
+              | xargs -0 -I{} codesign --force --timestamp=none --keychain "$IOS_KEYCHAIN" --sign "$IDENTITY" "{}"
+          fi
+          if [ -d "$APP/PlugIns" ]; then
+            find "$APP/PlugIns" -depth -name '*.appex' -print0 \
+              | xargs -0 -I{} codesign --force --timestamp=none --keychain "$IOS_KEYCHAIN" --sign "$IDENTITY" "{}"
+          fi
+          codesign --force --timestamp=none --keychain "$IOS_KEYCHAIN" --sign "$IDENTITY" \
+            --entitlements "$WORK/entitlements.plist" --generate-entitlement-der "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dvv "$APP" 2>&1 | grep -E '^(Authority|TeamIdentifier)=' || true
+          codesign -d --entitlements - "$APP" 2>/dev/null | grep -E 'application-identifier|beta-reports-active|get-task-allow' || true
+
+          OUT="src-tauri/gen/apple/build/arm64"
+          mkdir -p "$OUT"
+          rm -rf "$WORK/Payload" "$OUT/rVaultWiki.ipa"
+          mkdir -p "$WORK/Payload"
+          cp -R "$APP" "$WORK/Payload/"
+          (cd "$WORK" && zip -qry rVaultWiki.ipa Payload)
+          mv "$WORK/rVaultWiki.ipa" "$OUT/rVaultWiki.ipa"
+          rm -rf "$WORK"
+          ls -la "$OUT/rVaultWiki.ipa"
+
+      - name: Check the .ipa
         run: |
           set -euo pipefail
-          xcrun altool --upload-app --type ios --file "$IPA_PATH" \
+          IPA="$(find "$APP_DIR/src-tauri/gen/apple/build" -name '*.ipa' -print -quit)"
+          [ -n "$IPA" ] || { echo "::error::no .ipa was produced"; exit 1; }
+          echo "IPA_PATH=$PWD/$IPA" >> "$GITHUB_ENV"
+          WORK="$(mktemp -d)"
+          unzip -q "$IPA" 'Payload/*.app/Info.plist' -d "$WORK"
+          PLIST="$(echo "$WORK"/Payload/*.app/Info.plist)"
+          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion ITSAppUsesNonExemptEncryption UIDeviceFamily; do
+            printf '%s = ' "$key"; /usr/libexec/PlistBuddy -c "Print :$key" "$PLIST" | tr '\n' ' '; echo
+          done
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" = "io.github.mjoconr.rvaultwiki" ] \
+            || { echo "::error::unexpected CFBundleIdentifier"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "$(node -p 'require("./'"$APP_DIR"'/src-tauri/tauri.conf.json").version')" ] \
+            || { echo "::error::CFBundleShortVersionString does not match tauri.conf.json version"; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "$PLIST")" = "false" ] \
+            || { echo "::error::ITSAppUsesNonExemptEncryption is not false in the built app"; exit 1; }
+          rm -rf "$WORK"
+
+      - name: Validate and upload to TestFlight
+        run: |
+          set -euo pipefail
+          xcrun altool --validate-app -f "$IPA_PATH" -t ios \
+            --apiKey "$APPLE_API_KEY" --apiIssuer "$APPLE_API_ISSUER"
+          xcrun altool --upload-app -f "$IPA_PATH" -t ios \
             --apiKey "$APPLE_API_KEY" --apiIssuer "$APPLE_API_ISSUER"
 
       - uses: actions/upload-artifact@v4
@@ -303,15 +392,18 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-      - name: Clean up keychain and API key
+      - name: Clean up keychain, profile and API key
         if: always()
         run: |
+          if [ -n "${IOS_KEYCHAIN:-}" ]; then security delete-keychain "$IOS_KEYCHAIN" 2>/dev/null || true; fi
           security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
           rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_${APPLE_API_KEY}.p8" "$RUNNER_TEMP/ios-distribution.p12"
+          rm -f "$APP_DIR"/src-tauri/gen/apple/build/rvaultwiki-app_iOS.xcarchive/Products/Applications/rVaultWiki.app/embedded.mobileprovision
 
   # Standalone command-line binaries (no GUI libraries needed).
   cli:
     name: CLI (${{ matrix.target }})
+    if: ${{ !inputs.ios_only }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
