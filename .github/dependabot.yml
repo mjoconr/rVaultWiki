@@ -1,0 +1,50 @@
+# Dependabot: at most one grouped pull request per ecosystem per week for
+# version updates (plus one grouped PR for any security fixes), instead of
+# one PR per package. CI (tests, clippy, cargo audit, npm audit) runs on each.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "20:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    groups:
+      cargo-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: "/apps/rvaultwiki-app"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "20:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    groups:
+      npm-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "20:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    groups:
+      actions-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]

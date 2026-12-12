@@ -157,6 +157,12 @@ jobs:
             echo "::warning::APPLE_API_KEY_P8 is not set - macOS build will not be notarized."
           fi
 
+      # Release builds must use exactly the reviewed Cargo.lock: fail here if
+      # it is out of date instead of letting the build silently update it.
+      - name: Verify Cargo.lock is up to date
+        shell: bash
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -348,6 +354,10 @@ jobs:
           chmod 600 "$KEY_PATH"
           echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
 
+      # The build must use exactly the reviewed Cargo.lock.
+      - name: Verify Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
       # CFBundleVersion must keep increasing on TestFlight: run_number * 100 +
       # run_attempt is always far above the hand-uploaded builds (1-6) and a
       # re-run of the same workflow run still gets a fresh number. (Not
@@ -485,7 +495,7 @@ jobs:
         with:
           key: cli-${{ matrix.target }}
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }} -p rvaultwiki-import
+        run: cargo build --locked --release --target ${{ matrix.target }} -p rvaultwiki-import
       - name: Package
         shell: bash
         run: |

@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly dependency audit (Mondays 21:00 UTC), so new RustSec / npm
+  # advisories show up even when nothing was pushed. Only the audit job runs.
+  schedule:
+    - cron: "0 21 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +20,7 @@ jobs:
   # Pure-Rust crates (core, importer) on all three desktop OSes.
   crates:
     name: Rust crates (${{ matrix.os }})
+    if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -27,13 +33,14 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: cargo test
-        run: cargo test
+        run: cargo test --locked
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   # Whole workspace, including the Tauri app, plus formatting and the web UI.
   workspace:
     name: Workspace + UI (ubuntu)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +67,27 @@ jobs:
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy (workspace)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: cargo test (workspace)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+  # Known-vulnerability check of the pinned dependencies (Cargo.lock and
+  # package-lock.json). Fails on real advisories; "unmaintained" notices
+  # (e.g. the Linux keyring's D-Bus crates) are reported as warnings only.
+  audit:
+    name: Dependency audit (cargo + npm)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: npm audit
+        working-directory: apps/rvaultwiki-app
+        run: npm audit --audit-level=high
