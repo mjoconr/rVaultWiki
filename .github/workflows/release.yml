@@ -212,7 +212,10 @@ jobs:
     name: iOS app (TestFlight)
     needs: ios-gate
     if: needs.ios-gate.outputs.enabled == 'true'
-    runs-on: macos-latest
+    # xcode-27 (macOS 27) ships Xcode 27 with the iOS 27 SDK. macos-latest is
+    # macOS 26 with Xcode 26, which builds with the iOS 26 SDK and gets
+    # Apple's ITMS-90725 warning (from April 2027 the iOS 27 SDK is required).
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       APP_DIR: apps/rvaultwiki-app
@@ -221,6 +224,36 @@ jobs:
       APPLE_DEVELOPMENT_TEAM: D4M4UVCKA6
     steps:
       - uses: actions/checkout@v4
+
+      # The xcode-27 image installs Xcode 27.0, 27.1 (the default) and 27.2,
+      # so pick the newest Xcode 27 explicitly rather than relying on the
+      # default, and fail early if the iOS SDK is older than 27.
+      - name: Select the latest Xcode 27
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          LATEST=""
+          LATEST_KEY=0
+          for app in /Applications/Xcode_27*.app; do
+            [ -d "$app" ] || continue
+            ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            [ -n "$ver" ] || ver="$(basename "$app" .app | sed 's/^Xcode_//')"
+            IFS=. read -r major minor patch <<< "$ver"
+            key=$(( ${major:-0} * 1000000 + ${minor:-0} * 1000 + ${patch:-0} ))
+            echo "Found Xcode $ver at $app"
+            if [ "$key" -gt "$LATEST_KEY" ]; then LATEST="$app"; LATEST_KEY="$key"; fi
+          done
+          [ -n "$LATEST" ] || { echo "::error::no Xcode 27 found in /Applications on this runner"; exit 1; }
+          sudo xcode-select -s "$LATEST/Contents/Developer"
+          echo "Selected: $LATEST"
+          xcode-select -p
+          xcodebuild -version
+          SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK: $SDK"
+          case "$SDK" in
+            2[7-9]*|[3-9][0-9]*) ;;
+            *) echo "::error::iOS SDK $SDK is older than 27"; exit 1 ;;
+          esac
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -384,7 +417,7 @@ jobs:
           WORK="$(mktemp -d)"
           unzip -q "$IPA" 'Payload/*.app/Info.plist' -d "$WORK"
           PLIST="$(echo "$WORK"/Payload/*.app/Info.plist)"
-          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion ITSAppUsesNonExemptEncryption UIDeviceFamily; do
+          for key in CFBundleIdentifier CFBundleShortVersionString CFBundleVersion ITSAppUsesNonExemptEncryption UIDeviceFamily DTXcode DTSDKName DTSDKBuild; do
             printf '%s = ' "$key"; /usr/libexec/PlistBuddy -c "Print :$key" "$PLIST" | tr '\n' ' '; echo
           done
           [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" = "io.github.mjoconr.rvaultwiki" ] \
