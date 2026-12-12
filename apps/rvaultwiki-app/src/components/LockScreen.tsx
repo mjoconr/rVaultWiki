@@ -1,16 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
-import type { ImportSummary, InspectReport, QuickUnlockStatus, VaultFile, VaultInfo } from "../types";
+import type { ImportSummary, InspectReport, KnownVaults, QuickUnlockStatus, VaultFile, VaultInfo } from "../types";
 import { platformInfo, useIsMobileApp } from "../hooks";
 import { Modal } from "./Modal";
 import { InspectTable } from "./InspectTable";
 import { ConnectVaultDialog } from "./Pairing";
+import { openExistingVault, VaultManager } from "./Vaults";
 
-type Dialog = "new" | "join" | "import" | "connect" | null;
+type Dialog = "new" | "join" | "import" | "connect" | "manage" | null;
 
 /** Vault paths that already had their automatic Touch ID / Face ID prompt this app session. */
 const autoPrompted = new Set<string>();
+
+/** Let the lock screen offer Touch ID / Face ID automatically again for `path` (after an explicit vault switch). */
+export function allowAutoPrompt(path: string) {
+  autoPrompted.delete(path);
+}
 
 /**
  * Button text for the device unlock: "Unlock with Face ID / Passcode" on iPhone,
@@ -43,6 +49,7 @@ export function LockScreen(props: {
   update?: LockScreenUpdate;
 }) {
   const [vaults, setVaults] = useState<VaultFile[]>([]);
+  const [known, setKnown] = useState<KnownVaults | null>(null);
   const [path, setPath] = useState("");
   const [pw, setPw] = useState("");
   const [pin, setPin] = useState("");
@@ -71,17 +78,41 @@ export function LockScreen(props: {
   // iPhone: when a shortcut is set up, lead with it and tuck the master password away.
   const shortcutFirst = mobileApp && (quickEnabled || pinEnabled) && !usePassword;
 
+  /** Reload the vault list; select `prefer` (or keep the current choice, else the last opened vault). */
+  const loadVaults = async (prefer: string | null, first = false): Promise<KnownVaults | null> => {
+    try {
+      const k = await backend.knownVaults();
+      const vs = k.vaults.filter((v) => !v.hidden);
+      setKnown(k);
+      setVaults(vs);
+      setPath((cur) => {
+        const ok = (p: string | null | undefined): p is string => !!p && vs.some((v) => v.path === p);
+        return ok(prefer) ? prefer : !first && ok(cur) ? cur : ok(k.last_path) ? k.last_path : (vs[0]?.path ?? "");
+      });
+      // First run on a computer: start a vault. On iPhone, pairing is the usual first step.
+      if (first && k.vaults.length === 0) void platformInfo().then((p) => !p.mobile && setDialog((d) => d ?? "new"));
+      return k;
+    } catch (e) {
+      setErr(errorText(e));
+      return null;
+    }
+  };
+
   useEffect(() => {
-    backend
-      .listVaults()
-      .then((vs) => {
-        setVaults(vs);
-        setPath(props.preselect && vs.some((v) => v.path === props.preselect) ? props.preselect : (vs[0]?.path ?? ""));
-        // First run on a computer: start a vault. On iPhone, pairing is the usual first step.
-        if (vs.length === 0) void platformInfo().then((p) => !p.mobile && setDialog((d) => d ?? "new"));
-      })
-      .catch((e) => setErr(errorText(e)));
+    // Start on the vault being switched to, else the last opened one.
+    void loadVaults(props.preselect, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.preselect]);
+
+  const addExisting = async () => {
+    setErr("");
+    try {
+      const added = await openExistingVault();
+      if (added) await loadVaults(added.path);
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
 
   useEffect(() => {
     setQuick(null);
@@ -212,7 +243,7 @@ export function LockScreen(props: {
           >
             <label>
               Vault
-              <select value={path} onChange={(e) => setPath(e.target.value)}>
+              <select className="vault-select" value={path} onChange={(e) => setPath(e.target.value)}>
                 {vaults.map((v) => (
                   <option key={v.path} value={v.path}>
                     {v.label}
@@ -287,6 +318,23 @@ export function LockScreen(props: {
             Add a synced vault by typing the details…
           </button>
         </p>
+        {(vaults.length > 0 || !mobileApp) && (
+          <p className="import-link">
+            {!mobileApp && (
+              <>
+                <button type="button" className="link-btn" onClick={() => void addExisting()}>
+                  Open an existing vault file…
+                </button>
+                {known && known.vaults.length > 0 && " · "}
+              </>
+            )}
+            {known && known.vaults.length > 0 && (
+              <button type="button" className="link-btn" onClick={() => setDialog("manage")}>
+                Manage vaults…
+              </button>
+            )}
+          </p>
+        )}
         {!mobileApp && (
           <p className="import-link">
             Migrating from VoodooPad?{" "}
@@ -306,7 +354,25 @@ export function LockScreen(props: {
           </p>
         )}
       </div>
-      {dialog === "new" && <NewVaultDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} />}
+      {dialog === "new" && (
+        <NewVaultDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} defaultName={vaults.length ? "" : "My Wiki"} />
+      )}
+      {dialog === "manage" && (
+        <Modal title="Manage Vaults" onClose={() => setDialog(null)} wide>
+          <VaultManager
+            known={known}
+            reload={() => loadVaults(null)}
+            openPath={null}
+            selectedPath={path}
+            onSwitch={(p) => {
+              setPath(p);
+              setDialog(null);
+            }}
+            onNew={() => setDialog("new")}
+            onOpenExisting={mobileApp ? undefined : () => void addExisting()}
+          />
+        </Modal>
+      )}
       {dialog === "join" && <JoinDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} />}
       {dialog === "import" && <ImportDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} />}
       {dialog === "connect" && (
@@ -343,8 +409,8 @@ function pwProblem(pw: string, pw2: string): string | null {
   return null;
 }
 
-function NewVaultDialog(props: { onClose: () => void; onDone: (v: VaultInfo) => void }) {
-  const [name, setName] = useState("My Wiki");
+export function NewVaultDialog(props: { onClose: () => void; onDone: (v: VaultInfo) => void; defaultName?: string }) {
+  const [name, setName] = useState(props.defaultName ?? "My Wiki");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [busy, setBusy] = useState(false);
@@ -369,9 +435,10 @@ function NewVaultDialog(props: { onClose: () => void; onDone: (v: VaultInfo) => 
           void submit();
         }}
       >
+        <p className="hint">A separate encrypted vault with its own master password. Your other vaults are not changed.</p>
         <label>
           Name
-          <input value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+          <input value={name} onChange={(e) => setName(e.target.value)} autoFocus placeholder="e.g. Work Wiki" />
         </label>
         <PasswordPair pw={pw} pw2={pw2} setPw={setPw} setPw2={setPw2} />
         {err && <p className="error">{err}</p>}

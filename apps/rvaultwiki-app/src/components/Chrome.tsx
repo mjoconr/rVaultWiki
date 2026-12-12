@@ -1,5 +1,5 @@
 // Toolbar, tab bar and sidebar.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { backend } from "../api";
 import type { PageRef, SearchHit } from "../types";
 import { modKey, useDebounced } from "../hooks";
@@ -30,6 +30,10 @@ interface ToolbarProps {
   onSync: () => void;
   onSettings: () => void;
   onLock: () => void;
+  /** Desktop: the vault dropdown shown at the left of the toolbar (phones show it in the Pages drawer). */
+  vaultSwitcher?: ReactNode;
+  /** Desktop: the "+ New Vault" button next to the vault dropdown. */
+  onNewVault?: () => void;
 }
 
 export function Toolbar(p: ToolbarProps) {
@@ -69,6 +73,16 @@ export function Toolbar(p: ToolbarProps) {
         <button className={`icon-btn ${p.sidebar ? "active" : ""}`} onClick={toggleSidebar} aria-label="Pages" title="Pages & backlinks">
           ☰
         </button>
+      )}
+      {!p.phone && p.vaultSwitcher && (
+        <div className="vault-group">
+          {p.vaultSwitcher}
+          {p.onNewVault && (
+            <button className="new-vault-btn" onClick={p.onNewVault} title="Create another vault">
+              ＋ New Vault
+            </button>
+          )}
+        </div>
       )}
       {!p.phone && (
         <>
@@ -228,6 +242,8 @@ export function Sidebar(p: {
   onMode: (m: "pages" | "backlinks") => void;
   /** Phones: the sidebar is a full-screen drawer with its own Done button. */
   onClose?: () => void;
+  /** Phones: the vault dropdown at the top of the Pages drawer. */
+  vaultSwitcher?: ReactNode;
 }) {
   const [filter, setFilter] = useState("");
   const list =
@@ -241,6 +257,12 @@ export function Sidebar(p: {
             Done
           </button>
         </div>
+      )}
+      {p.vaultSwitcher && (
+        <label className="sidebar-vault">
+          Vault
+          {p.vaultSwitcher}
+        </label>
       )}
       <div className="seg">
         <button className={p.mode === "pages" ? "active" : ""} onClick={() => p.onMode("pages")}>

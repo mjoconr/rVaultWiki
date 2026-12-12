@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
 import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, VaultInfo } from "../types";
@@ -8,8 +8,9 @@ import { deviceAuthName, pickVpdoc } from "./LockScreen";
 import { ConnectVaultDialog, InviteCard, PairDeviceDialog } from "./Pairing";
 import { useIsMobileApp } from "../hooks";
 import type { Updater } from "./UpdateDialog";
+import { DeleteVaultDialog } from "./DeleteVaultDialog";
 
-type Tab = "general" | "sync" | "security" | "backup" | "about";
+type Tab = "general" | "vaults" | "sync" | "security" | "backup" | "about";
 
 interface Props {
   updater: Updater;
@@ -25,6 +26,10 @@ interface Props {
   onLinkSettings: (ls: LinkSettings) => void;
   onImported: (s: ImportSummary) => void;
   onClose: () => void;
+  /** The Vaults tab: switch / rename / remove vaults, new / open existing. */
+  vaultsPane?: ReactNode;
+  /** The open vault's local copy was deleted (Danger Zone). */
+  onVaultDeleted: (name: string) => void;
 }
 
 export function SettingsModal(p: Props) {
@@ -35,6 +40,7 @@ export function SettingsModal(p: Props) {
         {(
           [
             ["general", "General"],
+            ["vaults", "Vaults"],
             ["sync", "Sync"],
             ["security", "Security"],
             ["backup", "Backup & Import"],
@@ -47,11 +53,34 @@ export function SettingsModal(p: Props) {
         ))}
       </div>
       {tab === "general" && <General {...p} />}
+      {tab === "vaults" && (
+        <div className="settings-pane">
+          {p.vaultsPane}
+          <DangerZone {...p} />
+        </div>
+      )}
       {tab === "sync" && <Sync {...p} />}
       {tab === "security" && <Security {...p} />}
       {tab === "backup" && <Backup {...p} />}
       {tab === "about" && <About updater={p.updater} />}
     </Modal>
+  );
+}
+
+function DangerZone(p: Props) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="danger-zone">
+      <h3>Danger Zone</h3>
+      <p className="hint">
+        Delete <b>{p.vault.name}</b> from this device: its encrypted file and its Touch ID / Face ID / PIN unlock. If the
+        vault is synced, the copy on the server and on your other devices is not touched.
+      </p>
+      <button className="danger-outline" onClick={() => setOpen(true)}>
+        Delete Vault from This Device…
+      </button>
+      {open && <DeleteVaultDialog vault={p.vault} onClose={() => setOpen(false)} onDeleted={p.onVaultDeleted} />}
+    </section>
   );
 }
 

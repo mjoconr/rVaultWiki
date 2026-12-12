@@ -5,7 +5,26 @@ export type Uuid = string;
 export interface VaultFile {
   path: string;
   file_name: string;
+  /** Display name: the vault's own name (cached at unlock) or a label set on this device. */
   label: string;
+  vault_id: string | null;
+  /** Unix ms of the last unlock on this device. */
+  last_opened: number | null;
+  /** Lives outside the app's vault folder (added with "Open Existing Vault…"). */
+  external: boolean;
+  /** Removed from the list (the file is kept). */
+  hidden: boolean;
+}
+
+/** All vaults known on this device plus which one to offer first. */
+export interface KnownVaults {
+  vaults: VaultFile[];
+  /** The last opened vault (or the open one). */
+  last_path: string | null;
+  /** The vault unlocked right now, if any. */
+  open_path: string | null;
+  /** Where new vaults are created. */
+  folder: string;
 }
 
 export interface VaultStats {

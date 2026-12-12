@@ -1253,6 +1253,43 @@ impl Vault {
         Zeroizing::new(self.key.as_bytes().to_vec())
     }
 
+    /// Check `password` against this open vault's master password (changes nothing).
+    /// Used to guard destructive actions such as deleting the vault from this device.
+    pub fn verify_password(&self, password: &str) -> Result<()> {
+        let k = self.bundle.unlock(password)?;
+        // Constant-time comparison of the two data keys.
+        let (a, b) = (k.as_bytes(), self.key.as_bytes());
+        let same =
+            a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
+        if same {
+            Ok(())
+        } else {
+            Err(Error::WrongPassword)
+        }
+    }
+
+    /// Delete a **closed** vault file and its SQLite side files (`-wal`, `-shm`,
+    /// `-journal`) when they exist. Missing files are fine (idempotent). The caller must
+    /// have dropped every [`Vault`] on the file and checked the path is one of the app's vaults.
+    pub fn delete_closed_vault_file(path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if path.extension().and_then(|e| e.to_str()) != Some("vault") {
+            return Err(Error::Invalid("not a vault file".into()));
+        }
+        let remove = |p: &Path| match std::fs::remove_file(p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Io(e)),
+        };
+        remove(path)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut side = path.as_os_str().to_os_string();
+            side.push(suffix);
+            remove(Path::new(&side))?;
+        }
+        Ok(())
+    }
+
     /// Re-wrap the data key under a new master password (records untouched).
     pub fn change_password(&mut self, old: &str, new: &str) -> Result<()> {
         if new.chars().count() < 4 {

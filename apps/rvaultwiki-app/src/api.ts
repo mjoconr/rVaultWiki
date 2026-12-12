@@ -4,6 +4,7 @@ import type {
   AttachmentInfo,
   ImportOutcome,
   InviteOutcome,
+  KnownVaults,
   LinkSettings,
   InspectReport,
   LinkSpan,
@@ -65,6 +66,19 @@ export const backend = {
   listVaults: () => invoke<VaultFile[]>("list_vaults"),
   createVault: (name: string, password: string) => invoke<VaultInfo>("create_vault", { name, password }),
   openVault: (path: string, password: string) => invoke<VaultInfo>("open_vault", { path, password }),
+  /** Every vault on this device (incl. removed-from-list ones) and the last opened one. */
+  knownVaults: () => invoke<KnownVaults>("known_vaults"),
+  /** Desktop: add a .vault file from anywhere on disk to the vault list. */
+  addExistingVault: (path: string) => invoke<VaultFile>("add_existing_vault", { path }),
+  /** Rename in the list; returns the open vault's info when the open vault was renamed. */
+  renameKnownVault: (path: string, label: string) => invoke<VaultInfo | null>("rename_known_vault", { path, label }),
+  /** Remove from the list (never deletes the file). */
+  forgetVault: (path: string) => invoke<void>("forget_vault", { path }),
+  /** Step 2 of "Delete Vault from This Device": check the master password. Changes nothing. */
+  verifyVaultPassword: (password: string) => invoke<void>("verify_vault_password", { password }),
+  /** Permanently delete the open vault from this device only (plus its Touch ID / Face ID / PIN unlock). */
+  deleteVault: (password: string) => invoke<void>("delete_vault", { password }),
+  restoreVault: (path: string) => invoke<void>("restore_vault", { path }),
   lockVault: () => invoke<void>("lock_vault"),
   touchActivity: () => invoke<void>("touch_activity"),
   vaultInfo: () => invoke<VaultInfo | null>("vault_info"),

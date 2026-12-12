@@ -17,7 +17,9 @@ import type {
   UiState,
   VaultInfo,
 } from "./types";
-import { LockScreen, type LockScreenUpdate } from "./components/LockScreen";
+import { allowAutoPrompt, LockScreen, NewVaultDialog, type LockScreenUpdate } from "./components/LockScreen";
+import { openExistingVault, useKnownVaults, VaultManager, VaultSwitcher } from "./components/Vaults";
+import { Modal } from "./components/Modal";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection } from "./components/Editor";
 import { PageView } from "./components/PageView";
 import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./components/SecretsDrawer";
@@ -165,6 +167,9 @@ function fileToBase64(f: File): Promise<string> {
 export default function App() {
   const [vault, setVault] = useState<VaultInfo | null>(null);
   const [lastPath, setLastPath] = useState<string | null>(null);
+  // Every vault on this device (toolbar dropdown, Settings → Vaults).
+  const { known, reload: reloadVaults } = useKnownVaults();
+  const [vaultDialog, setVaultDialog] = useState<"new" | "manage" | null>(null);
   const [ui, setUi] = useState<UiState>(DEFAULT_UI);
   const [pages, setPages] = useState<PageRef[]>([]);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
@@ -361,6 +366,7 @@ export default function App() {
     async (v: VaultInfo, imported?: ImportSummary) => {
       setVault(v);
       setLastPath(v.path);
+      void reloadVaults();
       setHistory({ back: [], fwd: [] });
       setSync(v.has_sync ? "idle" : "off");
       setSyncTitle(v.has_sync ? "Sync now" : "Sync is not set up (Settings → Sync)");
@@ -387,11 +393,11 @@ export default function App() {
       if (active) await loadPage(active).catch((e) => toast(errorText(e)));
       if (imported) toast(<ImportSummaryText s={imported} />);
     },
-    [loadPage, toast],
+    [loadPage, toast, reloadVaults],
   );
 
-  const resetToLocked = useCallback(() => {
-    setVault(null);
+  /** Forget everything of the open vault (pages, tabs, drafts, sync status) without showing the lock screen. */
+  const resetVaultState = useCallback(() => {
     setBundle(null);
     setDraft(null);
     setScan(null);
@@ -402,17 +408,77 @@ export default function App() {
     setSwitcher(false);
     setDrawer(false);
     setSecretDrafts({});
+    setQuickSecret(null);
+    setHighlightSecret(null);
+    setReviewCandidate(null);
+    setPreview(false);
+    setLastSync(null);
+    setSync("off");
+    setVaultDialog(null);
     titleCache.current = {};
   }, []);
 
-  const lock = useCallback(async () => {
+  const resetToLocked = useCallback(() => {
+    setVault(null);
+    resetVaultState();
+  }, [resetVaultState]);
+
+  /** Save, lock, and show the lock screen (for `switchTo` when switching vaults). */
+  const lock = useCallback(
+    async (switchTo?: string) => {
+      try {
+        await flush();
+      } finally {
+        await backend.lockVault().catch(() => {});
+        if (switchTo) {
+          allowAutoPrompt(switchTo); // offer its Touch ID / Face ID right away
+          setLastPath(switchTo);
+        }
+        resetToLocked();
+      }
+    },
+    [flush, resetToLocked],
+  );
+
+  /** Switch vaults: save the open page, lock this vault, then unlock the chosen one on the lock screen. */
+  const switchVault = useCallback(
+    async (path: string) => {
+      if (!vault || path === vault.path) return;
+      try {
+        await flush();
+      } catch (e) {
+        toast(`The open page could not be saved, so the vault was not switched: ${errorText(e)}`);
+        return;
+      }
+      await lock(path);
+    },
+    [vault, flush, lock, toast],
+  );
+
+  /** "+ New Vault" while a vault is open: save first, then ask for name + password. */
+  const startNewVault = useCallback(async () => {
     try {
       await flush();
-    } finally {
-      await backend.lockVault().catch(() => {});
-      resetToLocked();
+    } catch (e) {
+      toast(`The open page could not be saved: ${errorText(e)}`);
+      return;
     }
-  }, [flush, resetToLocked]);
+    setSettings(false);
+    setVaultDialog("new");
+  }, [flush, toast]);
+
+  /** Desktop: add a .vault file from anywhere on disk, then switch to it. */
+  const openExisting = useCallback(async () => {
+    try {
+      const added = await openExistingVault();
+      if (!added) return;
+      await reloadVaults();
+      if (added.path === vault?.path) return;
+      await switchVault(added.path);
+    } catch (e) {
+      toast(errorText(e));
+    }
+  }, [reloadVaults, switchVault, toast, vault?.path]);
 
   useEffect(() => {
     const un = listen<string>("vault-locked", (e) => {
@@ -1311,6 +1377,28 @@ export default function App() {
       : withoutChipSpans(draft.body, scanValid ? scan.candidates : carryCandidates(scan.body, draft.body, scan.candidates));
   const secretCount = bundle?.secrets.length ?? 0;
   const conflictOf = bundle?.page.conflict_of;
+  const openExistingAction = mobileApp ? undefined : () => void openExisting();
+  const vaultSwitcher = (
+    <VaultSwitcher
+      current={vault}
+      vaults={known?.vaults ?? []}
+      onSwitch={(p) => void switchVault(p)}
+      onNew={() => void startNewVault()}
+      onOpenExisting={openExistingAction}
+      onManage={() => setVaultDialog("manage")}
+    />
+  );
+  const vaultManager = (
+    <VaultManager
+      known={known}
+      reload={reloadVaults}
+      openPath={vault.path}
+      onSwitch={(p) => void switchVault(p)}
+      onRenamedOpen={setVault}
+      onNew={() => void startNewVault()}
+      onOpenExisting={openExistingAction}
+    />
+  );
 
   return (
     <div className={`app${phone ? " phone" : ""}`}>
@@ -1344,6 +1432,8 @@ export default function App() {
         onSync={() => void doSync(false).catch(() => {})}
         onSettings={() => setSettings(true)}
         onLock={() => void lock()}
+        vaultSwitcher={phone ? undefined : vaultSwitcher}
+        onNewVault={compactHead ? undefined : () => void startNewVault()}
       />
       <TabBar
         tabs={tabs}
@@ -1366,6 +1456,7 @@ export default function App() {
             }}
             onMode={setSidebar}
             onClose={phone ? () => setSidebar(null) : undefined}
+            vaultSwitcher={phone ? vaultSwitcher : undefined}
           />
         )}
         <section className="content">
@@ -1618,6 +1709,7 @@ export default function App() {
           onUi={updateUi}
           onVault={(v) => {
             setVault(v);
+            void reloadVaults();
             setSync(v.has_sync ? "idle" : "off");
             setSyncTitle(v.has_sync ? "Sync now" : "Sync is not set up (Settings → Sync)");
           }}
@@ -1629,6 +1721,32 @@ export default function App() {
           }}
           onImported={(summary) => void afterImport(summary)}
           onClose={() => setSettings(false)}
+          vaultsPane={vaultManager}
+          onVaultDeleted={(name) => {
+            // The backend already closed and removed the vault: show the lock screen on the next vault.
+            void backend.lockVault().catch(() => {});
+            draftRef.current = null;
+            setLastPath(null);
+            resetToLocked();
+            void reloadVaults();
+            toast(`Deleted “${name}” from this device.`);
+          }}
+        />
+      )}
+      {vaultDialog === "manage" && (
+        <Modal title="Manage Vaults" onClose={() => setVaultDialog(null)} wide>
+          {vaultManager}
+        </Modal>
+      )}
+      {vaultDialog === "new" && (
+        <NewVaultDialog
+          defaultName=""
+          onClose={() => setVaultDialog(null)}
+          onDone={(v) => {
+            // The backend closed the previous vault and opened the new one.
+            resetVaultState();
+            void onUnlocked(v);
+          }}
         />
       )}
       {tableDialog && (

@@ -410,3 +410,42 @@ html.scanning #root { visibility: hidden; }
 @media (prefers-color-scheme: dark) {
   mark.hl-chip { background: rgba(90, 130, 220, 0.22); box-shadow: 0 0 0 1px rgba(120, 160, 240, 0.45); }
 }
+
+/* ---------- vaults (switcher, Manage Vaults) ---------- */
+.vault-group { display: flex; align-items: center; gap: 4px; margin-right: 6px; padding-right: 8px; border-right: 1px solid var(--border); }
+.vault-select { width: auto; max-width: 220px; font-weight: 600; padding: 4px 8px; text-overflow: ellipsis; }
+.toolbar .vault-select { min-width: 110px; }
+.new-vault-btn { padding: 4px 10px; }
+@media (max-width: 960px) { .new-vault-btn { display: none; } }
+.sidebar-vault { margin: 0 0 4px; }
+.sidebar-vault .vault-select { max-width: none; width: 100%; font-size: 16px; padding: 8px; }
+.lock-card .vault-select { max-width: none; width: 100%; }
+.vault-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.vault-list > li { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--panel); }
+.vault-list > li.current { border-color: var(--accent); background: var(--accent-soft); }
+.vault-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.vault-main { min-width: 0; flex: 1 1 240px; }
+.vault-path { margin-top: 2px; overflow-wrap: anywhere; }
+.vault-actions { flex: 0 0 auto; }
+.vault-confirm { margin-top: 8px; border: 1px solid #f0d3a8; border-radius: 6px; justify-content: space-between; }
+.tag.on { background: var(--accent); color: #fff; }
+.vault-hidden-head { margin: 16px 0 6px; font-size: 13px; color: var(--muted); }
+.vault-manager-actions { margin-top: 12px; }
+
+/* ---------- Settings → Vaults → Danger Zone: delete this device's copy of a vault ---------- */
+.danger-zone { margin-top: 22px; padding: 4px 12px 10px; border: 1px solid #e3b3af; border-radius: 8px; background: #fdf6f5; }
+.danger-zone h3 { color: var(--danger); }
+button.danger-outline { background: #fff; color: var(--danger); border-color: #d9a09b; }
+button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: var(--danger); }
+.delete-vault-facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 4px 0 12px; }
+.delete-vault-facts dt { color: var(--muted); }
+.delete-vault-facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.delete-vault-callout { padding: 10px 12px; border-radius: 6px; border: 1px solid #e0c36a; background: #fff8e1; line-height: 1.45; }
+.delete-vault-callout.danger { border-color: #e3b3af; background: #fdecea; color: #7a1a15; }
+.delete-vault-check { margin: 14px 0 6px; cursor: pointer; line-height: 1.4; align-items: flex-start; }
+.delete-vault-check input { margin-top: 3px; width: 20px; height: 20px; flex: none; }
+.delete-vault-final { padding: 12px; border-radius: 6px; background: var(--danger); color: #fff; font-weight: 600; line-height: 1.45; }
+.pw-toggle-row { display: flex; gap: 6px; align-items: stretch; }
+.pw-toggle-row input { flex: 1; min-width: 0; }
+.pw-toggle { flex: none; min-width: 60px; }
+.confirm-cancel:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
