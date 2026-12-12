@@ -300,6 +300,7 @@ fn is_known_account(user: &str) -> bool {
 fn is_non_account_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     is_generic_key(&k)
+        || is_location_key(&k)
         || matches!(
             k.as_str(),
             "username"
@@ -402,7 +403,10 @@ fn shape_res() -> &'static [Regex] {
 /// MAC addresses, UUIDs, URLs, paths, phone numbers, colours, ticket keys,
 /// e-mail addresses, host names and existing `[[secret:…]]` references.
 fn not_a_password_shape(token: &str) -> bool {
+    // A quoted value (`"/var/www/html/"`) is judged by what is inside the quotes.
+    let token = token.trim_matches(|c| c == '"' || c == '\'' || c == '`');
     token.contains("://")
+        || looks_like_path(token)
         || token.contains("[[")
         || token.contains('\\')
         || token.starts_with(['/', '~'])
@@ -410,6 +414,56 @@ fn not_a_password_shape(token: &str) -> bool {
         || is_placeholder(token)
         || !token.chars().any(|c| c.is_alphabetic())
         || shape_res().iter().any(|re| re.is_match(token))
+}
+
+/// File-system paths: `/opt/…`, `~/…`, `./…`, `../…`, `C:\…` / `C:/…`, or a
+/// relative path ending in `/` (`www/html/`).
+fn looks_like_path(token: &str) -> bool {
+    let b = token.as_bytes();
+    token.starts_with(['/', '~'])
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+        || (token.len() > 1 && token.ends_with('/') && token.contains(|c: char| c.is_alphabetic()))
+}
+
+/// Config keys that name a directory or file location (`server.document-root`,
+/// `document_root`, `webroot`, `root-dir`, `log.path`…), never an account. A
+/// bare `root` is still an account name.
+fn is_location_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let parts: Vec<&str> = k
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let compact: String = parts.concat();
+    const LOCATION_WORDS: &[&str] = &["dir", "directory", "path", "folder", "file", "prefix"];
+    const LOCATION_COMPOUNDS: &[&str] = &[
+        "documentroot",
+        "docroot",
+        "webroot",
+        "wwwroot",
+        "serverroot",
+        "siteroot",
+        "approot",
+        "rootdir",
+        "rootpath",
+        "basedir",
+        "basepath",
+        "homedir",
+        "workdir",
+        "datadir",
+    ];
+    if compact == "root" {
+        return false;
+    }
+    LOCATION_COMPOUNDS.iter().any(|c| compact.ends_with(c))
+        || parts.last().is_some_and(|last| {
+            LOCATION_WORDS.contains(last) || (*last == "root" && parts.len() > 1)
+        })
 }
 
 /// Character classes in a token: lower, upper, digit, symbol.
@@ -1943,6 +1997,45 @@ mod tests {
             )
         );
         assert!(detect_secrets(&p.body_md).is_empty());
+    }
+
+    #[test]
+    fn filesystem_paths_and_location_keys_are_not_secrets() {
+        for text in [
+            "edit /etc/app/app.conf change\nserver.document-root = \"/opt/app/www/html/\"\n",
+            "server.document-root = \"/opt/app/www/html/\"",
+            "server.document-root = /opt/app/www/html/",
+            "document_root = '/var/www/html/'",
+            "document-root: /var/www/html",
+            "webroot = \"/srv/site/public\"",
+            "root = /var/www/html/",
+            "root = \"/var/www/html/\"",
+            "root: ~/sites/example",
+            "base_dir = ./data/cache",
+            "log.path = \"../logs/app.log\"",
+            "root = C:\\inetpub\\wwwroot",
+            "root = \"C:/inetpub/wwwroot\"",
+            "root = www/html/",
+        ] {
+            assert!(
+                detect_secrets(text).is_empty(),
+                "{text:?} -> {:?}",
+                detect_secrets(text)
+            );
+        }
+    }
+
+    #[test]
+    fn real_root_passwords_are_still_detected() {
+        assert_eq!(values("root_password = Zq3Fake8x!"), vec!["Zq3Fake8x!"]);
+        assert_eq!(values("root = Zq3Fake8x!"), vec!["Zq3Fake8x!"]);
+        assert_eq!(values("root: aB3$kL9!"), vec!["aB3$kL9!"]);
+        // Quoted values keep their quotes in the span (existing behaviour).
+        assert_eq!(values("admin = \"Zq3Fake8x!\""), vec!["\"Zq3Fake8x!\""]);
+        assert!(is_location_key("server.document-root"));
+        assert!(is_location_key("DocumentRoot"));
+        assert!(!is_location_key("root"));
+        assert!(!is_location_key("admin"));
     }
 
     #[test]

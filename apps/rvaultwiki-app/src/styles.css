@@ -212,6 +212,20 @@ mark.hl-secret { background: #ffe1cc; }
 .not-secret-btn { white-space: nowrap; flex-shrink: 0; font-size: 12px; padding: 3px 8px; }
 .cand-user { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .candidates li { align-items: flex-start; }
+/* Long unbroken labels, paths and URLs (`edit /etc/app/app.conf`) wrap inside
+   the drawer instead of widening it: no horizontal scrollbar, no clipped
+   "Move to Secrets" / "Not a secret" buttons. */
+.drawer > *, .drawer .banner > *, .candidates, .candidates li { min-width: 0; max-width: 100%; }
+.drawer .banner > button { white-space: normal; overflow-wrap: anywhere; }
+.candidates li { flex-wrap: wrap; }
+button.cand-info.jump-link { flex: 1 1 140px; max-width: 100%; }
+.cand-info, .cand-info > span, .cand-info b, .cand-info code { overflow-wrap: anywhere; word-break: break-word; white-space: normal; }
+.cand-user { max-width: 100%; }
+.candidates li > .row { flex-wrap: wrap; justify-content: flex-end; margin-left: auto; max-width: 100%; }
+.secret-top, .secret-top > * { min-width: 0; }
+.secret-top > .tag { flex-shrink: 0; }
+.secret-top b, .secret-list .secret-jump { overflow-wrap: anywhere; word-break: break-word; }
+.move-form, .move-form .secret-top b { min-width: 0; overflow-wrap: anywhere; }
 .secret-meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
 .secret-meta .ellipsis { flex: 1; }
 .secret-meta a { color: var(--accent); text-decoration: none; cursor: pointer; }
