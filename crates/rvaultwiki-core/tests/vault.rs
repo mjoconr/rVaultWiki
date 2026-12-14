@@ -663,3 +663,38 @@ fn a_connected_vault_is_not_silently_rehomed() {
     v.adopt_sync_invite(&invite::invite(""), PW).unwrap();
     assert_eq!(v.vault_id(), invite::INVITE_VAULT);
 }
+
+#[test]
+fn unlinked_secrets_are_those_without_a_reference_in_their_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = new_vault(dir.path(), "Unlinked");
+    let page = v.create_page("Wallet", "notes").unwrap();
+    let phrase = "apple river candle frost meadow piano tiger velvet orbit lantern summit willow";
+    let s = v
+        .add_secret(page.id, "Recovery phrase", SecretKind::Password, phrase, "")
+        .unwrap();
+    // Stored but not referenced yet: listed (without its value).
+    let list = v.unlinked_secrets();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, s.id);
+    assert_eq!(list[0].page_id, page.id);
+    assert_eq!(list[0].page_title.as_deref(), Some("Wallet"));
+    assert!(!format!("{list:?}").contains("apple"));
+    // Linking it from the page text removes it from the list.
+    let body = format!(
+        "notes {}",
+        rvaultwiki_core::secrets::placeholder(s.id, "Recovery phrase")
+    );
+    v.update_page_body(page.id, &body).unwrap();
+    assert!(v.unlinked_secrets().is_empty());
+    // A reference to a different secret does not count.
+    let other = v
+        .add_secret(page.id, "Other", SecretKind::Password, "o", "")
+        .unwrap();
+    let list = v.unlinked_secrets();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, other.id);
+    // Removing the chip from the text makes the secret unlinked again.
+    v.update_page_body(page.id, "notes").unwrap();
+    assert_eq!(v.unlinked_secrets().len(), 2);
+}

@@ -39,8 +39,10 @@ export function QuickSecretDialog(props: { req: QuickSecretRequest; onCancel: ()
   const [show, setShow] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const valueRef = useRef<HTMLInputElement>(null);
+  const valueRef = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
   const labelRef = useRef<HTMLInputElement>(null);
+  // A single-line input would silently drop line breaks, so multi-line values get a textarea.
+  const multiline = value.includes("\n");
 
   useEffect(() => {
     // Nothing to paste yet: wait in the value field; otherwise confirm the label.
@@ -97,17 +99,32 @@ export function QuickSecretDialog(props: { req: QuickSecretRequest; onCancel: ()
         <label>
           Value
           <span className="quick-secret-value">
-            <input
-              ref={valueRef}
-              type={show ? "text" : "password"}
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              autoComplete="off"
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-              placeholder="Paste secret value here"
-            />
+            {multiline ? (
+              <textarea
+                ref={valueRef}
+                className={show ? "" : "masked"}
+                rows={4}
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="Paste secret value here"
+              />
+            ) : (
+              <input
+                ref={valueRef}
+                type={show ? "text" : "password"}
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="Paste secret value here"
+              />
+            )}
             <button type="button" onClick={() => setShow((s) => !s)} aria-pressed={show}>
               {show ? "Hide" : "Show"}
             </button>

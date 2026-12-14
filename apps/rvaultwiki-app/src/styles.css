@@ -429,7 +429,7 @@ html.scanning #root { visibility: hidden; }
 /* ---------- Paste as Secret ---------- */
 .quick-secret-btn { white-space: nowrap; }
 .quick-secret-value { display: flex; gap: 6px; align-items: center; }
-.quick-secret-value input { flex: 1; min-width: 0; }
+.quick-secret-value input, .quick-secret-value textarea { flex: 1; min-width: 0; }
 .quick-secret select { width: 100%; }
 @media (prefers-color-scheme: dark) {
   mark.hl-chip { background: rgba(90, 130, 220, 0.22); box-shadow: 0 0 0 1px rgba(120, 160, 240, 0.45); }
@@ -454,6 +454,7 @@ html.scanning #root { visibility: hidden; }
 .vault-actions { flex: 0 0 auto; }
 .vault-confirm { margin-top: 8px; border: 1px solid #f0d3a8; border-radius: 6px; justify-content: space-between; }
 .tag.on { background: var(--accent); color: #fff; }
+.tag.warn { background: #fdecc8; color: #7a4b00; }
 .vault-hidden-head { margin: 16px 0 6px; font-size: 13px; color: var(--muted); }
 .vault-manager-actions { margin-top: 12px; }
 

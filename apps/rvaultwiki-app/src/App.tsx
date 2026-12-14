@@ -1269,7 +1269,9 @@ export default function App() {
       setPreview(false);
       requestAnimationFrame(() => {
         if (!editor.current?.replaceRange(start, end, expected, placeholder)) {
-          toast("The text changed, so the page was left as it is. The secret is saved — insert its reference from the drawer.");
+          // The text moved on: still link the secret, at the end of the page.
+          editor.current?.insertReference(placeholder);
+          toast("The text changed, so the secret's reference was added at the end of the page instead.");
         }
       });
     },
@@ -1291,7 +1293,7 @@ export default function App() {
   const insert = useCallback(
     (text: string) => {
       setPreview(false);
-      requestAnimationFrame(() => editor.current?.insert(text));
+      requestAnimationFrame(() => editor.current?.insertReference(text));
     },
     [],
   );
@@ -1302,7 +1304,10 @@ export default function App() {
    */
   const startQuickSecret = useCallback(async () => {
     const d = draftRef.current;
-    if (!d) return;
+    if (!d) {
+      toast("Open a page first — a secret is always linked from a page.");
+      return;
+    }
     const body = d.body;
     const c = editor.current?.caret() ?? { text: "", start: body.length, end: body.length };
     let start = c.start;
@@ -1322,21 +1327,14 @@ export default function App() {
       end -= sel.length - sel.trimEnd().length;
       value = body.slice(start, end);
       if (/\s/.test(value)) {
-        // Several words or lines: ask the detector which part is the secret.
+        // Several words or lines: the whole selection stays the secret. The
+        // detector only suggests a label and username; it never narrows the value.
         try {
-          const s = await backend.suggestSecretFromSelection(value);
-          const lead = value.length - value.replace(/^[\r\n]+/, "").length;
-          const from = start + lead + s.value_start_utf16;
-          const to = start + lead + s.value_end_utf16;
-          if (from >= start && to <= end && to > from) {
-            start = from;
-            end = to;
-            value = body.slice(start, end);
-            if (s.label && s.label !== "Secret" && s.label !== "Password") label = s.label;
-            username = s.username ?? "";
-          }
+          const s = await backend.suggestSecretFromSelection(body.slice(start, end));
+          if (s.label && s.label !== "Secret" && s.label !== "Password") label = s.label;
+          username = s.username ?? "";
         } catch {
-          // Keep the whole selection.
+          // Keep the whole selection without suggestions.
         }
       }
     } else {
@@ -1372,7 +1370,9 @@ export default function App() {
       requestAnimationFrame(() => {
         const ed = editor.current;
         if (!ed?.replaceRange(req.start, req.end, req.expected, ref)) {
-          toast("The page changed, so the secret was saved without a chip — insert its reference from the Secrets drawer.");
+          // The text moved on: still link the secret, at the end of the page.
+          ed?.insertReference(ref);
+          toast("The page changed, so the secret's chip was added at the end of the page instead.");
         }
         void reloadBundle();
       });

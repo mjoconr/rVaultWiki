@@ -27,7 +27,6 @@ export interface NewSecretDraft {
   url: string;
   value: string;
   notes: string;
-  insertRef: boolean;
 }
 
 export const EMPTY_SECRET_DRAFT: NewSecretDraft = {
@@ -38,7 +37,6 @@ export const EMPTY_SECRET_DRAFT: NewSecretDraft = {
   url: "",
   value: "",
   notes: "",
-  insertRef: true,
 };
 
 /** How long a revealed value stays visible. */
@@ -393,6 +391,11 @@ export function SecretsDrawer(props: Props) {
                 <b>{s.label}</b>
               )}
               <span className="tag">{s.kind_label}</span>
+              {!chips[s.id] && (
+                <span className="tag warn" title="No reference to this secret in the note, so it is easy to lose track of">
+                  not in note
+                </span>
+              )}
             </div>
             {s.username && (
               <div className="secret-meta">
@@ -423,6 +426,11 @@ export function SecretsDrawer(props: Props) {
               <button onClick={() => void toggle(s)}>{revealed[s.id] !== undefined ? "Hide" : "Show"}</button>
               <button onClick={() => void copy(s)}>Copy</button>
               <button onClick={() => startEdit(s)}>Edit</button>
+              {!chips[s.id] && (
+                <button onClick={() => props.onInsert(`[[secret:${s.id}|${s.label}]]`)} title="Add a reference to this secret at the cursor (or the end of the note)">
+                  Insert link
+                </button>
+              )}
               <button className="danger" onClick={() => void remove(s)}>
                 Delete
               </button>
@@ -509,14 +517,13 @@ function SecretEditor(props: {
   });
   const f = s ? local : props.draft;
   const patch = (p: Partial<NewSecretDraft>) => (s ? setLocal((d) => ({ ...d, ...p })) : props.onDraft({ ...props.draft, ...p }));
-  const { label, kind, value, notes, username, url, insertRef } = f;
+  const { label, kind, value, notes, username, url } = f;
   const setLabel = (v: string) => patch({ label: v });
   const setKind = (v: SecretKind) => patch({ kind: v });
   const setValue = (v: string) => patch({ value: v });
   const setNotes = (v: string) => patch({ notes: v });
   const setUsername = (v: string) => patch({ username: v });
   const setUrl = (v: string) => patch({ url: v });
-  const setInsertRef = (v: boolean) => patch({ insertRef: v });
   const [changeValue, setChangeValue] = useState(!s);
   const [show, setShow] = useState(false);
   const [err, setErr] = useState("");
@@ -545,7 +552,8 @@ function SecretEditor(props: {
         props.onSaved(undefined, updated.label !== s.label ? { id: s.id, label: updated.label } : undefined);
       } else {
         const created = await backend.addSecret(props.pageId, label, kind, value, notes, username, url);
-        props.onSaved(insertRef ? `[[secret:${created.id}|${created.label}]]` : undefined);
+        // Always link it from the page, so a secret can't be left without a reference.
+        props.onSaved(`[[secret:${created.id}|${created.label}]]`);
       }
     } catch (e) {
       setErr(errorText(e));
@@ -614,11 +622,7 @@ function SecretEditor(props: {
           Notes (not secret)
           <input value={notes} onChange={(e) => setNotes(e.target.value)} />
         </label>
-        {!s && (
-          <label className="check">
-            <input type="checkbox" checked={insertRef} onChange={(e) => setInsertRef(e.target.checked)} /> Insert a reference into the page
-          </label>
-        )}
+        {!s && <p className="hint">A reference to this secret is added to the page at the cursor (or the end of the page).</p>}
         {err && <p className="error">{err}</p>}
         <div className="row end">
           <button type="button" onClick={props.onClose} title={s ? "Discard changes" : "Discard this draft"}>
@@ -637,7 +641,7 @@ type MoveTarget =
   | { kind: "candidate"; c: SecretCandidate; value: string }
   | { kind: "selection"; sel: EditorSelection; suggestion: SelectionSuggestion };
 
-type ReplaceMode = "value" | "all" | "keep";
+type ReplaceMode = "value" | "all";
 
 /** Inline "Move to Secrets" form, pre-filled from the text around the secret. */
 function MoveForm(props: {
@@ -756,9 +760,6 @@ function MoveForm(props: {
           <label className="check">
             <input type="radio" checked={mode === "all"} onChange={() => setMode("all")} /> Replace the whole selection
           </label>
-          <label className="check">
-            <input type="radio" checked={mode === "keep"} onChange={() => setMode("keep")} /> Just save it (leave the page unchanged)
-          </label>
         </fieldset>
       )}
       <p className="hint">
@@ -769,7 +770,7 @@ function MoveForm(props: {
       {err && <p className="error">{err}</p>}
       <div className="row wrap">
         <button className="primary" type="submit" disabled={saving || props.busy}>
-          {t.kind === "candidate" ? "Save & Replace in Note" : mode === "keep" ? "Save Secret" : "Save & Replace in Note"}
+          Save & Replace in Note
         </button>
         {t.kind === "candidate" && (
           <button type="button" onClick={() => props.onDismiss(t.c)} title="Mark as not a secret on this page">

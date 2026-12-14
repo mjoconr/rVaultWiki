@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
 import { syncIncompleteText, unreadableText } from "../lib/syncText";
-import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, VaultInfo } from "../types";
+import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UnlinkedSecret, VaultInfo } from "../types";
 import { Modal } from "./Modal";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
@@ -561,6 +561,7 @@ function Security(p: Props) {
         </>
       )}
       <Msg ok={ok} err={err} />
+      <UnlinkedSecrets />
     </div>
   );
 }
@@ -673,5 +674,36 @@ function About({ updater }: { updater: Updater }) {
       </div>
       {check && !check.busy && !updater.status?.available && <p className="muted">{check.text}</p>}
     </div>
+  );
+}
+
+
+/** Vault-wide check: secrets that no page links to (easy to lose track of). */
+function UnlinkedSecrets() {
+  const [list, setList] = useState<UnlinkedSecret[] | null>(null);
+  useEffect(() => {
+    backend.listUnlinkedSecrets().then(setList).catch(() => setList(null));
+  }, []);
+  if (!list) return null;
+  return (
+    <>
+      <h4>Secrets not linked in a page</h4>
+      {list.length === 0 ? (
+        <p className="hint">Every stored secret is linked from its page.</p>
+      ) : (
+        <>
+          <p className="hint">
+            These secrets are stored but no page text points to them. Open the page, then in its Secrets drawer press “Insert link”. A secret whose page was deleted on another device shows “page missing”.
+          </p>
+          <ul className="secret-list">
+            {list.map((u) => (
+              <li key={u.id}>
+                <b>{u.label}</b> <span className="muted small">{u.page_title ? `on “${u.page_title}”` : "page missing"}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </>
   );
 }

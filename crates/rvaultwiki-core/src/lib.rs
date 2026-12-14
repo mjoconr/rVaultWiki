@@ -25,7 +25,7 @@ pub mod wiki;
 
 pub use error::{Error, Result};
 pub use model::*;
-pub use vault::Vault;
+pub use vault::{UnlinkedSecret, Vault};
 
 /// Current time in milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {

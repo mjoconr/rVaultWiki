@@ -298,6 +298,18 @@ fn welcome_body(vault_name: &str) -> String {
     )
 }
 
+/// A stored secret that no page text links to (see [`Vault::unlinked_secrets`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnlinkedSecret {
+    pub id: Uuid,
+    pub page_id: Uuid,
+    pub label: String,
+    pub kind: SecretKind,
+    /// `None` when the page no longer exists.
+    pub page_title: Option<String>,
+    pub created_at: i64,
+}
+
 impl Vault {
     // ------------------------------------------------------------------ lifecycle
 
@@ -1189,6 +1201,32 @@ impl Vault {
             .collect();
         v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         v
+    }
+
+    /// Secrets that no page links to: either the page they belong to is gone
+    /// (for example it was deleted on another device) or its text has no
+    /// `[[secret:<id>|label]]` reference to them. Never includes values.
+    pub fn unlinked_secrets(&self) -> Vec<UnlinkedSecret> {
+        let mut out: Vec<UnlinkedSecret> = self
+            .secrets
+            .values()
+            .filter_map(|s| {
+                let page = self.pages.get(&s.page_id);
+                if page.is_some_and(|p| secrets::body_links_secret(&p.body_md, s.id)) {
+                    return None;
+                }
+                Some(UnlinkedSecret {
+                    id: s.id,
+                    page_id: s.page_id,
+                    label: s.label.clone(),
+                    kind: s.kind,
+                    page_title: page.map(|p| p.display_name.clone()),
+                    created_at: s.created_at,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        out
     }
 
     pub fn secret(&self, id: Uuid) -> Option<&PageSecret> {
@@ -2101,5 +2139,37 @@ impl Vault {
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))?)
+    }
+}
+
+#[cfg(test)]
+mod unlinked_tests {
+    use super::*;
+    use crate::crypto::KdfParams;
+
+    #[test]
+    fn secrets_without_a_page_are_listed_as_unlinked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create_with_kdf(
+            dir.path().join("u.vault"),
+            "u",
+            "correct horse battery",
+            KdfParams::insecure_for_tests(),
+        )
+        .unwrap();
+        let page = v.create_page("Alpha", "body").unwrap();
+        let s = v
+            .add_secret(page.id, "Phrase", SecretKind::Password, "x y z", "")
+            .unwrap();
+        // A secret whose page was deleted elsewhere (arrives later through sync).
+        let mut stray = PageSecret::new(Uuid::new_v4(), "Stray", SecretKind::Password, "q");
+        stray.created_at = s.created_at + 1;
+        v.secrets.insert(stray.id, stray.clone());
+        let list = v.unlinked_secrets();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, s.id);
+        assert_eq!(list[0].page_title.as_deref(), Some("Alpha"));
+        assert_eq!(list[1].id, stray.id);
+        assert_eq!(list[1].page_title, None);
     }
 }

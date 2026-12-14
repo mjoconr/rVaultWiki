@@ -1296,6 +1296,14 @@ async fn update_secret(
     })
 }
 
+/// Secrets that no page links to (no `[[secret:…]]` in the page, or the page is gone).
+#[tauri::command]
+async fn list_unlinked_secrets(
+    state: State<'_, AppState>,
+) -> CmdResult<Vec<rvaultwiki_core::UnlinkedSecret>> {
+    with_vault!(state, v => Ok(v.unlinked_secrets()))
+}
+
 #[tauri::command]
 async fn delete_secret(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let id = parse_id(&id)?;
@@ -2509,6 +2517,7 @@ pub fn run() {
             add_secret,
             update_secret,
             delete_secret,
+            list_unlinked_secrets,
             extract_secret,
             extract_all_secrets,
             copy_secret,

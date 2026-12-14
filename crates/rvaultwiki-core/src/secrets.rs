@@ -1331,6 +1331,17 @@ pub fn extract_from_page_with(
     Ok(secret)
 }
 
+/// Whether `body` holds a `[[secret:<id>|label]]` reference to secret `id`.
+pub fn body_links_secret(body: &str, id: Uuid) -> bool {
+    placeholder_re().find_iter(body).any(|m| {
+        m.as_str()
+            .strip_prefix("[[secret:")
+            .and_then(|r| r.split('|').next())
+            .and_then(|r| r.trim_end_matches("]]").parse::<Uuid>().ok())
+            == Some(id)
+    })
+}
+
 /// What the Secrets drawer pre-fills when the user moves a highlighted
 /// block of text to Secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1346,10 +1357,26 @@ pub struct SelectionSuggestion {
     pub value_end_utf16: usize,
 }
 
-/// Interpret selected text: use the detector when it recognises a secret,
-/// otherwise treat the last token of the last line (after any `key:`) as the
-/// value, with the preceding lines as context.
+/// Interpret selected text for "Move selection to Secret".
+///
+/// The secret is always the *whole* selection, trimmed only of leading and
+/// trailing whitespace: a multi-word passphrase or a block of lines is one
+/// value, never just its last word. The detector and the surrounding lines
+/// are used only to pre-fill the label, username, URL and kind. Offsets
+/// (UTF-16) are relative to `selection` as given.
 pub fn suggest_from_selection(selection: &str) -> SelectionSuggestion {
+    let mut s = suggest_parts(selection);
+    let lead = selection.len() - selection.trim_start().len();
+    let value = selection.trim();
+    s.value = value.to_string();
+    s.value_start_utf16 = utf16_len(&selection[..lead]);
+    s.value_end_utf16 = utf16_len(&selection[..lead + value.len()]);
+    s
+}
+
+/// Label, kind, username and URL hints for a selection (the `value` fields
+/// describe only the narrowed token and are overridden by the caller).
+fn suggest_parts(selection: &str) -> SelectionSuggestion {
     let text = selection.trim_matches(|c: char| c == '\n' || c == '\r');
     let build = |range: Range<usize>, kind: SecretKind, label: String| {
         let ctx = context_for(text, range.start);
@@ -2076,32 +2103,88 @@ mod tests {
         }
     }
 
+    fn utf16_slice(text: &str, from: usize, to: usize) -> String {
+        let u: Vec<u16> = text.encode_utf16().collect();
+        String::from_utf16(&u[from..to]).unwrap()
+    }
+
     #[test]
     fn selection_suggestions() {
-        let s = suggest_from_selection(
-            "Example Billing\nbilling@example.com\npassword: fake-pass-1234",
-        );
-        assert_eq!(s.value, "fake-pass-1234");
+        // The whole selection is the value; the lines above only pre-fill the hints.
+        let sel = "Example Billing\nbilling@example.com\npassword: fake-pass-1234";
+        let s = suggest_from_selection(sel);
+        assert_eq!(s.value, sel);
         assert_eq!(s.label, "Example Billing");
         assert_eq!(s.username.as_deref(), Some("billing@example.com"));
-        let sel = "Example Billing\nbilling@example.com\npassword: fake-pass-1234";
-        let u: Vec<u16> = sel.encode_utf16().collect();
         assert_eq!(
-            String::from_utf16(&u[s.value_start_utf16..s.value_end_utf16]).unwrap(),
-            "fake-pass-1234"
+            utf16_slice(sel, s.value_start_utf16, s.value_end_utf16),
+            s.value
         );
-        // Not recognised by the detector: last token of the last line.
         let s = suggest_from_selection("Example Wifi\nguest-net  Xk9-example-77");
-        assert_eq!(s.value, "Xk9-example-77");
+        assert_eq!(s.value, "Example Wifi\nguest-net  Xk9-example-77");
         assert_eq!(s.label, "Example Wifi");
-        // `key: value`
+        // `key: value` keeps its label; the value is still the whole selection.
         let s = suggest_from_selection("pin: 4821");
-        assert_eq!(s.value, "4821");
+        assert_eq!(s.value, "pin: 4821");
         assert_eq!(s.label, "pin");
-        // A single token.
-        let s = suggest_from_selection("  example-token-xyz \n");
+        // A single token, surrounded by whitespace.
+        let sel = "  example-token-xyz \n";
+        let s = suggest_from_selection(sel);
         assert_eq!(s.value, "example-token-xyz");
         assert_eq!(s.label, "Secret");
         assert_eq!(s.kind, SecretKind::Password);
+        assert_eq!((s.value_start_utf16, s.value_end_utf16), (2, 19));
+        assert_eq!(utf16_slice(sel, 2, 19), "example-token-xyz");
+    }
+
+    const PHRASE: &str =
+        "apple river candle frost meadow piano tiger velvet orbit lantern summit willow";
+
+    /// A multi-word passphrase is one secret: no word is left behind.
+    #[test]
+    fn selection_keeps_every_word_of_a_passphrase() {
+        let s = suggest_from_selection(PHRASE);
+        assert_eq!(s.value, PHRASE);
+        assert_eq!(s.value_start_utf16, 0);
+        assert_eq!(s.value_end_utf16, PHRASE.encode_utf16().count());
+        assert_eq!(s.label, "Secret");
+        assert_eq!(s.username, None);
+        assert_eq!(s.url, None);
+        assert_eq!(s.kind, SecretKind::Password);
+    }
+
+    #[test]
+    fn selection_trims_only_outer_whitespace() {
+        // Leading blank lines, indentation and trailing spaces are not part of the value.
+        let sel = format!("\n\r\n   {PHRASE}  \t\n");
+        let s = suggest_from_selection(&sel);
+        assert_eq!(s.value, PHRASE);
+        assert_eq!(
+            utf16_slice(&sel, s.value_start_utf16, s.value_end_utf16),
+            PHRASE
+        );
+        // Internal spaces and line breaks survive, and offsets count UTF-16 units.
+        let sel = "\n  ünï cödé 🔒 one two\nthree four  five\n";
+        let s = suggest_from_selection(sel);
+        assert_eq!(s.value, "ünï cödé 🔒 one two\nthree four  five");
+        assert_eq!(
+            utf16_slice(sel, s.value_start_utf16, s.value_end_utf16),
+            s.value
+        );
+    }
+
+    #[test]
+    fn selection_phrase_with_context_label() {
+        // A heading and a login above a phrase still pre-fill hints, never shrink the value.
+        let sel = format!("Example Wallet\nuser: jdoe\nrecovery: {PHRASE}");
+        let s = suggest_from_selection(&sel);
+        assert_eq!(s.value, sel);
+        assert_eq!(
+            (s.value_start_utf16, s.value_end_utf16),
+            (0, sel.encode_utf16().count())
+        );
+        // A phrase on two lines is one value too.
+        let two = "apple river candle frost meadow piano\ntiger velvet orbit lantern summit willow";
+        assert_eq!(suggest_from_selection(two).value, two);
     }
 }

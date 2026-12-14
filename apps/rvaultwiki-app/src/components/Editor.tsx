@@ -14,6 +14,12 @@ export interface EditorSelection {
 export interface EditorHandle {
   /** Insert text at the cursor (replacing the selection), keeping undo. */
   insert: (text: string) => void;
+  /**
+   * Insert a `[[secret:…]]` reference (or attachment link) at the caret; when the
+   * editor has had no caret yet (never focused, or just re-opened from Preview) the
+   * text goes at the end of the page, so a reference is never lost.
+   */
+  insertReference: (text: string) => void;
   /** Currently selected text. */
   selection: () => string;
   focus: () => void;
@@ -442,8 +448,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
   };
 
+  const hadCaret = useRef(false);
+
   useImperativeHandle(ref, () => ({
     insert,
+    insertReference: (text: string) => {
+      const el = ta.current;
+      if (!el) return;
+      let t = text;
+      if (!hadCaret.current) {
+        const end = el.value.length;
+        el.setSelectionRange(end, end);
+        if (end > 0 && !el.value.endsWith("\n")) t = "\n" + text;
+      }
+      insert(t);
+    },
     selection: () => {
       const el = ta.current;
       if (!el) return "";
@@ -905,6 +924,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         onCut={onCut}
         onDragStart={onDragStart}
         onSelect={onSelect}
+        onFocus={() => {
+          hadCaret.current = true;
+        }}
         onScroll={syncScroll}
         onKeyDown={onKeyDown}
         onPaste={onPaste}

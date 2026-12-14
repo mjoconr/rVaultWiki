@@ -146,6 +146,17 @@ export interface SecretMeta {
   value?: string;
 }
 
+/** A stored secret that no page text links to (never includes the value). */
+export interface UnlinkedSecret {
+  id: Uuid;
+  page_id: Uuid;
+  label: string;
+  kind: SecretKind;
+  /** null when the page no longer exists. */
+  page_title: string | null;
+  created_at: number;
+}
+
 /** Pre-fill for "Move Selection to Secret…". */
 export interface SelectionSuggestion {
   label: string;
