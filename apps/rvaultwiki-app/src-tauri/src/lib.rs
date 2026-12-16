@@ -2445,7 +2445,6 @@ fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::M
     Menu::with_items(h, &[&app, &edit, &window])
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Linux: WebKitGTK has spell checking disabled by default and neither Tauri nor
 /// wry turns it on, so misspelled words are never marked and the right-click menu
 /// offers no suggestions. Turn it on for the languages the enchant dictionaries
@@ -2522,6 +2521,7 @@ fn enchant_dictionaries() -> Vec<String> {
     out
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
