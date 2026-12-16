@@ -916,9 +916,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         ref={ta}
         className="editor-input"
         value={view.text}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
+        spellCheck={true}
+        autoCapitalize="sentences"
+        autoCorrect="on"
         onChange={(e) => commitView(e.target.value, e.target.selectionEnd)}
         onCopy={onCopy}
         onCut={onCut}

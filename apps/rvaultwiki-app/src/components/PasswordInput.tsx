@@ -25,7 +25,16 @@ export const PasswordInput = forwardRef<HTMLInputElement, Props>(function Passwo
   }, [resetKey]);
   return (
     <div className="pw-toggle-row">
-      <input {...rest} ref={ref} className={className} type={show ? "text" : "password"} />
+      {/* Shown as plain text, a password must still never be spell-checked or autocorrected. */}
+      <input
+        spellCheck={false}
+        autoCorrect="off"
+        autoCapitalize="off"
+        {...rest}
+        ref={ref}
+        className={className}
+        type={show ? "text" : "password"}
+      />
       <button
         type="button"
         className="pw-toggle"

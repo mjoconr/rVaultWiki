@@ -132,8 +132,17 @@ button.subtle.active { background: var(--accent-soft); }
   white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; letter-spacing: 0;
 }
 .editor-backdrop { overflow: hidden; color: var(--text); pointer-events: none; border-right: var(--sbw, 0px) solid transparent; }
-.editor-input { background: transparent; color: transparent; resize: none; overflow: auto; outline: none !important; caret-color: var(--text); }
-.editor-input::placeholder { color: var(--muted); }
+/* The text itself is drawn by the backdrop layer, so the textarea's glyphs are
+   invisible. Hide them with -webkit-text-fill-color rather than color: transparent:
+   the colour still paints text decorations, so spell-check underlines show. */
+.editor-input {
+  background: transparent; color: var(--text); -webkit-text-fill-color: transparent;
+  resize: none; overflow: auto; outline: none !important; caret-color: var(--text);
+}
+.editor-input::selection { -webkit-text-fill-color: transparent; }
+.editor-input::placeholder { color: var(--muted); -webkit-text-fill-color: var(--muted); }
+/* Make the misspelling marks clearly visible where the engine allows styling them. */
+.editor-input::spelling-error { text-decoration: underline wavy #d93025; }
 .editor-backdrop mark { color: inherit; border-radius: 2px; }
 /* links read as links right inside the page: blue + underlined */
 mark.hl-link, mark.hl-url { background: transparent; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }

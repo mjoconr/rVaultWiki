@@ -602,7 +602,16 @@ function SecretEditor(props: {
             {kind === "PrivateKey" || kind === "ConnectionString" ? (
               <textarea className={`mono ${show ? "" : "masked"}`} rows={5} value={value} onChange={(e) => setValue(e.target.value)} spellCheck={false} />
             ) : (
-              <input className="mono" type={show ? "text" : "password"} value={value} onChange={(e) => setValue(e.target.value)} autoComplete="off" />
+              <input
+                className="mono"
+                type={show ? "text" : "password"}
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                autoComplete="off"
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+              />
             )}
             <span className="row">
               <button type="button" onClick={() => setShow(!show)}>
@@ -741,7 +750,16 @@ function MoveForm(props: {
         {multiline ? (
           <textarea className={`mono ${show ? "" : "masked"}`} rows={4} value={value} onChange={(e) => setValue(e.target.value)} spellCheck={false} />
         ) : (
-          <input className="mono" type={show ? "text" : "password"} value={value} onChange={(e) => setValue(e.target.value)} autoComplete="off" />
+          <input
+            className="mono"
+            type={show ? "text" : "password"}
+            value={value}
+            onChange={(e) => setValue(e.target.value)}
+            autoComplete="off"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+          />
         )}
       </label>
       <div className="row">

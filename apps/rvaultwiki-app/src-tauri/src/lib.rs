@@ -2446,6 +2446,82 @@ fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::M
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Linux: WebKitGTK has spell checking disabled by default and neither Tauri nor
+/// wry turns it on, so misspelled words are never marked and the right-click menu
+/// offers no suggestions. Turn it on for the languages the enchant dictionaries
+/// can check (the user's locale first), so the editor's `spellcheck="true"` works.
+#[cfg(target_os = "linux")]
+fn enable_spell_checking(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    use webkit2gtk::{WebContextExt, WebViewExt};
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let _ = window.with_webview(|webview| {
+        let Some(context) = webview.inner().context() else {
+            return;
+        };
+        let available: Vec<String> = enchant_dictionaries();
+        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .map(|v| v.split(['.', '@']).next().unwrap_or("").replace('-', "_"))
+            .find(|v| !v.is_empty() && v != "C" && v != "POSIX");
+        let mut languages: Vec<String> = Vec::new();
+        if let Some(loc) = &locale {
+            // Prefer the locale's own dictionary, else any dictionary for its language.
+            if available.contains(loc) {
+                languages.push(loc.clone());
+            } else if let Some(lang) = loc.split('_').next() {
+                languages.extend(
+                    available
+                        .iter()
+                        .filter(|d| d.split('_').next() == Some(lang))
+                        .cloned(),
+                );
+            }
+        }
+        if languages.is_empty() {
+            languages = available;
+        }
+        if languages.is_empty() {
+            // No dictionary found: still enable, with the locale (or en_US) as a hint.
+            languages.push(locale.unwrap_or_else(|| "en_US".to_string()));
+        }
+        let refs: Vec<&str> = languages.iter().map(String::as_str).collect();
+        context.set_spell_checking_languages(&refs);
+        context.set_spell_checking_enabled(true);
+    });
+}
+
+/// Dictionary names (`en_AU`, `de_DE`, …) installed for enchant, which WebKitGTK uses.
+#[cfg(target_os = "linux")]
+fn enchant_dictionaries() -> Vec<String> {
+    let mut dirs: Vec<std::path::PathBuf> = vec![
+        "/usr/share/hunspell".into(),
+        "/usr/share/myspell/dicts".into(),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::Path::new(&home).join(".local/share/hunspell"));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(dict) = name.strip_suffix(".dic") {
+                if !out.iter().any(|d| d == dict) {
+                    out.push(dict.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
@@ -2470,6 +2546,8 @@ pub fn run() {
         .setup(|app| {
             let _ = app.state::<AppState>().app.set(app.handle().clone());
             spawn_auto_lock(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            enable_spell_checking(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

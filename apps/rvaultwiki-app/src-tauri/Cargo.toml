@@ -67,6 +67,9 @@ keyring = { version = "3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+# WebKitGTK leaves spell checking off unless the app turns it on
+# (see enable_spell_checking in src/lib.rs). Same version Tauri uses.
+webkit2gtk = { version = "3.1", features = ["v2_40"] }
 
 [dev-dependencies]
 tempfile.workspace = true
