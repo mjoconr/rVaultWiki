@@ -76,6 +76,15 @@ table.counts td:last-child { text-align: right; font-variant-numeric: tabular-nu
 /* app shell */
 .app { height: 100%; display: flex; flex-direction: column; overflow: hidden; }
 .toolbar { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: var(--panel); border-bottom: 1px solid var(--border); }
+/* Chrome (tab labels, toolbar buttons and labels) is not text to select: dragging
+   across it should not highlight it. Text fields keep normal selection. */
+.toolbar, .tabbar-bg, .tabbar, .tab {
+  -webkit-user-select: none; user-select: none;
+}
+.tabbar-bg, .tabbar, .tab { -webkit-touch-callout: none; }
+.toolbar input, .toolbar textarea, .toolbar select {
+  -webkit-user-select: text; user-select: text;
+}
 .icon-btn { padding: 4px 8px; min-width: 32px; border-color: transparent; background: transparent; }
 .badge-host { position: relative; }
 .badge { position: absolute; top: -3px; right: -3px; background: var(--accent); color: #fff; border-radius: 9px; font-size: 10px; padding: 0 5px; line-height: 16px; }
