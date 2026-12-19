@@ -20,7 +20,13 @@
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 html, body, #root { height: 100%; margin: 0; }
-body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; overflow: hidden; }
+/* The app shell never scrolls as a whole: only inner panes (editor, lists, dialogs) do.
+   Pinning html/body/#root stops iOS WKWebView from scrolling or rubber-banding the
+   whole page (e.g. to reveal a focused field above the keyboard), which would drag
+   the toolbar and tab strip out of place. */
+html, body { overflow: hidden; overscroll-behavior: none; }
+body { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; position: fixed; inset: 0; width: 100%; }
+#root { overflow: hidden; }
 button {
   font: inherit; padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--radius);
   background: var(--panel); color: var(--text); cursor: pointer; white-space: nowrap;
@@ -68,8 +74,8 @@ table.counts td { padding: 3px 6px; border-bottom: 1px solid #eef0f3; white-spac
 table.counts td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* app shell */
-.app { height: 100%; display: flex; flex-direction: column; }
-.toolbar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: var(--panel); border-bottom: 1px solid var(--border); }
+.app { height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.toolbar { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: var(--panel); border-bottom: 1px solid var(--border); }
 .icon-btn { padding: 4px 8px; min-width: 32px; border-color: transparent; background: transparent; }
 .badge-host { position: relative; }
 .badge { position: absolute; top: -3px; right: -3px; background: var(--accent); color: #fff; border-radius: 9px; font-size: 10px; padding: 0 5px; line-height: 16px; }
@@ -88,7 +94,16 @@ table.counts td:last-child { text-align: right; font-variant-numeric: tabular-nu
    transparent and not a stacking context, so a stale/unpainted macOS WKWebView
    scroll layer cannot cover this background with black. */
 .tabbar-bg { flex: none; background-color: #eceff3; border-bottom: 1px solid var(--border); }
-.tabbar { display: flex; gap: 2px; padding: 4px 8px 0; background: transparent; overflow-x: auto; }
+/* overflow-y: hidden: with only overflow-x: auto, overflow-y computes to auto, so the
+   strip also scrolled vertically. The active tab's margin-bottom: -1px makes it 1px
+   taller than the strip, and on iOS a vertical touch drag (or the vertical part of a
+   diagonal swipe) then moved the tabs down and sideways inside the strip, leaving a
+   band of strip background above them. touch-action: pan-x keeps vertical drags from
+   panning the strip at all; horizontal tab scrolling still works. */
+.tabbar {
+  display: flex; gap: 2px; padding: 4px 8px 0; background: transparent;
+  overflow-x: auto; overflow-y: hidden; overflow-y: clip; overscroll-behavior: none; touch-action: pan-x pinch-zoom;
+}
 /* Inactive tabs paint their own strip-coloured background (was transparent). */
 .tab { display: flex; align-items: center; gap: 4px; max-width: 220px; padding: 5px 6px 5px 12px; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); background: #eceff3; box-shadow: 0 -4px 0 #eceff3, -2px 0 0 #eceff3, 2px 0 0 #eceff3; }
 .tab.active { background: var(--panel); border-color: var(--border); color: var(--text); margin-bottom: -1px; }
