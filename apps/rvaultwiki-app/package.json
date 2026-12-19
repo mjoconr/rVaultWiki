@@ -15,17 +15,17 @@
     "@tauri-apps/plugin-barcode-scanner": "^2.5.3",
     "@tauri-apps/plugin-dialog": "^2",
     "dompurify": "^3.2.0",
-    "marked": "^15.0.0",
+    "marked": "^18.4.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
-    "@types/node": "^22.20.7",
-    "@types/react": "^19.0.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.3.4",
-    "typescript": "~5.7.2",
-    "vite": "^6.0.0"
+    "@vitejs/plugin-react": "^6.3.1",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.4"
   }
 }
