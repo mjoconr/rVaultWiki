@@ -163,7 +163,10 @@ button.subtle.active { background: var(--accent-soft); }
   background: transparent; color: var(--text); -webkit-text-fill-color: transparent;
   resize: none; overflow: auto; outline: none !important; caret-color: var(--text);
 }
-.editor-input::selection { -webkit-text-fill-color: transparent; }
+/* No .editor-input::selection rule here: in WebKit (macOS/iOS WKWebView) any
+   ::selection style on this textarea stops the selection highlight from being
+   painted, so selected text looked unselected. The default selection keeps the
+   glyphs invisible and shows the normal highlight, as before v1.0.1. */
 .editor-input::placeholder { color: var(--muted); -webkit-text-fill-color: var(--muted); }
 /* Make the misspelling marks clearly visible where the engine allows styling them. */
 .editor-input::spelling-error { text-decoration: underline wavy #d93025; }
