@@ -1,6 +1,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AttachmentInfo, LinkSpan, SecretCandidate, SecretView } from "../types";
 import { cleanSecretLabel, htmlToMarkdown } from "../lib/markdown";
+import { createSmartPunctuationGuard } from "../lib/smartPunctuation";
 import { hasMod, modKey } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
@@ -381,6 +382,8 @@ function segments(view: FoldedView, links: LinkSpan[], candidates: [number, numb
  */
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref) {
   const ta = useRef<HTMLTextAreaElement>(null);
+  // Straight quotes and "--" stay as typed: undo the OS smart quotes / smart dashes.
+  const smartPunctuation = useRef(createSmartPunctuationGuard()).current;
   const back = useRef<HTMLDivElement>(null);
   const htmlPasteNext = useRef(false);
   const downAt = useRef<{ x: number; y: number } | null>(null);
@@ -441,7 +444,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (!el) return;
     el.focus();
     // execCommand keeps the browser's undo stack; fall back to manual splice.
-    if (!document.execCommand("insertText", false, text)) {
+    if (!smartPunctuation.withoutGuard(() => document.execCommand("insertText", false, text))) {
       const { selectionStart: s, selectionEnd: e, value } = el;
       const next = value.slice(0, s) + text + value.slice(e);
       commitView(next, s + text.length);
@@ -496,7 +499,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (!el) return;
       el.focus();
       el.select();
-      if (!document.execCommand("insertText", false, text)) props.onChange(text);
+      if (!smartPunctuation.withoutGuard(() => document.execCommand("insertText", false, text))) props.onChange(text);
       el.setSelectionRange(0, 0);
       el.scrollTop = 0;
     },
@@ -616,6 +619,15 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     ro.observe(t);
     return () => ro.disconnect();
   }, [syncGutter]);
+
+  // Native listener: it must see the real InputEvent (inputType, target ranges)
+  // before the text changes, and run before React's own handlers.
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    el.addEventListener("beforeinput", smartPunctuation.onBeforeInput);
+    return () => el.removeEventListener("beforeinput", smartPunctuation.onBeforeInput);
+  }, [smartPunctuation]);
 
   const syncScroll = () => {
     if (ta.current && back.current) {
