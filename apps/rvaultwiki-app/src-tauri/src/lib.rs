@@ -2627,6 +2627,13 @@ fn enchant_dictionaries() -> Vec<String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
+    // Single instance (desktop): must be the first plugin registered. Starting
+    // the app again while it runs hidden in the tray brings the existing window
+    // back instead of opening a second copy.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_main_window(app);
+    }));
     #[cfg(desktop)]
     let builder = builder.menu(app_menu).on_menu_event(|app, event| {
         if event.id().as_ref() == QUIT_ID {

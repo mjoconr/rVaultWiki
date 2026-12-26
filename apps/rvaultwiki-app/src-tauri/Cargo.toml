@@ -40,6 +40,7 @@ qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
 
 # Mobile-only: Face ID / passcode prompts (tauri-plugin-biometric) and the
 # camera QR scanner for "Scan Setup QR". Registered in `run()` under #[cfg(mobile)].
