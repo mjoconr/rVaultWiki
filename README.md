@@ -54,10 +54,12 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
   those — the master password, which then lasts for a configurable window (30 min by default).
   Enforced in Rust, so the web view can't skip it.
   Other features: password change, encrypted backups and a signed auto-updater.
-- **Runs in the tray:** on Windows, Linux and macOS, closing the window only hides it and rVaultWiki keeps running
-  (with its tray / menu-bar icon). Open it again from that icon (left-click, or **Show rVaultWiki** in its menu) or,
-  on macOS, from the Dock icon. To quit fully, use **File → Exit** (Windows / Linux), **Quit rVaultWiki** / ⌘Q
-  (macOS), or **Quit rVaultWiki** in the icon's menu. On Linux the tray icon needs `libayatana-appindicator3-1`.
+- **Keeps running when the window is closed:** on Windows, Linux and macOS, closing the window only hides it and
+  rVaultWiki keeps running. On Windows and Linux it stays in the system tray: open it again from the tray icon
+  (left-click, or **Show rVaultWiki** in its menu). On macOS it stays in the Dock (no menu-bar icon): click the Dock
+  icon to open it again. Opening rVaultWiki again also brings back the running window. To quit fully, use
+  **File → Exit** (Windows / Linux), **Quit rVaultWiki** / ⌘Q (macOS), or **Quit rVaultWiki** in the tray icon's
+  menu. On Linux the tray icon needs `libayatana-appindicator3-1`.
 
 ## Repository layout
 

@@ -2443,13 +2443,13 @@ fn tidy_text(text: String) -> String {
     rvaultwiki_core::tidy::tidy(&text)
 }
 
-/// Menu item ids for quitting and for the tray menu.
+/// Menu item id for quitting (app menu, File menu and tray menu).
 #[cfg(desktop)]
 const QUIT_ID: &str = "quit";
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "macos")))]
 const TRAY_SHOW_ID: &str = "tray-show";
 
-/// Bring the main window back (it may be hidden in the tray or minimised).
+/// Bring the main window back (it may be hidden in the tray / Dock or minimised).
 #[cfg(desktop)]
 fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
@@ -2459,10 +2459,11 @@ fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// System tray (Windows / Linux) or menu-bar (macOS) icon. Left-click shows the
+/// System tray icon (Windows / Linux; macOS keeps the app in the Dock instead and
+/// has no menu-bar icon). Left-click shows the
 /// window where the platform reports clicks; the right-click menu always works
 /// (on Linux the tray usually only offers the menu).
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "macos")))]
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -2628,7 +2629,7 @@ fn enchant_dictionaries() -> Vec<String> {
 pub fn run() {
     let builder = tauri::Builder::default();
     // Single instance (desktop): must be the first plugin registered. Starting
-    // the app again while it runs hidden in the tray brings the existing window
+    // the app again while it runs hidden in the tray / Dock brings the existing window
     // back instead of opening a second copy.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -2662,13 +2663,13 @@ pub fn run() {
             spawn_auto_lock(app.handle().clone());
             #[cfg(target_os = "linux")]
             enable_spell_checking(app.handle());
-            #[cfg(desktop)]
+            #[cfg(all(desktop, not(target_os = "macos")))]
             setup_tray(app.handle())?;
             Ok(())
         })
         // Closing the main window only hides it; the app keeps running in the
-        // tray / menu bar. Only File → Exit, Quit (⌘Q) or the tray menu's Quit
-        // ends it.
+        // tray (Windows / Linux) or the Dock (macOS). Only File → Exit, Quit (⌘Q)
+        // or the tray menu's Quit ends it.
         .on_window_event(|window, event| {
             #[cfg(desktop)]
             if window.label() == "main" {
