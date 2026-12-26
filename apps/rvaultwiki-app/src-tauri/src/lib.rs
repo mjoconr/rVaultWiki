@@ -2443,11 +2443,66 @@ fn tidy_text(text: String) -> String {
     rvaultwiki_core::tidy::tidy(&text)
 }
 
+/// Menu item ids for quitting and for the tray menu.
+#[cfg(desktop)]
+const QUIT_ID: &str = "quit";
+#[cfg(desktop)]
+const TRAY_SHOW_ID: &str = "tray-show";
+
+/// Bring the main window back (it may be hidden in the tray or minimised).
+#[cfg(desktop)]
+fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// System tray (Windows / Linux) or menu-bar (macOS) icon. Left-click shows the
+/// window where the platform reports clicks; the right-click menu always works
+/// (on Linux the tray usually only offers the menu).
+#[cfg(desktop)]
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let show = MenuItem::with_id(app, TRAY_SHOW_ID, "Show rVaultWiki", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, QUIT_ID, "Quit rVaultWiki", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .tooltip("rVaultWiki")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            TRAY_SHOW_ID => show_main_window(app),
+            QUIT_ID => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    // The tray icon stays alive for the life of the app (it is reference-counted
+    // and removed when its last handle is dropped).
+    let tray = tray.build(app)?;
+    app.manage(tray);
+    Ok(())
+}
+
 /// macOS menu bar without the default "Close Window" item, so ⌘W is free for
 /// the app to close the current wiki tab instead of the window.
 #[cfg(target_os = "macos")]
 fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
-    use tauri::menu::{Menu, PredefinedMenuItem as P, Submenu};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem as P, Submenu};
     let app = Submenu::with_items(
         h,
         "rVaultWiki",
@@ -2459,7 +2514,10 @@ fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::M
             &P::hide_others(h, None)?,
             &P::show_all(h, None)?,
             &P::separator(h)?,
-            &P::quit(h, None)?,
+            // A custom item that calls `exit(0)` instead of the predefined Quit
+            // (native terminate), so ⌘Q is guaranteed to end the app even though
+            // closing the window only hides it.
+            &MenuItem::with_id(h, QUIT_ID, "Quit rVaultWiki", true, Some("Cmd+Q"))?,
         ],
     )?;
     let edit = Submenu::with_items(
@@ -2478,6 +2536,16 @@ fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::M
     )?;
     let window = Submenu::with_items(h, "Window", true, &[&P::minimize(h, None)?])?;
     Menu::with_items(h, &[&app, &edit, &window])
+}
+
+/// Windows / Linux: a small menu bar whose File → Exit really quits the app
+/// (closing the window only hides it to the tray).
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{Menu, MenuItem, Submenu};
+    let exit = MenuItem::with_id(h, QUIT_ID, "E&xit", true, Some("CmdOrCtrl+Q"))?;
+    let file = Submenu::with_items(h, "&File", true, &[&exit])?;
+    Menu::with_items(h, &[&file])
 }
 
 /// Linux: WebKitGTK has spell checking disabled by default and neither Tauri nor
@@ -2559,8 +2627,12 @@ fn enchant_dictionaries() -> Vec<String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
-    #[cfg(target_os = "macos")]
-    let builder = builder.menu(app_menu);
+    #[cfg(desktop)]
+    let builder = builder.menu(app_menu).on_menu_event(|app, event| {
+        if event.id().as_ref() == QUIT_ID {
+            app.exit(0);
+        }
+    });
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -2576,14 +2648,30 @@ pub fn run() {
     // Camera QR scanner for the "Scan Setup QR" pairing flow on iPhone.
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
-    builder
+    let app = builder
         .manage(AppState::default())
         .setup(|app| {
             let _ = app.state::<AppState>().app.set(app.handle().clone());
             spawn_auto_lock(app.handle().clone());
             #[cfg(target_os = "linux")]
             enable_spell_checking(app.handle());
+            #[cfg(desktop)]
+            setup_tray(app.handle())?;
             Ok(())
+        })
+        // Closing the main window only hides it; the app keeps running in the
+        // tray / menu bar. Only File → Exit, Quit (⌘Q) or the tray menu's Quit
+        // ends it.
+        .on_window_event(|window, event| {
+            #[cfg(desktop)]
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            #[cfg(mobile)]
+            let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
             list_vaults,
@@ -2675,8 +2763,21 @@ pub fn run() {
             updater::check_for_update,
             updater::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running rVaultWiki");
+        .build(tauri::generate_context!())
+        .expect("error while building rVaultWiki");
+    app.run(|_app, _event| {
+        // macOS: clicking the Dock icon brings the hidden window back.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = _event
+        {
+            if !has_visible_windows {
+                show_main_window(_app);
+            }
+        }
+    });
 }
 
 #[cfg(test)]

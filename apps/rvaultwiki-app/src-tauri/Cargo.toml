@@ -37,6 +37,7 @@ qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 # Desktop-only: signed auto-update + relaunch. Not compiled for iOS/Android
 # (those ship through TestFlight / the App Store).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 
