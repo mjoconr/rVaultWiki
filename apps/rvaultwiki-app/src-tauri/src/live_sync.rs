@@ -94,7 +94,7 @@ pub enum EventAction {
 /// `ready` (sent on every (re)connect) catches up on anything missed while
 /// offline; `update` is the live push. Both are just "is the server ahead?".
 pub fn event_action(ev: &SyncEvent, local_last_seq: i64) -> EventAction {
-    if needs_pull(ev.seq(), local_last_seq) {
+    if ev.seq().is_some_and(|seq| needs_pull(seq, local_last_seq)) {
         EventAction::Sync
     } else {
         EventAction::Ignore
@@ -117,6 +117,8 @@ pub fn open_action(e: &EventsError) -> OpenAction {
     match e {
         EventsError::Unsupported => OpenAction::GiveUp,
         EventsError::Unauthorized => OpenAction::Park,
+        // Handled before this is called (member copy deleted if applicable).
+        EventsError::AccessEnded(_) => OpenAction::Park,
         EventsError::Other(_) => OpenAction::Retry,
     }
 }
@@ -246,9 +248,15 @@ async fn quiet_sync(app: &AppHandle, server_seq: i64) -> Quiet {
     let Ok(client) = SyncClient::from_config(&cfg) else {
         return Quiet::Done;
     };
+    let vault_id = v.vault_id().to_string();
     let report = match sync::sync_vault(v, &client).await {
         Ok(r) => r,
-        Err(_) => return Quiet::Done, // quiet: offline / busy server; the next trigger retries
+        Err(e) => {
+            drop(guard);
+            // 403 token_revoked / 410 vault_wiped on a member vault: delete it.
+            crate::shared::handle_sync_error(app, &vault_id, &e).await;
+            return Quiet::Done; // otherwise quiet: offline / busy server; the next trigger retries
+        }
     };
     drop(guard);
     if let Some(update) = RemoteUpdate::from_report(&report) {
@@ -278,6 +286,10 @@ async fn watch(app: AppHandle, wake: Arc<Notify>, vault_id: String, cfg: SyncCon
     let mut attempt = 0usize;
     loop {
         match client.open_events(&vault_id, IDLE_TIMEOUT).await {
+            Err(EventsError::AccessEnded(end)) => {
+                crate::shared::handle_access_end(&app, &vault_id, end).await;
+                return;
+            }
             Err(e) => match open_action(&e) {
                 // Older server (rVaultSync v0.1.0): no live push. Quietly give
                 // up for this session; foreground / periodic / manual sync
@@ -296,6 +308,13 @@ async fn watch(app: AppHandle, wake: Arc<Notify>, vault_id: String, cfg: SyncCon
                 // Any `Ok(None)` (server closed) or `Err` (idle / network) ends
                 // the loop and falls through to the backoff + reconnect below.
                 while let Ok(Some(ev)) = stream.next_event().await {
+                    if let Some(end) = rvaultwiki_core::membership::access_end_from_event(&ev) {
+                        crate::shared::handle_access_end(&app, &vault_id, end).await;
+                        return;
+                    }
+                    let Some(ev_seq) = ev.seq() else {
+                        continue;
+                    };
                     if matches!(ev, SyncEvent::Ready { .. }) {
                         attempt = 0;
                     }
@@ -306,7 +325,7 @@ async fn watch(app: AppHandle, wake: Arc<Notify>, vault_id: String, cfg: SyncCon
                         continue;
                     }
                     for _ in 0..SKIPPED_RETRIES {
-                        match quiet_sync(&app, ev.seq()).await {
+                        match quiet_sync(&app, ev_seq).await {
                             Quiet::Done => break,
                             Quiet::Locked => return,
                             Quiet::Skipped => tokio::time::sleep(SKIPPED_RETRY_DELAY).await,

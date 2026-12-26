@@ -70,6 +70,80 @@ pub struct ErrorResponse {
     pub latest_seq: Option<i64>,
 }
 
+/// `POST /v1/vaults/{id}/invites` response. `code` is shown once.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MemberInvite {
+    pub invite_id: String,
+    pub vault_id: String,
+    pub code: String,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl std::fmt::Debug for MemberInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberInvite")
+            .field("invite_id", &self.invite_id)
+            .field("vault_id", &self.vault_id)
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Member-invite metadata from `GET /v1/vaults/{id}/invites`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberInviteMeta {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub redeemed_at: Option<i64>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+/// Token metadata from `GET /v1/vaults/{id}/tokens`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberTokenMeta {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+/// Like [`check`], with a clearer message when this token is not the owner.
+async fn owner_response(resp: reqwest::Response) -> Result<reqwest::Response> {
+    let status = resp.status().as_u16();
+    if status == 403 {
+        let body = resp.text().await.unwrap_or_default();
+        if let Some(end) = crate::membership::access_end_from_http(status, &body) {
+            return Err(Error::SyncAccessEnded(end));
+        }
+        return Err(Error::Sync(
+            "only the vault owner can manage shared-vault members".into(),
+        ));
+    }
+    if status == 404 {
+        return Err(Error::Sync(
+            "the sync server does not support shared vaults (or the item no longer exists)".into(),
+        ));
+    }
+    check(resp).await
+}
+
 /// Result of one [`sync_vault`] run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncReport {
@@ -90,6 +164,8 @@ pub enum EventsError {
     Unsupported,
     /// 401 / 403: the token was rejected.
     Unauthorized,
+    /// 403 `token_revoked` / 410 `vault_wiped`: access to a shared vault ended.
+    AccessEnded(crate::membership::AccessEnd),
     /// Network or other server problem; worth retrying with backoff.
     Other(Error),
 }
@@ -162,6 +238,106 @@ impl SyncClient {
         })
     }
 
+    /// A plain HTTP client with the sync timeouts (for unauthenticated calls
+    /// such as redeeming a member invite).
+    pub(crate) fn plain_http() -> Result<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(8))
+            .user_agent(concat!("rvaultwiki/", env!("CARGO_PKG_VERSION")))
+            .build()?)
+    }
+
+    pub(crate) async fn status_request(&self, vault_id: &str) -> Result<reqwest::Response> {
+        check_vault_id(vault_id)?;
+        Ok(self
+            .http
+            .get(format!("{}/v1/vaults/{}/status", self.base_url, vault_id))
+            .bearer_auth(&self.token)
+            .send()
+            .await?)
+    }
+
+    /// Owner: mint a one-time member invite (`POST /v1/vaults/{id}/invites`).
+    pub async fn create_member_invite(
+        &self,
+        vault_id: &str,
+        label: Option<&str>,
+    ) -> Result<MemberInvite> {
+        check_vault_id(vault_id)?;
+        let mut body = serde_json::Map::new();
+        if let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) {
+            body.insert("label".into(), serde_json::Value::String(l.to_string()));
+        }
+        let resp = self
+            .http
+            .post(format!("{}/v1/vaults/{}/invites", self.base_url, vault_id))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await?;
+        owner_response(resp).await?.json().await.map_err(Into::into)
+    }
+
+    /// Owner: list member invites (metadata only, never the codes).
+    pub async fn list_member_invites(&self, vault_id: &str) -> Result<Vec<MemberInviteMeta>> {
+        #[derive(Deserialize)]
+        struct L {
+            invites: Vec<MemberInviteMeta>,
+        }
+        let resp = self.owner_get(vault_id, "invites").await?;
+        Ok(resp.json::<L>().await?.invites)
+    }
+
+    /// Owner: list the vault's sync tokens (metadata only, never secrets).
+    pub async fn list_member_tokens(&self, vault_id: &str) -> Result<Vec<MemberTokenMeta>> {
+        #[derive(Deserialize)]
+        struct L {
+            tokens: Vec<MemberTokenMeta>,
+        }
+        let resp = self.owner_get(vault_id, "tokens").await?;
+        Ok(resp.json::<L>().await?.tokens)
+    }
+
+    /// Owner: revoke an unredeemed member invite.
+    pub async fn revoke_member_invite(&self, vault_id: &str, invite_id: &str) -> Result<()> {
+        self.owner_revoke(vault_id, "invites", invite_id).await
+    }
+
+    /// Owner: revoke a member token (that member's device then wipes its copy).
+    pub async fn revoke_member_token(&self, vault_id: &str, token_id: &str) -> Result<()> {
+        self.owner_revoke(vault_id, "tokens", token_id).await
+    }
+
+    async fn owner_get(&self, vault_id: &str, what: &str) -> Result<reqwest::Response> {
+        check_vault_id(vault_id)?;
+        let resp = self
+            .http
+            .get(format!("{}/v1/vaults/{}/{}", self.base_url, vault_id, what))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        owner_response(resp).await
+    }
+
+    async fn owner_revoke(&self, vault_id: &str, what: &str, id: &str) -> Result<()> {
+        check_vault_id(vault_id)?;
+        if !valid_vault_id(id) {
+            return Err(Error::Invalid("invalid id".into()));
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/vaults/{}/{}/{}/revoke",
+                self.base_url, vault_id, what, id
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        owner_response(resp).await?;
+        Ok(())
+    }
+
     pub fn from_config(cfg: &SyncConfig) -> Result<Self> {
         Self::new(&cfg.server_url, &cfg.token)
     }
@@ -232,7 +408,17 @@ impl SyncClient {
         let status = resp.status();
         match status.as_u16() {
             404 | 405 => Err(EventsError::Unsupported),
-            401 | 403 => Err(EventsError::Unauthorized),
+            401 | 403 | 410 => {
+                let code = status.as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                match crate::membership::access_end_from_http(code, &body) {
+                    Some(end) => Err(EventsError::AccessEnded(end)),
+                    None if code == 410 => Err(EventsError::Other(Error::Sync(format!(
+                        "events: server error {status}"
+                    )))),
+                    None => Err(EventsError::Unauthorized),
+                }
+            }
             _ if status.is_success() => Ok(EventStream {
                 resp,
                 parser: SseParser::new(),
@@ -347,16 +533,22 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     if status.is_success() {
         return Ok(resp);
     }
-    let msg = resp
-        .json::<ErrorResponse>()
-        .await
+    let code = status.as_u16();
+    let msg = resp.text().await.unwrap_or_default();
+    if let Some(end) = crate::membership::access_end_from_http(code, &msg) {
+        return Err(Error::SyncAccessEnded(end));
+    }
+    let msg = serde_json::from_str::<ErrorResponse>(&msg)
         .map(|e| e.error)
         .unwrap_or_default();
-    Err(match status.as_u16() {
+    Err(match code {
         401 | 403 => Error::Sync(format!("server rejected the sync token ({status})")),
         _ => Error::Sync(format!("server error {status}: {msg}")),
     })
 }
+
+/// Prefix of a shared-vault member invite minted by a vault owner.
+pub const MEMBER_INVITE_PREFIX: &str = "rvault-join:v1:";
 
 /// Pull → merge → push, retrying on optimistic-concurrency conflicts.
 ///

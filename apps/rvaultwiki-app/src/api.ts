@@ -5,6 +5,8 @@ import type {
   ImportOutcome,
   InviteOutcome,
   KnownVaults,
+  MemberInvite,
+  SharedMembers,
   LinkSettings,
   InspectReport,
   LinkSpan,
@@ -186,6 +188,13 @@ export const backend = {
   /** Open vault: take the sync server address + token from a code for this vault. */
   applyPairingCode: (code: string) => invoke<void>("apply_pairing_code", { code }),
   /** Open vault: connect it with a `rvault-invite:v1:…` server invite (needs the master password). */
+  /** Join a shared vault as a member with a `rvault-join:v1:` invite. */
+  joinMemberInvite: (serverUrl: string, code: string, password: string, name: string) =>
+    invoke<VaultInfo>("join_member_invite", { serverUrl, code, password, name }),
+  createMemberInvite: (label: string | null) => invoke<MemberInvite>("create_member_invite", { label }),
+  listSharedMembers: () => invoke<SharedMembers>("list_shared_members"),
+  revokeMemberInvite: (inviteId: string) => invoke<void>("revoke_member_invite", { inviteId }),
+  revokeMemberToken: (tokenId: string) => invoke<void>("revoke_member_token", { tokenId }),
   applySyncInvite: (inviteCode: string, password: string) =>
     invoke<InviteOutcome>("apply_sync_invite", { inviteCode, password }),
   /** iPhone/Android: open the camera and resolve with the scanned QR text. */

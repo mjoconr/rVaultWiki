@@ -166,9 +166,13 @@ export function VaultManager(p: {
                     <b>{v.label}</b>
                     {isOpen && <span className="tag on">Open</span>}
                     {v.external && <span className="tag">Outside vault folder</span>}
-                    <div className="mono small muted vault-path" title={v.path}>
-                      {v.path}
-                    </div>
+                    {v.member ? (
+                      <div className="small muted">Shared vault (member) — kept in private app storage</div>
+                    ) : (
+                      <div className="mono small muted vault-path" title={v.path}>
+                        {v.path}
+                      </div>
+                    )}
                     <div className="small muted">{when(v.last_opened)}</div>
                   </div>
                   <div className="row wrap vault-actions">
@@ -232,7 +236,7 @@ export function VaultManager(p: {
               <li key={v.path} className="vault-row">
                 <div className="vault-main">
                   <span>{v.label}</span>
-                  <div className="mono small muted vault-path">{v.path}</div>
+                  {!v.member && <div className="mono small muted vault-path">{v.path}</div>}
                 </div>
                 <button onClick={() => void act(() => backend.restoreVault(v.path))} disabled={busy}>
                   Show Again

@@ -17,6 +17,7 @@
 mod live_sync;
 mod pairing;
 mod quick_unlock;
+mod shared;
 mod updater;
 mod vaults;
 
@@ -57,7 +58,7 @@ const SECRET_AUTH_REQUIRED: &str = "SECRET_AUTH_REQUIRED";
 /// one secret, used within this time.
 const SECRET_PERMIT_TTL: Duration = Duration::from_secs(15);
 
-type CmdResult<T> = Result<T, String>;
+pub(crate) type CmdResult<T> = Result<T, String>;
 
 /// How secret access is confirmed on this device for the open vault.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -190,6 +191,8 @@ struct AppState {
     clipboard_secret: StdMutex<Option<Zeroizing<String>>>,
     /// The live-sync (SSE) watcher for the open vault.
     live: live_sync::LiveSync,
+    /// Periodic `GET /status` check-ins for the open vault (shared vaults).
+    status: shared::StatusChecks,
     /// Set once in `setup`; lets `set_vault` (re)start the live-sync watcher.
     app: OnceLock<AppHandle>,
 }
@@ -206,6 +209,7 @@ impl Default for AppState {
             secret_auth: StdMutex::new(SecretAuth::default()),
             clipboard_secret: StdMutex::new(None),
             live: live_sync::LiveSync::default(),
+            status: shared::StatusChecks::default(),
             app: OnceLock::new(),
         }
     }
@@ -231,6 +235,7 @@ impl AppState {
             remember_opened(app, &opened.0, &opened.1, &opened.2);
             // Start listening for live updates if this vault syncs.
             live_sync::restart(app).await;
+            shared::restart_status_checks(app).await;
         }
     }
 
@@ -238,6 +243,7 @@ impl AppState {
     /// no background task outlives the vault it serves.
     async fn lock_all(&self) {
         self.live.stop();
+        self.status.stop();
         *self.vault.lock().await = None;
         self.with_secret_auth(SecretAuth::clear);
         if let Ok(mut d) = self.unlocked_on.lock() {
@@ -361,7 +367,7 @@ fn check_new_password(pw: &str) -> CmdResult<()> {
     Ok(())
 }
 
-fn friendly(e: rvaultwiki_core::Error) -> String {
+pub(crate) fn friendly(e: rvaultwiki_core::Error) -> String {
     match e {
         rvaultwiki_core::Error::WrongPassword => "Wrong password — please try again.".into(),
         rvaultwiki_core::Error::AlreadyExists(_) => {
@@ -389,6 +395,9 @@ struct VaultInfo {
     unreadable_records: usize,
     /// Records of a type made by a newer app version (kept, not shown).
     newer_records: usize,
+    /// This device's role on the sync server: `owner`, `member`, or `None`
+    /// when unknown / not a shared vault.
+    sync_role: Option<&'static str>,
 }
 
 /// A secret as listed in the drawer — never includes the value.
@@ -477,9 +486,11 @@ struct ImportOutcome {
     vault: VaultInfo,
 }
 
-fn info(v: &Vault) -> VaultInfo {
+pub(crate) fn info(v: &Vault) -> VaultInfo {
+    let role = v.membership().ok().and_then(|m| m.role);
     VaultInfo {
-        // Canonical, so it matches the vault list entries.
+        // Canonical, so it matches the vault list entries. (Used by the UI only
+        // as an opaque key; for member vaults it is never displayed.)
         path: vaults::key(v.path()),
         vault_id: v.vault_id().to_string(),
         name: v.meta().vault_name.clone(),
@@ -496,6 +507,7 @@ fn info(v: &Vault) -> VaultInfo {
             .iter()
             .filter(|u| u.unknown_kind)
             .count(),
+        sync_role: role.map(rvaultwiki_core::membership::SyncRole::as_str),
     }
 }
 
@@ -519,7 +531,7 @@ fn bundle(v: &Vault, id: Uuid) -> CmdResult<PageBundle> {
 
 // ------------------------------------------------------------------ vault files
 
-fn vault_dir(app: &AppHandle) -> CmdResult<PathBuf> {
+pub(crate) fn vault_dir(app: &AppHandle) -> CmdResult<PathBuf> {
     let dir = app
         .path()
         .app_data_dir()
@@ -534,7 +546,7 @@ fn vault_dir(app: &AppHandle) -> CmdResult<PathBuf> {
     Ok(dir)
 }
 
-fn app_data(app: &AppHandle) -> CmdResult<PathBuf> {
+pub(crate) fn app_data(app: &AppHandle) -> CmdResult<PathBuf> {
     Ok(vault_dir(app)?
         .parent()
         .map(Path::to_path_buf)
@@ -542,7 +554,7 @@ fn app_data(app: &AppHandle) -> CmdResult<PathBuf> {
 }
 
 /// File name for a new vault: safe characters only, never overwrites.
-fn new_vault_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn new_vault_path(dir: &Path, name: &str) -> PathBuf {
     let mut stem: String = name
         .chars()
         .map(|c| {
@@ -592,7 +604,7 @@ static REGISTRY_LOCK: StdMutex<()> = StdMutex::new(());
 
 /// Load the vault registry (migrating a single-vault install on first use),
 /// run `f`, and save the registry if `f` (or the migration) changed it.
-fn update_registry<T>(
+pub(crate) fn update_registry<T>(
     app: &AppHandle,
     f: impl FnOnce(&mut vaults::Registry, &Path) -> T,
 ) -> CmdResult<T> {
@@ -629,13 +641,18 @@ fn check_in_dir(dir: &Path, path: &str) -> CmdResult<PathBuf> {
     Ok(p)
 }
 
-fn local_vault_with_id(dir: &Path, vault_id: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("vault"))
-        .find(|p| Vault::peek_vault_id(p).is_ok_and(|id| id == vault_id))
+pub(crate) fn local_vault_with_id(dir: &Path, vault_id: &str) -> Option<PathBuf> {
+    let scan = |d: &Path| {
+        std::fs::read_dir(d)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("vault"))
+            .find(|p| Vault::peek_vault_id(p).is_ok_and(|id| id == vault_id))
+    };
+    scan(dir).or_else(|| scan(&vaults::member_dir(dir)))
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
@@ -831,7 +848,7 @@ async fn delete_vault(
         .map_err(|_| INCORRECT_MASTER_PASSWORD.to_string())?;
     let vault_path = v.path().to_path_buf();
     let vault_id = v.vault_id().to_string();
-    if !vault_path_in_dir(&dir, &vault_path) {
+    if !vault_path_in_dir(&dir, &vault_path) && !vaults::in_member_folder(&dir, &vault_path) {
         return Err("This vault file is outside the rVaultWiki vault folder, so it was not deleted. Use Remove from list instead.".into());
     }
     // Nothing has changed up to here.
@@ -966,7 +983,10 @@ async fn export_vault_backup(state: State<'_, AppState>, dest_path: String) -> C
     if dest.as_os_str().is_empty() {
         return Err("Please choose where to save the backup.".into());
     }
-    with_vault!(state, v => v.backup_to(&dest).map_err(friendly))
+    with_vault!(state, v => {
+        shared::ensure_not_member(v)?;
+        v.backup_to(&dest).map_err(friendly)
+    })
 }
 
 // ------------------------------------------------------------------ pages
@@ -1441,7 +1461,10 @@ async fn export_attachment(
 ) -> CmdResult<()> {
     let id = parse_id(&id)?;
     let dest = PathBuf::from(dest_path);
-    let data = with_vault!(state, v => v.attachment(id).map(|a| a.data.clone()).ok_or_else(|| "Attachment not found".to_string()))?;
+    let data = with_vault!(state, v => {
+        shared::ensure_not_member(v)?;
+        v.attachment(id).map(|a| a.data.clone()).ok_or_else(|| "Attachment not found".to_string())
+    })?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1783,7 +1806,7 @@ async fn secret_auth_mode(
 
 /// The master password was just typed to open the vault: on devices without
 /// fast unlock, secrets stay available for the configured window.
-async fn after_password_unlock(app: &AppHandle, state: &AppState) {
+pub(crate) async fn after_password_unlock(app: &AppHandle, state: &AppState) {
     if let Ok((SecretAuthMode::Password, _, _)) = secret_auth_mode(app, state).await {
         let minutes = state.secret_unlock_minutes.load(Ordering::Relaxed);
         state.with_secret_auth(|a| a.grant_window(Instant::now(), minutes));
@@ -2024,14 +2047,26 @@ async fn clear_sync_config(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 }
 
 #[tauri::command]
-async fn sync_now(state: State<'_, AppState>) -> CmdResult<SyncReport> {
+async fn sync_now(app: AppHandle, state: State<'_, AppState>) -> CmdResult<SyncReport> {
     // Visible to the live-sync watcher so it doesn't start a second sync.
     let _running = state.live.begin_manual();
-    let report = with_vault!(state, v => {
+    let vault_id = with_vault!(state, v => Ok::<_, String>(v.vault_id().to_string()))?;
+    let result = with_vault!(state, v => {
         let cfg = v.sync_config().map_err(friendly)?.ok_or("Sync is not set up for this vault yet")?;
         let client = SyncClient::from_config(&cfg).map_err(friendly)?;
-        sync::sync_vault(v, &client).await.map_err(friendly)
-    })?;
+        sync::sync_vault(v, &client).await
+    });
+    let report = match result {
+        Ok(r) => r,
+        Err(e) => {
+            // 403 token_revoked / 410 vault_wiped: a member copy is deleted
+            // (the UI hears `member-vault-wiped`); anything else is reported.
+            if shared::handle_sync_error(&app, &vault_id, &e).await {
+                return Err(shared::MEMBER_WIPED_MESSAGE.into());
+            }
+            return Err(friendly(e));
+        }
+    };
     // The server accepted our token: a watcher parked after a 401 may retry.
     state.live.wake();
     Ok(report)
@@ -2629,6 +2664,13 @@ pub fn run() {
             apply_sync_invite,
             open_url,
             platform_info,
+            shared::join_member_invite,
+            shared::is_member_invite,
+            shared::create_member_invite,
+            shared::list_shared_members,
+            shared::revoke_member_invite,
+            shared::revoke_member_token,
+            shared::check_shared_status,
             updater::app_version,
             updater::check_for_update,
             updater::install_update,

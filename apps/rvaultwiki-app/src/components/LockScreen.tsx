@@ -5,11 +5,12 @@ import type { ImportSummary, InspectReport, KnownVaults, QuickUnlockStatus, Vaul
 import { platformInfo, useIsMobileApp } from "../hooks";
 import { Modal } from "./Modal";
 import { PasswordInput } from "./PasswordInput";
+import { JoinSharedVaultDialog } from "./SharedVaults";
 import { InspectTable } from "./InspectTable";
 import { ConnectVaultDialog } from "./Pairing";
 import { openExistingVault, VaultManager } from "./Vaults";
 
-type Dialog = "new" | "join" | "import" | "connect" | "manage" | null;
+type Dialog = "new" | "join" | "shared" | "import" | "connect" | "manage" | null;
 
 /** Vault paths that already had their automatic Touch ID / Face ID prompt this app session. */
 const autoPrompted = new Set<string>();
@@ -318,6 +319,10 @@ export function LockScreen(props: {
           <button type="button" className="link-btn" onClick={() => setDialog("join")}>
             Add a synced vault by typing the details…
           </button>
+          {" · "}
+          <button type="button" className="link-btn" onClick={() => setDialog("shared")}>
+            Join a shared vault with an invite…
+          </button>
         </p>
         {(vaults.length > 0 || !mobileApp) && (
           <p className="import-link">
@@ -373,6 +378,9 @@ export function LockScreen(props: {
             onOpenExisting={mobileApp ? undefined : () => void addExisting()}
           />
         </Modal>
+      )}
+      {dialog === "shared" && (
+        <JoinSharedVaultDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} />
       )}
       {dialog === "join" && <JoinDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} />}
       {dialog === "import" && <ImportDialog onClose={() => setDialog(null)} onDone={props.onUnlocked} />}

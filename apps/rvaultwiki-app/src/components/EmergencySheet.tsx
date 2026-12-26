@@ -79,7 +79,7 @@ export function EmergencySheet(props: { vault: VaultInfo; onClose: () => void })
               <th>Vault ID</th>
               <td className="mono">{props.vault.vault_id}</td>
             </tr>
-            {mobileApp === false && props.vault.path && (
+            {mobileApp === false && props.vault.path && props.vault.sync_role !== "member" && (
               <tr>
                 <th>Vault file</th>
                 <td className="mono">{props.vault.path}</td>

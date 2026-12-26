@@ -78,7 +78,7 @@ export function DeleteVaultDialog(props: { vault: VaultInfo; onClose: () => void
               <dt>Vault name</dt>
               <dd>{vault.name}</dd>
               <dt>File name</dt>
-              <dd>{fileName}</dd>
+              <dd>{vault.sync_role === "member" ? "Shared vault (member), kept in private app storage" : fileName}</dd>
               <dt>Pages</dt>
               <dd>{pages}</dd>
               <dt>Secrets</dt>

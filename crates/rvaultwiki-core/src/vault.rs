@@ -1756,7 +1756,7 @@ impl Vault {
         Ok(())
     }
 
-    fn get_local_encrypted<T: serde::de::DeserializeOwned>(
+    pub(crate) fn get_local_encrypted<T: serde::de::DeserializeOwned>(
         &self,
         key: &str,
         aad_id: &str,
@@ -1771,7 +1771,12 @@ impl Vault {
         }
     }
 
-    fn set_local_encrypted<T: Serialize>(&self, key: &str, aad_id: &str, value: &T) -> Result<()> {
+    pub(crate) fn set_local_encrypted<T: Serialize>(
+        &self,
+        key: &str,
+        aad_id: &str,
+        value: &T,
+    ) -> Result<()> {
         let plain = Zeroizing::new(serde_json::to_vec(value)?);
         let ct = crypto::encrypt(
             &self.key,

@@ -12,6 +12,7 @@ import { useIsMobileApp } from "../hooks";
 import type { Updater } from "./UpdateDialog";
 import { DeleteVaultDialog } from "./DeleteVaultDialog";
 import { EmergencySheet } from "./EmergencySheet";
+import { MEMBER_RESTRICTED_HINT, SharedMembersPanel } from "./SharedVaults";
 
 type Tab = "general" | "vaults" | "sync" | "security" | "backup" | "about";
 
@@ -377,6 +378,7 @@ function Sync(p: Props) {
         <button onClick={() => setPairing("code")}>{mobileApp ? "📷 Scan or Paste Setup Code" : "Paste Setup Code…"}</button>
       </div>
       {!cfg && <p className="hint">Save the sync server address and token first, then you can pair another device.</p>}
+      {cfg && p.vault.sync_role !== "member" && <SharedMembersPanel />}
       {pairing === "pair" && <PairDeviceDialog onClose={() => setPairing(null)} notify={(m) => setOk(m)} />}
       {pairing === "code" && (
         <ConnectVaultDialog
@@ -621,6 +623,20 @@ function Backup(p: Props) {
   };
 
   const sheetView = sheet && <EmergencySheet vault={p.vault} onClose={() => setSheet(false)} />;
+  const member = p.vault.sync_role === "member";
+
+  if (member) {
+    return (
+      <div className="settings-pane">
+        <h4>Backup &amp; recovery</h4>
+        <p className="hint">{MEMBER_RESTRICTED_HINT}</p>
+        <div className="row wrap">
+          <button onClick={() => setSheet(true)}>🖨 Print Emergency Sheet</button>
+        </div>
+        {sheetView}
+      </div>
+    );
+  }
 
   if (mobileApp) {
     return (

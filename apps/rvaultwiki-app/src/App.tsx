@@ -6,6 +6,7 @@ import type {
   ImportSummary,
   LinkSettings,
   LinkSpan,
+  MemberVaultWiped,
   Page,
   PageBundle,
   PageRef,
@@ -606,6 +607,36 @@ export default function App() {
       toast(errorText(e));
     }
   }, [reloadVaults, switchVault, toast, vault?.path]);
+
+  // Shared member vault: the server revoked this device's token or the owner
+  // wiped the vault, so the backend deleted the local copy.
+  useEffect(() => {
+    const un = listen<MemberVaultWiped>("member-vault-wiped", (e) => {
+      resetToLocked();
+      void reloadVaults();
+      toast(
+        e.payload.reason === "vault_wiped"
+          ? `The owner wiped the shared vault “${e.payload.vault_name}”, so it was removed from this device.`
+          : `Your access to the shared vault “${e.payload.vault_name}” was revoked, so it was removed from this device.`,
+      );
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [resetToLocked, reloadVaults, toast]);
+
+  // The sync server told us this device's role (owner / member) for the open vault.
+  useEffect(() => {
+    const un = listen("vault-role-changed", () => {
+      backend
+        .vaultInfo()
+        .then((v) => v && setVault(v))
+        .catch(() => undefined);
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, []);
 
   useEffect(() => {
     const un = listen<string>("vault-locked", (e) => {

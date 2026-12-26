@@ -51,6 +51,10 @@ pub struct Entry {
     pub external: bool,
     /// Removed from the list (vault-folder files only; the file stays).
     pub hidden: bool,
+    /// A shared vault this device joined as a *member* (kept in the private
+    /// member-vault folder). Only a hint for the locked vault list; the
+    /// authoritative role is stored encrypted inside the vault.
+    pub member: bool,
 }
 
 /// One row of the vault list.
@@ -63,6 +67,19 @@ pub struct KnownVault {
     pub last_opened: Option<i64>,
     pub external: bool,
     pub hidden: bool,
+    /// Shared vault joined as a member: stored privately, path not shown.
+    pub member: bool,
+}
+
+/// Folder (next to the vault folder, inside app data) holding shared vaults
+/// this device joined as a member.
+pub const MEMBER_DIR: &str = "member-vaults";
+
+pub fn member_dir(vault_dir: &Path) -> PathBuf {
+    vault_dir
+        .parent()
+        .map(|p| p.join(MEMBER_DIR))
+        .unwrap_or_else(|| vault_dir.join(MEMBER_DIR))
 }
 
 pub fn now_ms() -> i64 {
@@ -115,6 +132,10 @@ pub fn save(app_data: &Path, reg: &Registry) -> std::io::Result<()> {
 
 /// Vault files directly inside the vault folder (canonical paths).
 fn folder_vaults(vault_dir: &Path) -> Vec<PathBuf> {
+    dir_vaults(vault_dir)
+}
+
+fn dir_vaults(vault_dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(vault_dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -151,19 +172,24 @@ pub fn migrate(reg: &mut Registry, vault_dir: &Path) -> bool {
 /// Every known vault: the vault folder plus external files that still exist.
 /// Hidden ones are included only when `include_hidden`. Sorted by label.
 pub fn list(reg: &Registry, vault_dir: &Path, include_hidden: bool) -> Vec<KnownVault> {
-    let mut paths: Vec<(PathBuf, bool)> = folder_vaults(vault_dir)
+    let mut paths: Vec<(PathBuf, bool, bool)> = folder_vaults(vault_dir)
         .into_iter()
-        .map(|p| (p, false))
+        .map(|p| (p, false, false))
         .collect();
+    paths.extend(
+        dir_vaults(&member_dir(vault_dir))
+            .into_iter()
+            .map(|p| (p, false, true)),
+    );
     for (k, e) in &reg.entries {
         let p = PathBuf::from(k);
-        if e.external && is_vault_file(&p) && !paths.iter().any(|(q, _)| q == &p) {
-            paths.push((p, true));
+        if e.external && is_vault_file(&p) && !paths.iter().any(|(q, _, _)| q == &p) {
+            paths.push((p, true, false));
         }
     }
     let mut out: Vec<KnownVault> = paths
         .into_iter()
-        .filter_map(|(p, external)| {
+        .filter_map(|(p, external, member)| {
             let k = p.display().to_string();
             let e = reg.entries.get(&k).cloned().unwrap_or_default();
             if e.hidden && !include_hidden {
@@ -187,6 +213,7 @@ pub fn list(reg: &Registry, vault_dir: &Path, include_hidden: bool) -> Vec<Known
                 last_opened: e.last_opened,
                 external,
                 hidden: e.hidden,
+                member: member || e.member,
             })
         })
         .collect();
@@ -234,6 +261,17 @@ pub fn in_folder(vault_dir: &Path, path: &Path) -> bool {
     path.parent() == Some(dir.as_path())
 }
 
+/// Is `path` (canonical) a member vault in the private member-vault folder?
+pub fn in_member_folder(vault_dir: &Path, path: &Path) -> bool {
+    in_folder(&member_dir(vault_dir), path)
+}
+
+/// Remember that the vault at `path` is (or is no longer) held as a member.
+pub fn set_member(reg: &mut Registry, path: &str, member: bool) {
+    let e = reg.entries.entry(path.to_string()).or_default();
+    e.member = member;
+}
+
 /// May the app open `path` (canonical)? Vault-folder files, or files the user
 /// added with "Open Existing Vault…".
 pub fn allowed(reg: &Registry, vault_dir: &Path, path: &Path) -> bool {
@@ -241,6 +279,7 @@ pub fn allowed(reg: &Registry, vault_dir: &Path, path: &Path) -> bool {
         return false;
     }
     in_folder(vault_dir, path)
+        || in_member_folder(vault_dir, path)
         || reg
             .entries
             .get(&path.display().to_string())
@@ -274,7 +313,7 @@ pub fn set_name(reg: &mut Registry, path: &str, name: &str) {
 /// Remove a vault from the list. The file is never touched: an external file
 /// is forgotten, a vault-folder file is hidden (and can be shown again).
 pub fn remove(reg: &mut Registry, vault_dir: &Path, path: &str) {
-    if in_folder(vault_dir, Path::new(path)) {
+    if in_folder(vault_dir, Path::new(path)) || in_member_folder(vault_dir, Path::new(path)) {
         reg.entries.entry(path.to_string()).or_default().hidden = true;
     } else {
         reg.entries.remove(path);

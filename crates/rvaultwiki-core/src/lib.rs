@@ -14,6 +14,7 @@ pub mod autolock;
 pub mod crypto;
 pub mod error;
 pub mod invite;
+pub mod membership;
 pub mod model;
 pub mod pairing;
 pub mod secrets;

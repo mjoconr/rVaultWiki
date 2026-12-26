@@ -26,6 +26,11 @@ pub enum Error {
     Sync(String),
     #[error("sync not configured for this vault")]
     SyncNotConfigured,
+    /// The server explicitly ended this device's access to a shared vault
+    /// (403 token_revoked or 410 vault_wiped). Never produced by a 401,
+    /// a plain 403, or a network error.
+    #[error("shared vault access ended: {}", .0.as_str())]
+    SyncAccessEnded(crate::membership::AccessEnd),
 }
 
 impl From<reqwest::Error> for Error {

@@ -125,12 +125,18 @@ pub enum SyncEvent {
     Ready { seq: i64 },
     /// Another device pushed `count` envelopes; the server's highest `seq` is now `seq`.
     Update { seq: i64, count: i64 },
+    /// This connection's sync token was revoked (shared vaults).
+    TokenRevoked,
+    /// The owner wiped the shared vault for every client.
+    VaultWiped,
 }
 
 impl SyncEvent {
-    pub fn seq(&self) -> i64 {
+    /// Sequence number carried by ready / update; None for control events.
+    pub fn seq(&self) -> Option<i64> {
         match *self {
-            SyncEvent::Ready { seq } | SyncEvent::Update { seq, .. } => seq,
+            SyncEvent::Ready { seq } | SyncEvent::Update { seq, .. } => Some(seq),
+            SyncEvent::TokenRevoked | SyncEvent::VaultWiped => None,
         }
     }
 
@@ -143,6 +149,13 @@ impl SyncEvent {
             count: i64,
         }
         let kind = frame.event.as_str();
+        // Control events: the payload names the vault, but the stream is
+        // already authenticated for exactly one vault, so it is not checked.
+        match kind {
+            "token_revoked" => return Some(SyncEvent::TokenRevoked),
+            "vault_wiped" => return Some(SyncEvent::VaultWiped),
+            _ => {}
+        }
         if kind != "ready" && kind != "update" {
             return None;
         }
@@ -193,7 +206,7 @@ mod tests {
                 }
             ]
         );
-        assert_eq!(ev[1].seq(), 1104);
+        assert_eq!(ev[1].seq(), Some(1104));
     }
 
     #[test]

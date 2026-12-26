@@ -14,6 +14,8 @@ export interface VaultFile {
   external: boolean;
   /** Removed from the list (the file is kept). */
   hidden: boolean;
+  /** Shared vault joined as a member: kept in private app storage; never show its path. */
+  member: boolean;
 }
 
 /** All vaults known on this device plus which one to offer first. */
@@ -45,6 +47,45 @@ export interface VaultInfo {
   unreadable_records: number;
   /** Records of a type made by a newer app version (kept, not shown). */
   newer_records: number;
+  /** This device's role on the sync server (shared vaults); null when unknown. */
+  sync_role?: "owner" | "member" | null;
+}
+
+/** Payload of the `member-vault-wiped` event. */
+export interface MemberVaultWiped {
+  vault_name: string;
+  reason: "token_revoked" | "vault_wiped";
+}
+
+export interface MemberInviteMeta {
+  id: string;
+  label: string;
+  created_at: number;
+  expires_at: number;
+  redeemed_at: number | null;
+  revoked_at: number | null;
+}
+
+export interface MemberTokenMeta {
+  id: string;
+  label: string;
+  role: string;
+  created_at: number;
+  last_used_at: number | null;
+  revoked_at: number | null;
+}
+
+export interface SharedMembers {
+  invites: MemberInviteMeta[];
+  tokens: MemberTokenMeta[];
+}
+
+export interface MemberInvite {
+  invite_id: string;
+  vault_id: string;
+  code: string;
+  expires_at: number;
+  label: string;
 }
 
 export interface PageRef {
