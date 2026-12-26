@@ -516,3 +516,31 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 .icon-btn.settings-btn { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 .settings-btn .gear-icon { display: block; width: 20px; height: 20px; }
 .app.phone .settings-btn .gear-icon { width: 22px; height: 22px; }
+
+/* ---------- emergency sheet (printable, same layout as rContact) ---------- */
+.sheet-overlay { position: fixed; inset: 0; z-index: 200; overflow: auto; background: #fff; color: #000; -webkit-user-select: text; user-select: text; }
+.sheet-toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: max(10px, env(safe-area-inset-top)) 10px 10px; background: #f3f3f3; border-bottom: 1px solid #ccc; }
+.sheet-toolbar button { background: #fff; color: #000; border-color: #aaa; }
+.sheet-toolbar button.primary { background: #2f6fed; color: #fff; border-color: #2f6fed; }
+.sheet-hint { color: #444; font-size: 12px; }
+.emergency-sheet { max-width: 720px; margin: 24px auto; padding: 0 24px 40px; font-size: 15px; line-height: 1.5; color: #000; }
+.emergency-sheet h1 { font-size: 1.7em; margin: 0 0 4px; }
+.emergency-sheet h2 { font-size: 1.15em; margin: 22px 0 8px; border-bottom: 2px solid #000; }
+.emergency-sheet table { border-collapse: collapse; width: 100%; }
+.emergency-sheet th, .emergency-sheet td { text-align: left; padding: 6px 8px; border: 1px solid #000; vertical-align: top; color: #000; }
+.emergency-sheet th { width: 28%; background: #eee; }
+.emergency-sheet .mono { font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all; }
+.sheet-sub { margin: 0 0 14px; }
+.write-lines span { display: block; height: 38px; border-bottom: 1px solid #000; }
+@media print {
+  /* The app pins html/body (position: fixed, overflow hidden) so only inner panes scroll;
+     release that while the sheet is printed so it can flow onto the page. */
+  html:has(body.printing-sheet), body.printing-sheet { position: static !important; overflow: visible !important; height: auto !important; background: #fff !important; }
+  body.printing-sheet #root { display: none !important; }
+  body.printing-sheet .sheet-overlay { position: static; overflow: visible; }
+  .no-print { display: none !important; }
+  .emergency-sheet { margin: 0; max-width: none; padding: 0; font-size: 14px; }
+  .emergency-sheet h2 { margin: 16px 0 6px; }
+  .write-lines span { height: 32px; }
+  .emergency-sheet tr, .emergency-sheet h2, .write-lines { break-inside: avoid; }
+}

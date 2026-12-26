@@ -11,6 +11,7 @@ import { PasswordInput } from "./PasswordInput";
 import { useIsMobileApp } from "../hooks";
 import type { Updater } from "./UpdateDialog";
 import { DeleteVaultDialog } from "./DeleteVaultDialog";
+import { EmergencySheet } from "./EmergencySheet";
 
 type Tab = "general" | "vaults" | "sync" | "security" | "backup" | "about";
 
@@ -574,6 +575,7 @@ function Backup(p: Props) {
   const [report, setReport] = useState<InspectReport | null>(null);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sheet, setSheet] = useState(false);
 
   const backup = async () => {
     setOk("");
@@ -618,22 +620,39 @@ function Backup(p: Props) {
     }
   };
 
+  const sheetView = sheet && <EmergencySheet vault={p.vault} onClose={() => setSheet(false)} />;
+
   if (mobileApp) {
     return (
       <div className="settings-pane">
+        <h4>Backup &amp; recovery</h4>
+        <p className="hint">
+          The emergency sheet holds everything needed to recover this vault except the master password, which you write by
+          hand.
+        </p>
+        <div className="row wrap">
+          <button onClick={() => setSheet(true)}>🖨 Print Emergency Sheet</button>
+        </div>
         <p className="hint">
           Encrypted backups and VoodooPad import are in the desktop app. Changes made here reach your computer through sync, so back up
           from there.
         </p>
+        {sheetView}
       </div>
     );
   }
 
   return (
     <div className="settings-pane">
-      <h4>Encrypted backup</h4>
-      <p className="hint">Saves a consistent, still-encrypted copy of this vault file.</p>
-      <button onClick={() => void backup()}>Save Encrypted Backup…</button>
+      <h4>Backup &amp; recovery</h4>
+      <p className="hint">
+        The backup is a copy of the encrypted vault file — it opens with the same master password. Keep it on a USB stick
+        or another computer. The emergency sheet holds everything except the password, which you write by hand.
+      </p>
+      <div className="row wrap">
+        <button onClick={() => void backup()}>💾 Save Encrypted Backup…</button>
+        <button onClick={() => setSheet(true)}>🖨 Print Emergency Sheet</button>
+      </div>
       <h4>Import VoodooPad document into this vault</h4>
       <p className="hint">Pages whose names already exist are imported as “Name (2)”. The .vpdoc itself is never changed.</p>
       <button onClick={() => void choose()}>Choose .vpdoc…</button>
@@ -649,6 +668,7 @@ function Backup(p: Props) {
         </p>
       )}
       <Msg ok={ok} err={err} />
+      {sheetView}
     </div>
   );
 }
