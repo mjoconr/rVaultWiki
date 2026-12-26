@@ -5,6 +5,14 @@
 //! Member vaults live in `<app data>/member-vaults/` (private app storage,
 //! inside the app container on iPhone). The membership record (role, token id)
 //! is stored encrypted inside the vault file, so deleting the file removes it.
+//!
+//! Offline lease (not enforced): the server defines no lease length, so a
+//! member vault is not locked just for being offline. Instead the open vault
+//! checks in with `GET /status` on unlock and every 5 minutes, and a member
+//! copy is deleted as soon as a check-in reports `token_revoked` /
+//! `vault_wiped`. A lease would store the last successful check-in time in the
+//! membership record and lock (not delete) the member vault once it is older
+//! than the chosen period, until the next successful check-in.
 
 use std::path::{Path, PathBuf};
 
