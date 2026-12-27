@@ -512,7 +512,12 @@ export default function App() {
     setSync("off");
     setVaultDialog(null);
     titleCache.current = {};
-  }, []);
+    // Phones: the Pages/Backlinks sidebar is a full-screen sheet that covers the
+    // wiki, and switching vaults starts from the dropdown inside it. Close it so
+    // that after unlocking the next vault the user lands on that vault's page.
+    // Desktop keeps its docked sidebar as it was.
+    if (phone) setSidebar(null);
+  }, [phone]);
 
   const resetToLocked = useCallback(() => {
     setVault(null);
