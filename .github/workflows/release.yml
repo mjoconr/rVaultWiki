@@ -175,7 +175,7 @@ jobs:
         with:
           projectPath: apps/rvaultwiki-app
           releaseId: ${{ needs.create-release.outputs.release_id }}
-          includeUpdaterJson: ${{ env.HAS_SIGNING_KEY == 'true' }}
+          uploadUpdaterJson: ${{ env.HAS_SIGNING_KEY == 'true' }}
           args: ${{ matrix.args }}
 
       - name: Clean up Apple notarization API key
