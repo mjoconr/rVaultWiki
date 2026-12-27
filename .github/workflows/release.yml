@@ -96,7 +96,7 @@ jobs:
             args: ""
             rust_targets: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
@@ -112,7 +112,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -163,7 +163,7 @@ jobs:
         shell: bash
         run: cargo metadata --locked --format-version 1 > /dev/null
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # macOS signing & notarization (ignored on Linux/Windows).
@@ -229,7 +229,7 @@ jobs:
       APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       APPLE_DEVELOPMENT_TEAM: D4M4UVCKA6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The xcode-27 image installs Xcode 27.0, 27.1 (the default) and 27.2,
       # so pick the newest Xcode 27 explicitly rather than relying on the
@@ -271,7 +271,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios-xcode27
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -450,7 +450,7 @@ jobs:
           xcrun altool --upload-app -f "$IPA_PATH" -t ios \
             --apiKey "$APPLE_API_KEY" --apiIssuer "$APPLE_API_ISSUER"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rVaultWiki-ios-ipa
           path: ${{ env.IPA_PATH }}
@@ -487,7 +487,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             label: windows-x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -520,7 +520,7 @@ jobs:
             tar czf "dist-cli/$out.tar.gz" "$out"
           fi
           ls -l dist-cli
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.label }}
           path: dist-cli/*
@@ -533,7 +533,7 @@ jobs:
     needs: [desktop, cli]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: cli-*
           path: dist-cli
