@@ -708,6 +708,40 @@ pub async fn join_vault(
     }
 }
 
+/// Recreate a local mounted shared vault on a new owner device using the
+/// 32-byte data key stored inside the primary vault's `VaultMount` record.
+pub async fn join_vault_with_key(
+    path: impl AsRef<Path>,
+    vault_id: &str,
+    key: &[u8],
+    cfg: &SyncConfig,
+) -> Result<(Vault, SyncReport)> {
+    let path = path.as_ref();
+    let client = SyncClient::from_config(cfg)?;
+    let bundle = client.fetch_key_bundle(vault_id).await?;
+    let mut vault = Vault::create_from_bundle_with_key(path, bundle, key)?;
+    let result = async {
+        vault.set_sync_config(cfg)?;
+        let report = sync_vault(&mut vault, &client).await?;
+        if report.rejected > 0 {
+            return Err(Error::Sync(format!(
+                "{} record(s) from the server could not be decrypted or verified, so the mounted vault could not be opened.",
+                report.rejected
+            )));
+        }
+        Ok(report)
+    }
+    .await;
+    match result {
+        Ok(report) => Ok((vault, report)),
+        Err(e) => {
+            drop(vault);
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

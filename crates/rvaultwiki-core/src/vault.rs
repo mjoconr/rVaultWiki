@@ -112,7 +112,7 @@ enum Decoded {
 }
 
 /// Record kinds this version understands (`RecordPayload`'s serde tags).
-const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta", "outline_node", "outline_rev", "sealed_secret"];
+const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta", "outline_node", "outline_rev", "sealed_secret", "vault_mount"];
 
 /// Only the `kind` tag of a record (the `data` is skipped, not copied).
 #[derive(Deserialize)]
@@ -202,6 +202,7 @@ pub struct Vault {
     secrets: HashMap<Uuid, PageSecret>,
     attachments: HashMap<Uuid, Attachment>,
     outline_nodes: HashMap<String, OutlineNode>,
+    vault_mounts: HashMap<String, VaultMount>,
     index: SearchIndex,
     /// Derived link/secret-flag caches (RAM only; wiped with the vault).
     cache: Mutex<LinkCache>,
@@ -381,6 +382,20 @@ impl Vault {
         Ok(v)
     }
 
+    /// Create a local vault file from a synced key bundle and an already-known
+    /// 32-byte data key (used to recreate a mounted shared vault on a new owner
+    /// device without re-entering its passphrase).
+    pub fn create_from_bundle_with_key(
+        path: impl AsRef<Path>,
+        bundle: KeyBundle,
+        key: &[u8],
+    ) -> Result<Self> {
+        let dek = SecretKey::from_bytes(key)?;
+        let v = Self::init_file(path.as_ref(), bundle, dek)?;
+        v.set_local("keyring_pushed", b"1")?;
+        Ok(v)
+    }
+
     fn init_file(path: &Path, bundle: KeyBundle, dek: SecretKey) -> Result<Self> {
         create_private_file(path)?;
         let conn = open_conn(path)?;
@@ -405,6 +420,7 @@ impl Vault {
             secrets: HashMap::new(),
             attachments: HashMap::new(),
             outline_nodes: HashMap::new(),
+            vault_mounts: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
             unreadable: Vec::new(),
@@ -469,6 +485,7 @@ impl Vault {
             secrets: HashMap::new(),
             attachments: HashMap::new(),
             outline_nodes: HashMap::new(),
+            vault_mounts: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
             unreadable: Vec::new(),
@@ -536,6 +553,10 @@ impl Vault {
                         RecordPayload::SealedSecret(_) => {
                             // Sealed secrets are loaded lazily on demand and never indexed.
                         }
+                        RecordPayload::VaultMount(m) => {
+                            // Mounted shared vault records are never indexed in full-text search.
+                            self.vault_mounts.insert(m.id.clone(), m);
+                        }
                     }
                 }
                 Ok(Decoded::Unknown(kind)) => {
@@ -590,10 +611,14 @@ impl Vault {
         for n in self.outline_nodes.values_mut() {
             n.zeroize();
         }
+        for m in self.vault_mounts.values_mut() {
+            m.zeroize();
+        }
         self.pages.clear();
         self.secrets.clear();
         self.attachments.clear();
         self.outline_nodes.clear();
+        self.vault_mounts.clear();
         self.meta.zeroize();
         self.index.clear();
         self.cache().clear();
@@ -732,9 +757,15 @@ impl Vault {
             RecordPayload::OutlineNode(n) => n.id.clone(),
             RecordPayload::OutlineRev(r) => r.id.clone(),
             RecordPayload::SealedSecret(s) => s.id.clone(),
+            RecordPayload::VaultMount(m) => m.id.clone(),
         };
         if inner != record_id {
             return Err(Error::Invalid("record id mismatch".into()));
+        }
+        if matches!(&payload, RecordPayload::VaultMount(_))
+            && !record_id.starts_with(VAULT_MOUNT_PREFIX)
+        {
+            return Err(Error::Invalid("vault mount id must start with mount_".into()));
         }
         Ok(Decoded::Known(Box::new(payload)))
     }
@@ -2215,7 +2246,8 @@ impl Vault {
             | RecordPayload::Meta(_)
             | RecordPayload::OutlineNode(_)
             | RecordPayload::OutlineRev(_)
-            | RecordPayload::SealedSecret(_) => return Ok(false),
+            | RecordPayload::SealedSecret(_)
+            | RecordPayload::VaultMount(_) => return Ok(false),
         };
         let ts = now_ms();
         let payload = match payload {
@@ -2255,6 +2287,7 @@ impl Vault {
                 || id == META_RECORD_ID
                 || id.starts_with(OUTLINE_REV_PREFIX)
                 || id.starts_with(SEALED_SECRET_PREFIX)
+                || id.starts_with(VAULT_MOUNT_PREFIX)
             {
                 continue;
             }
@@ -4088,6 +4121,156 @@ impl Vault {
         Ok(())
     }
 
+    /// Return the owner's wrapped X25519 private key stored in this primary vault's metadata.
+    pub fn sealed_private_key(&self) -> Option<&crate::sealed::WrappedSealedPrivateKey> {
+        self.meta.sealed_private_key.as_ref()
+    }
+
+    /// Store or clear the owner's passphrase-wrapped X25519 private key in this
+    /// primary vault's metadata so it syncs encrypted to all owner devices.
+    ///
+    /// Blocked on member-joined shared vaults.
+    pub fn set_sealed_private_key(
+        &mut self,
+        wrapped: Option<crate::sealed::WrappedSealedPrivateKey>,
+    ) -> Result<()> {
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only private/owner vaults can store a sealed secret private key".into(),
+            ));
+        }
+        let mut meta = self.meta.clone();
+        meta.sealed_private_key = wrapped;
+        self.set_meta(meta)
+    }
+
+    // ------------------------------------------------------------------ mounted shared vaults
+
+    /// List all mounted shared vaults configured in this primary vault, sorted
+    /// by display name (case-insensitive) then id.
+    pub fn list_mounts(&self) -> Vec<VaultMount> {
+        let mut out: Vec<VaultMount> = self.vault_mounts.values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    pub fn get_mount(&self, id: &str) -> Option<&VaultMount> {
+        self.vault_mounts.get(id)
+    }
+
+    pub fn get_mount_by_vault_id(&self, shared_vault_id: &str) -> Option<&VaultMount> {
+        self.vault_mounts
+            .values()
+            .find(|m| m.shared_vault_id == shared_vault_id)
+    }
+
+    /// Save (create or update) a mounted shared vault record in this primary vault.
+    ///
+    /// Only allowed on private/owner vaults. Enforces a unique, non-empty
+    /// `link_prefix` (case-insensitive), unique `shared_vault_id`, valid 32-byte
+    /// base64 `data_key_b64`, and `mount_` record ID prefix.
+    pub fn save_mount(&mut self, mut mount: VaultMount) -> Result<VaultMount> {
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only private/owner vaults can mount shared vaults".into(),
+            ));
+        }
+        if mount.id.trim().is_empty() {
+            mount.id = VaultMount::new_id();
+        }
+        if !mount.id.starts_with(VAULT_MOUNT_PREFIX) {
+            return Err(Error::Invalid(format!(
+                "mount id must start with '{VAULT_MOUNT_PREFIX}'"
+            )));
+        }
+        mount.shared_vault_id = mount.shared_vault_id.trim().to_string();
+        if !valid_vault_id(&mount.shared_vault_id) {
+            return Err(Error::Invalid("invalid shared vault id".into()));
+        }
+        if mount.shared_vault_id == self.vault_id {
+            return Err(Error::Invalid(
+                "a vault cannot mount itself".into(),
+            ));
+        }
+        mount.display_name = mount.display_name.trim().to_string();
+        if mount.display_name.is_empty() {
+            return Err(Error::Invalid("mount display name cannot be empty".into()));
+        }
+        mount.link_prefix = normalize_link_prefix(&mount.link_prefix);
+        if mount.link_prefix.is_empty()
+            || mount.link_prefix.contains(':')
+            || mount.link_prefix.contains('[')
+            || mount.link_prefix.contains(']')
+        {
+            return Err(Error::Invalid(
+                "mount link_prefix must be non-empty and must not contain ':', '[' or ']'".into(),
+            ));
+        }
+        let raw_key = crypto::unb64(&mount.data_key_b64)
+            .map_err(|_| Error::Invalid("mount data_key_b64 is not valid base64".into()))?;
+        if raw_key.len() != 32 {
+            return Err(Error::Invalid(
+                "mount data_key_b64 must decode to 32 bytes".into(),
+            ));
+        }
+        if let Some(ref url) = mount.sync_server_url {
+            if !url.trim().is_empty() {
+                validate_server_url(url)?;
+            }
+        }
+        let prefix_lower = mount.link_prefix.to_lowercase();
+        for existing in self.vault_mounts.values() {
+            if existing.id == mount.id {
+                continue;
+            }
+            if existing.link_prefix.to_lowercase() == prefix_lower {
+                return Err(Error::AlreadyExists(format!(
+                    "link prefix '{}' is already used by mount '{}'",
+                    mount.link_prefix, existing.display_name
+                )));
+            }
+            if existing.shared_vault_id == mount.shared_vault_id {
+                return Err(Error::AlreadyExists(format!(
+                    "shared vault '{}' is already mounted as '{}'",
+                    mount.shared_vault_id, existing.display_name
+                )));
+            }
+        }
+
+        let ts = self.next_timestamp(&mount.id)?;
+        if mount.created_at == 0 {
+            mount.created_at = ts;
+        }
+        mount.modified_at = ts;
+        mount.device_id = self.device_id.clone();
+
+        self.store_local(&mount.id, &RecordPayload::VaultMount(mount.clone()), ts)?;
+        self.vault_mounts.insert(mount.id.clone(), mount.clone());
+        Ok(mount)
+    }
+
+    /// Remove a mounted shared vault record from this primary vault.
+    pub fn delete_mount(&mut self, id: &str) -> Result<()> {
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only private/owner vaults can unmount shared vaults".into(),
+            ));
+        }
+        if !self.vault_mounts.contains_key(id) {
+            return Err(Error::NotFound(format!("vault mount {id}")));
+        }
+        self.store_tombstone(id)?;
+        if let Some(mut m) = self.vault_mounts.remove(id) {
+            m.zeroize();
+        }
+        Ok(())
+    }
+
     /// Deterministic conflict revision when one side tombstoned an `OutlineNode`
     /// while another side edited it.
     fn store_outline_tombstone_conflict_rev(
@@ -4164,5 +4347,118 @@ mod unlinked_tests {
         assert_eq!(list[0].page_title.as_deref(), Some("Alpha"));
         assert_eq!(list[1].id, stray.id);
         assert_eq!(list[1].page_title, None);
+    }
+
+    #[test]
+    fn vault_mount_crud_uniqueness_and_search_exclusion() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary_path = dir.path().join("primary.vault");
+        let shared_path = dir.path().join("shared.vault");
+
+        let mut primary = Vault::create(&primary_path, "Primary", "primary-pass-123").unwrap();
+        let shared = Vault::create(&shared_path, "Shared Coordination", "shared-pass-123").unwrap();
+        let shared_key_b64 = crate::crypto::b64(&shared.export_data_key());
+
+        let m1 = primary
+            .save_mount(VaultMount {
+                id: String::new(),
+                shared_vault_id: shared.vault_id().to_string(),
+                display_name: "Coordination Alpha".into(),
+                link_prefix: "Alpha".into(),
+                data_key_b64: shared_key_b64.clone(),
+                sync_server_url: Some("https://sync.example.com".into()),
+                sync_token: Some("tok-example-1".into()),
+                created_at: 0,
+                modified_at: 0,
+                device_id: String::new(),
+            })
+            .unwrap();
+        assert!(m1.id.starts_with(VAULT_MOUNT_PREFIX));
+        assert!(!format!("{m1:?}").contains(&shared_key_b64));
+        assert!(!format!("{m1:?}").contains("tok-example-1"));
+
+        // Duplicate link_prefix (case-insensitive) is rejected.
+        let dup_prefix = primary.save_mount(VaultMount {
+            id: String::new(),
+            shared_vault_id: Uuid::new_v4().to_string(),
+            display_name: "Other".into(),
+            link_prefix: "alpha".into(),
+            data_key_b64: shared_key_b64.clone(),
+            sync_server_url: None,
+            sync_token: None,
+            created_at: 0,
+            modified_at: 0,
+            device_id: String::new(),
+        });
+        assert!(matches!(dup_prefix, Err(Error::AlreadyExists(_))));
+
+        // Duplicate shared_vault_id is rejected.
+        let dup_vault = primary.save_mount(VaultMount {
+            id: String::new(),
+            shared_vault_id: shared.vault_id().to_string(),
+            display_name: "Other".into(),
+            link_prefix: "Beta".into(),
+            data_key_b64: shared_key_b64.clone(),
+            sync_server_url: None,
+            sync_token: None,
+            created_at: 0,
+            modified_at: 0,
+            device_id: String::new(),
+        });
+        assert!(matches!(dup_vault, Err(Error::AlreadyExists(_))));
+
+        // Mount records are never indexed in full-text search.
+        assert!(primary.search("Coordination Alpha", 10).is_empty());
+        assert!(primary.search("tok-example-1", 10).is_empty());
+
+        // Persists across close/reopen.
+        drop(primary);
+        let mut reopened = Vault::open(&primary_path, "primary-pass-123").unwrap();
+        let listed = reopened.list_mounts();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, m1.id);
+        assert_eq!(listed[0].link_prefix, "Alpha");
+
+        // Delete mount removes it cleanly.
+        reopened.delete_mount(&m1.id).unwrap();
+        assert!(reopened.list_mounts().is_empty());
+    }
+
+    #[test]
+    fn create_from_bundle_with_key_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.vault");
+        let dst_path = dir.path().join("dst.vault");
+
+        let mut src = Vault::create(&src_path, "Shared Hub", "hub-pass-123").unwrap();
+        src.add_outline_node(None, "Root Plan", OutlineStatus::Open, "owner", Vec::new(), None, None)
+            .unwrap();
+        let bundle = src.key_bundle().clone();
+        let raw_key = src.export_data_key();
+
+        let mut dst = Vault::create_from_bundle_with_key(&dst_path, bundle, &raw_key).unwrap();
+        let dirty = src.pending_envelopes().unwrap();
+        let report = dst.apply_remote(&dirty).unwrap();
+        assert_eq!(report.rejected, 0);
+        assert_eq!(dst.outline_roots(false).len(), 1);
+        assert_eq!(dst.outline_roots(false)[0].text, "Root Plan");
+    }
+
+    #[test]
+    fn wrapped_sealed_private_key_persists_in_primary_vault_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary-sealed.vault");
+        let mut v = Vault::create(&path, "Primary", "owner-pass-123").unwrap();
+
+        let kp = crate::sealed::SealedKeypair::generate();
+        let wrapped = kp.wrap("owner-pass-123", KdfParams::insecure_for_tests()).unwrap();
+        v.set_sealed_private_key(Some(wrapped.clone())).unwrap();
+        drop(v);
+
+        let reopened = Vault::open(&path, "owner-pass-123").unwrap();
+        let stored = reopened.sealed_private_key().expect("stored wrapped key");
+        assert_eq!(stored.key_id, kp.key_id());
+        let unwrapped = crate::sealed::SealedKeypair::unwrap(stored, "owner-pass-123").unwrap();
+        assert_eq!(unwrapped.key_id(), kp.key_id());
     }
 }

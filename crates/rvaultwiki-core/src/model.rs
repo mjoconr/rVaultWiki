@@ -341,6 +341,11 @@ pub struct VaultMeta {
     /// Published X25519 public key for write-only sealed secrets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_secret_key: Option<SealedSecretKeyMeta>,
+    /// Owner's passphrase-wrapped X25519 private key (stored in the primary
+    /// vault so it syncs encrypted across the owner's devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub sealed_private_key: Option<crate::sealed::WrappedSealedPrivateKey>,
 }
 
 impl Default for VaultMeta {
@@ -354,6 +359,7 @@ impl Default for VaultMeta {
             ignored_autolink_words: Vec::new(),
             outline_version: None,
             sealed_secret_key: None,
+            sealed_private_key: None,
         }
     }
 }
@@ -662,6 +668,53 @@ pub struct SealedDepositResult {
     pub rev: OutlineRev,
 }
 
+/// A mounted shared vault stored inside the owner's primary vault (`mount_<uuid>`).
+///
+/// Stored encrypted inside the primary vault so unlocking the primary vault
+/// automatically opens mounted shared vaults across all owner devices without
+/// switching vaults. Never indexed in full-text search.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct VaultMount {
+    pub id: String,
+    pub shared_vault_id: String,
+    pub display_name: String,
+    pub link_prefix: String,
+    pub data_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_token: Option<String>,
+    pub created_at: i64,
+    pub modified_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl std::fmt::Debug for VaultMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultMount")
+            .field("id", &self.id)
+            .field("shared_vault_id", &self.shared_vault_id)
+            .field("display_name", &self.display_name)
+            .field("link_prefix", &self.link_prefix)
+            .field("data_key_b64", &"<redacted>")
+            .field("sync_server_url", &self.sync_server_url)
+            .field("sync_token", &self.sync_token.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultMount {
+    pub fn new_id() -> String {
+        format!("{VAULT_MOUNT_PREFIX}{}", Uuid::new_v4())
+    }
+}
+
+/// Normalize a cross-vault link prefix (trimmed, collapsed whitespace).
+pub fn normalize_link_prefix(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One decrypted record as stored inside a ciphertext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -673,6 +726,7 @@ pub enum RecordPayload {
     OutlineNode(OutlineNode),
     OutlineRev(OutlineRev),
     SealedSecret(SealedSecretRecord),
+    VaultMount(VaultMount),
 }
 
 impl RecordPayload {
@@ -686,6 +740,7 @@ impl RecordPayload {
             RecordPayload::OutlineNode(n) => (n.modified_at, &n.device_id),
             RecordPayload::OutlineRev(r) => (r.timestamp, ""),
             RecordPayload::SealedSecret(s) => (s.created_at, &s.device_id),
+            RecordPayload::VaultMount(m) => (m.modified_at, &m.device_id),
         }
     }
 }
