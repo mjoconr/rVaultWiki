@@ -18,7 +18,9 @@ use rvaultwiki_core::outline::{
 };
 use rvaultwiki_core::sync::{self, SyncClient};
 use rvaultwiki_core::vault::SyncConfig;
-use rvaultwiki_core::{format_utc, OutlineLink, OutlineOp, OutlineStatus, Vault};
+use rvaultwiki_core::crypto::KdfParams;
+use rvaultwiki_core::sealed::{SealedKeypair, SealedSecretPayload};
+use rvaultwiki_core::{format_utc, OutlineLink, OutlineOp, OutlineStatus, SecretKind, Vault};
 
 const ROOT_EXAMPLES: &str = "\
 Examples:
@@ -106,7 +108,7 @@ enum Command {
     },
 
     /// Add an outline node (omit --parent to create a new outline page).
-    #[command(after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key add --text \"Backup Policy\" --status info\n  rvaultwiki-cli --vault team.vault --key-file team.key add --parent node_abc --text \"Verify checksums weekly\" --author \"Agent A\" --link \"Runbook=https://example.com\"")]
+    #[command(after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key add --text \"Backup Policy\" --status info\n  rvaultwiki-cli --vault team.vault --key-file team.key add --parent node_abc --text \"Verify checksums weekly\" --author \"Agent A\" --link \"Runbook=https://example.com\"\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key add --parent node_abc --text \"Provisioned worker\" --attach-secret --secret-label \"SSH password\" --pin-key-id <sha256-hex>")]
     Add {
         /// Parent node ID (omit to create a new root outline page).
         #[arg(long)]
@@ -129,10 +131,31 @@ enum Command {
         /// Insert after this sibling node ID.
         #[arg(long, conflicts_with = "before")]
         after: Option<String>,
+        /// Atomically attach a write-only sealed secret (reads secret value from stdin).
+        #[arg(long)]
+        attach_secret: bool,
+        /// Label for the attached sealed secret (required with --attach-secret).
+        #[arg(long)]
+        secret_label: Option<String>,
+        /// Pinned 64-char hex SHA-256 fingerprint of the owner's public key.
+        #[arg(long, env = "RVAULTWIKI_PIN_KEY_ID")]
+        pin_key_id: Option<String>,
+        /// Secret kind: password, api-key, token, private-key, connection-string, generic.
+        #[arg(long, default_value = "password")]
+        secret_kind: String,
+        /// Optional username/account for the attached sealed secret.
+        #[arg(long)]
+        secret_username: Option<String>,
+        /// Optional URL/host for the attached sealed secret.
+        #[arg(long)]
+        secret_url: Option<String>,
+        /// Optional notes for the attached sealed secret.
+        #[arg(long)]
+        secret_notes: Option<String>,
     },
 
     /// Edit an outline node's text with optimistic concurrency (--expect-rev).
-    #[command(after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Verify checksums daily\" --expect-rev rev_456 --author \"Agent A\"")]
+    #[command(after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Verify checksums daily\" --expect-rev rev_456 --author \"Agent A\"\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Rotated DB password\" --expect-rev rev_456 --attach-secret --secret-label \"DB root\" --pin-key-id <sha256-hex>")]
     Edit {
         /// Node ID (`node_<uuid>`).
         id: String,
@@ -145,6 +168,27 @@ enum Command {
         /// Author attribution.
         #[arg(long, default_value = "Owner")]
         author: String,
+        /// Atomically attach a write-only sealed secret (reads secret value from stdin).
+        #[arg(long)]
+        attach_secret: bool,
+        /// Label for the attached sealed secret (required with --attach-secret).
+        #[arg(long)]
+        secret_label: Option<String>,
+        /// Pinned 64-char hex SHA-256 fingerprint of the owner's public key.
+        #[arg(long, env = "RVAULTWIKI_PIN_KEY_ID")]
+        pin_key_id: Option<String>,
+        /// Secret kind: password, api-key, token, private-key, connection-string, generic.
+        #[arg(long, default_value = "password")]
+        secret_kind: String,
+        /// Optional username/account for the attached sealed secret.
+        #[arg(long)]
+        secret_username: Option<String>,
+        /// Optional URL/host for the attached sealed secret.
+        #[arg(long)]
+        secret_url: Option<String>,
+        /// Optional notes for the attached sealed secret.
+        #[arg(long)]
+        secret_notes: Option<String>,
     },
 
     /// Move or reorder an outline node under a parent with optimistic concurrency.
@@ -270,6 +314,63 @@ enum Command {
         #[arg(long, default_value = "Owner")]
         author: String,
     },
+    /// Write-only sealed secret drop-box (deposit, list metadata, or owner key setup).
+    #[command(after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key secret init-key --out-private-key owner-sealed.key\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"Admin password\" --pin-key-id <sha256-hex>\n  rvaultwiki-cli --vault team.vault --key-file team.key secret list --node node_123")]
+    Secret {
+        #[command(subcommand)]
+        cmd: SecretCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// Deposit a write-only sealed secret onto an outline node (reads value from stdin only).
+    #[command(after_help = "Examples:\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"VM root\" --pin-key-id <sha256-hex> --author \"Agent A\"\n  printf '%s\\n' \"$TOKEN\" | RVAULTWIKI_PIN_KEY_ID=<sha256-hex> rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"API token\" --kind api-key --no-sync")]
+    Drop {
+        /// Target outline node ID (`node_<uuid>`).
+        #[arg(long)]
+        node: String,
+        /// Human-readable label shown in the node reference and timeline.
+        #[arg(long)]
+        label: String,
+        /// Pinned 64-char hex SHA-256 fingerprint of the owner's public key.
+        #[arg(long, env = "RVAULTWIKI_PIN_KEY_ID")]
+        pin_key_id: Option<String>,
+        /// Secret kind: password, api-key, token, private-key, connection-string, generic.
+        #[arg(long, default_value = "password")]
+        kind: String,
+        /// Optional username/account.
+        #[arg(long)]
+        username: Option<String>,
+        /// Optional URL or hostname.
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional notes.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Author attribution.
+        #[arg(long, default_value = "Owner")]
+        author: String,
+        /// Skip syncing after depositing the sealed secret.
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// List non-secret metadata for deposited sealed secrets (never unseals).
+    #[command(after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key secret list\n  rvaultwiki-cli --vault team.vault --key-file team.key secret list --node node_123 --json")]
+    List {
+        /// Filter by outline node ID (`node_<uuid>`).
+        #[arg(long)]
+        node: Option<String>,
+    },
+
+    /// Owner helper: generate X25519 keypair, save passphrase-wrapped private key (0600), and publish public key to vault.
+    #[command(after_help = "Examples:\n  printf '%s\\n' \"$PASSPHRASE\" | rvaultwiki-cli --vault team.vault --key-file team.key secret init-key --out-private-key owner-sealed.key")]
+    InitKey {
+        /// Destination path for the passphrase-wrapped private key (must be outside the coordination vault).
+        #[arg(long)]
+        out_private_key: PathBuf,
+    },
 }
 
 #[derive(Serialize)]
@@ -375,6 +476,83 @@ fn open_vault(vault_path: &Path, key_file: Option<&Path>) -> Result<Vault, CliEr
             "Pass --key-file <path> (or set RVAULTWIKI_KEY_FILE), e.g.: rvaultwiki-cli --vault team.vault --key-file team.key list",
         ))
     }
+}
+
+
+fn parse_secret_kind(s: &str) -> Result<SecretKind, CliError> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "password" | "pass" => Ok(SecretKind::Password),
+        "api-key" | "api_key" | "apikey" => Ok(SecretKind::ApiKey),
+        "token" | "bearer" | "bearer-token" | "bearer_token" => Ok(SecretKind::BearerToken),
+        "private-key" | "private_key" | "privatekey" => Ok(SecretKind::PrivateKey),
+        "connection-string" | "connection_string" | "conn" => Ok(SecretKind::ConnectionString),
+        "generic" | "secret" | "generic-secret" | "generic_secret" => Ok(SecretKind::GenericSecret),
+        _ => Err(CliError::with_hint(
+            format!("Invalid secret kind \"{s}\"."),
+            "Valid kinds: password, api-key, token, private-key, connection-string, generic",
+        )),
+    }
+}
+
+fn require_pin_key_id(pin: Option<&str>, example: &str) -> Result<String, CliError> {
+    pin.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            CliError::with_hint(
+                "Missing pinned recipient key fingerprint (--pin-key-id or RVAULTWIKI_PIN_KEY_ID).",
+                example,
+            )
+        })
+}
+
+fn read_secret_from_stdin_or_tty(prompt: &str, empty_hint: &str) -> Result<Zeroizing<String>, CliError> {
+    let mut buf = Zeroizing::new(String::new());
+    if io::stdin().is_terminal() {
+        let val = rpassword::prompt_password(prompt)
+            .map_err(|e| CliError::msg(format!("failed to read secret input: {e}")))?;
+        *buf = val;
+    } else {
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::msg(format!("failed to read secret from stdin: {e}")))?;
+        if buf.ends_with('\n') {
+            buf.pop();
+            if buf.ends_with('\r') {
+                buf.pop();
+            }
+        }
+    }
+    if buf.is_empty() {
+        return Err(CliError::with_hint("Secret value must not be empty.", empty_hint));
+    }
+    Ok(buf)
+}
+
+fn write_private_key_file(path: &Path, contents: &[u8]) -> Result<(), CliError> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            CliError::with_hint(
+                format!("Refusing to overwrite existing private key file: {}", path.display()),
+                "Choose a new --out-private-key path or remove the existing file manually.",
+            )
+        } else {
+            CliError::msg(format!("failed to create {}: {e}", path.display()))
+        }
+    })?;
+    file.write_all(contents)
+        .map_err(|e| CliError::msg(format!("failed to write {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| CliError::msg(format!("failed to sync {}: {e}", path.display())))?;
+    Ok(())
 }
 
 fn parse_status(s: &str) -> Result<OutlineStatus, CliError> {
@@ -730,30 +908,175 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        Command::Add { parent, text, status, author, links, before, after } => {
+        Command::Add {
+            parent,
+            text,
+            status,
+            author,
+            links,
+            before,
+            after,
+            attach_secret,
+            secret_label,
+            pin_key_id,
+            secret_kind,
+            secret_username,
+            secret_url,
+            secret_notes,
+        } => {
             let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
             let st = parse_status(&status)?;
             let parsed_links = parse_links(&links)?;
-            let outcome = vault
-                .add_outline_node(
-                    parent.as_deref(),
-                    &text,
-                    st,
-                    &author,
-                    parsed_links,
-                    before.as_deref(),
-                    after.as_deref(),
-                )
-                .map_err(|e| CliError::msg(e.to_string()))?;
-            handle_mutation_outcome(cli.json, outcome)
+            if attach_secret {
+                let label = secret_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::with_hint(
+                            "Missing --secret-label with --attach-secret.",
+                            "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key add --text \"New VM\" --attach-secret --secret-label \"Root password\" --pin-key-id <sha256-hex>",
+                        )
+                    })?;
+                let pinned = require_pin_key_id(
+                    pin_key_id.as_deref(),
+                    "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key add --text \"New VM\" --attach-secret --secret-label \"Root password\" --pin-key-id <sha256-hex>",
+                )?;
+                let kind = parse_secret_kind(&secret_kind)?;
+                let value = read_secret_from_stdin_or_tty(
+                    "Secret value: ",
+                    "Pipe the secret value on stdin, e.g.: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli ...",
+                )?;
+                let payload = SealedSecretPayload {
+                    value,
+                    kind,
+                    username: secret_username,
+                    url: secret_url,
+                    notes: secret_notes.unwrap_or_default(),
+                };
+                let (outcome, dep) = vault
+                    .add_outline_node_with_secret(
+                        parent.as_deref(),
+                        &text,
+                        st,
+                        &author,
+                        parsed_links,
+                        before.as_deref(),
+                        after.as_deref(),
+                        label,
+                        &pinned,
+                        &payload,
+                    )
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                let warnings = match &outcome {
+                    OutlineMutationOutcome::Saved { warnings, .. } => warnings.clone(),
+                    _ => Vec::new(),
+                };
+                let human = format!(
+                    "saved {} (rev: {}, status: {}, secret_id: {})\n{}",
+                    dep.node.id, dep.rev.id, dep.node.status, dep.secret_id, dep.node.text
+                );
+                let data = serde_json::json!({
+                    "outcome": "saved",
+                    "node": dep.node,
+                    "rev": dep.rev,
+                    "secret_id": dep.secret_id,
+                    "reference": dep.reference,
+                });
+                emit_ok(cli.json, &data, &warnings, &human);
+                Ok(())
+            } else {
+                let outcome = vault
+                    .add_outline_node(
+                        parent.as_deref(),
+                        &text,
+                        st,
+                        &author,
+                        parsed_links,
+                        before.as_deref(),
+                        after.as_deref(),
+                    )
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                handle_mutation_outcome(cli.json, outcome)
+            }
         }
 
-        Command::Edit { id, text, expect_rev, author } => {
+        Command::Edit {
+            id,
+            text,
+            expect_rev,
+            author,
+            attach_secret,
+            secret_label,
+            pin_key_id,
+            secret_kind,
+            secret_username,
+            secret_url,
+            secret_notes,
+        } => {
             let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
-            let outcome = vault
-                .edit_outline_node(&id, &text, &author, Some(&expect_rev))
-                .map_err(|e| CliError::msg(e.to_string()))?;
-            handle_mutation_outcome(cli.json, outcome)
+            if attach_secret {
+                let label = secret_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        CliError::with_hint(
+                            "Missing --secret-label with --attach-secret.",
+                            "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Updated\" --expect-rev rev_456 --attach-secret --secret-label \"DB password\" --pin-key-id <sha256-hex>",
+                        )
+                    })?;
+                let pinned = require_pin_key_id(
+                    pin_key_id.as_deref(),
+                    "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Updated\" --expect-rev rev_456 --attach-secret --secret-label \"DB password\" --pin-key-id <sha256-hex>",
+                )?;
+                let kind = parse_secret_kind(&secret_kind)?;
+                let value = read_secret_from_stdin_or_tty(
+                    "Secret value: ",
+                    "Pipe the secret value on stdin, e.g.: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli ...",
+                )?;
+                let payload = SealedSecretPayload {
+                    value,
+                    kind,
+                    username: secret_username,
+                    url: secret_url,
+                    notes: secret_notes.unwrap_or_default(),
+                };
+                let (outcome, dep) = vault
+                    .edit_outline_node_with_secret(
+                        &id,
+                        &text,
+                        &author,
+                        Some(&expect_rev),
+                        label,
+                        &pinned,
+                        &payload,
+                    )
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                match (outcome, dep) {
+                    (OutlineMutationOutcome::Saved { warnings, .. }, Some(dep)) => {
+                        let human = format!(
+                            "saved {} (rev: {}, status: {}, secret_id: {})\n{}",
+                            dep.node.id, dep.rev.id, dep.node.status, dep.secret_id, dep.node.text
+                        );
+                        let data = serde_json::json!({
+                            "outcome": "saved",
+                            "node": dep.node,
+                            "rev": dep.rev,
+                            "secret_id": dep.secret_id,
+                            "reference": dep.reference,
+                        });
+                        emit_ok(cli.json, &data, &warnings, &human);
+                        Ok(())
+                    }
+                    (other, _) => handle_mutation_outcome(cli.json, other),
+                }
+            } else {
+                let outcome = vault
+                    .edit_outline_node(&id, &text, &author, Some(&expect_rev))
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                handle_mutation_outcome(cli.json, outcome)
+            }
         }
 
         Command::Move { id, parent, before, after, expect_rev, author } => {
@@ -882,9 +1205,134 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 res.page.id,
                 res.rev.id
             );
-            emit_ok(cli.json, &res, &[], &human);
+            emit_ok(cli.json, &res, &res.warnings, &human);
             Ok(())
         }
+
+        Command::Secret { cmd } => match cmd {
+            SecretCommand::InitKey { out_private_key } => {
+                let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+                if out_private_key.exists() {
+                    return Err(CliError::with_hint(
+                        format!("Refusing to overwrite existing private key file: {}", out_private_key.display()),
+                        "Choose a new --out-private-key path or remove the existing file manually.",
+                    ));
+                }
+                let passphrase = read_secret_from_stdin_or_tty(
+                    "Private key passphrase: ",
+                    "Pipe a passphrase on stdin, e.g.: printf '%s\\n' \"$PASSPHRASE\" | rvaultwiki-cli --vault team.vault --key-file team.key secret init-key --out-private-key owner-sealed.key",
+                )?;
+                let kp = SealedKeypair::generate();
+                let wrapped = kp
+                    .wrap(&passphrase, KdfParams::recommended())
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                let wrapped_json = serde_json::to_vec_pretty(&wrapped)
+                    .map_err(|e| CliError::msg(format!("failed to serialize wrapped key: {e}")))?;
+                write_private_key_file(&out_private_key, &wrapped_json)?;
+                let meta = kp.to_meta();
+                if let Err(e) = vault.set_sealed_secret_public_key(meta.clone()) {
+                    let _ = std::fs::remove_file(&out_private_key);
+                    return Err(CliError::msg(e.to_string()));
+                }
+                let data = serde_json::json!({
+                    "key_id": meta.key_id,
+                    "public_key": meta.public_key,
+                    "version": meta.version,
+                    "private_key_path": out_private_key.display().to_string(),
+                });
+                let human = format!(
+                    "initialized sealed secret recipient key\nkey_id: {}\nprivate_key_path: {}\nPin this key_id on agents via --pin-key-id or RVAULTWIKI_PIN_KEY_ID.",
+                    meta.key_id,
+                    out_private_key.display()
+                );
+                emit_ok(cli.json, &data, &[], &human);
+                Ok(())
+            }
+
+            SecretCommand::Drop {
+                node,
+                label,
+                pin_key_id,
+                kind,
+                username,
+                url,
+                notes,
+                author,
+                no_sync,
+            } => {
+                let pinned = require_pin_key_id(
+                    pin_key_id.as_deref(),
+                    "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"VM root\" --pin-key-id <sha256-hex>",
+                )?;
+                let secret_kind = parse_secret_kind(&kind)?;
+                let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+                let value = read_secret_from_stdin_or_tty(
+                    "Secret value: ",
+                    "Pipe the secret value on stdin, e.g.: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"VM root\" --pin-key-id <sha256-hex>",
+                )?;
+                let payload = SealedSecretPayload {
+                    value,
+                    kind: secret_kind,
+                    username,
+                    url,
+                    notes: notes.unwrap_or_default(),
+                };
+                let dep = vault
+                    .deposit_sealed_secret(&node, &label, &author, &pinned, &payload)
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                let mut synced = false;
+                if !no_sync {
+                    if let Some(cfg) = vault.sync_config().map_err(|e| CliError::msg(e.to_string()))? {
+                        let client = SyncClient::from_config(&cfg).map_err(|e| CliError::msg(e.to_string()))?;
+                        let _ = sync::sync_vault(&mut vault, &client)
+                            .await
+                            .map_err(|e| CliError::msg(e.to_string()))?;
+                        synced = true;
+                    }
+                }
+                let data = serde_json::json!({
+                    "secret_id": dep.secret_id,
+                    "reference": dep.reference,
+                    "node_id": dep.node.id,
+                    "rev_id": dep.rev.id,
+                    "synced": synced,
+                });
+                let human = format!(
+                    "deposited sealed secret {}\nreference: {}\nnode_id: {}\nrev_id: {}\nsynced: {}",
+                    dep.secret_id, dep.reference, dep.node.id, dep.rev.id, synced
+                );
+                emit_ok(cli.json, &data, &[], &human);
+                Ok(())
+            }
+
+            SecretCommand::List { node } => {
+                let vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+                let items = vault
+                    .list_sealed_secrets(node.as_deref())
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                let human = if items.is_empty() {
+                    "no sealed secrets found".to_string()
+                } else {
+                    items
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{}  {}  {}  [{}]  author={}  key_id={}...",
+                                s.id,
+                                format_utc(s.created_at),
+                                s.node_id,
+                                s.label,
+                                s.author,
+                                &s.key_id[..s.key_id.len().min(12)]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                emit_ok(cli.json, &items, &[], &human);
+                Ok(())
+            }
+        },
     }
 }
 
