@@ -493,6 +493,10 @@ pub struct OutlineArchiveResult {
     pub page: Page,
     pub archived_node_ids: Vec<String>,
     pub rev: OutlineRev,
+    #[serde(default)]
+    pub uncollected_secret_ids: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// One full-text search hit from an active outline node.

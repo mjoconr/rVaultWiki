@@ -26,6 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::{self, KdfParams, KeyBundle, SecretKey};
 use crate::invite::SyncInvite;
 use crate::model::*;
+use crate::sealed::{self, SealedKeypair, SealedSecretPayload, SEALED_SECRET_VERSION};
 use crate::outline::{
     self, OutlineArchiveResult, OutlineChangesResult, OutlineMutationOutcome, OutlinePruneReport,
     OutlineSearchHit, OutlineTimelineFilter, OutlineTree,
@@ -111,7 +112,7 @@ enum Decoded {
 }
 
 /// Record kinds this version understands (`RecordPayload`'s serde tags).
-const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta", "outline_node", "outline_rev"];
+const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta", "outline_node", "outline_rev", "sealed_secret"];
 
 /// Only the `kind` tag of a record (the `data` is skipped, not copied).
 #[derive(Deserialize)]
@@ -532,6 +533,9 @@ impl Vault {
                         RecordPayload::OutlineRev(_) => {
                             // Revisions are loaded lazily on demand and never indexed.
                         }
+                        RecordPayload::SealedSecret(_) => {
+                            // Sealed secrets are loaded lazily on demand and never indexed.
+                        }
                     }
                 }
                 Ok(Decoded::Unknown(kind)) => {
@@ -727,6 +731,7 @@ impl Vault {
             RecordPayload::Meta(_) => META_RECORD_ID.to_string(),
             RecordPayload::OutlineNode(n) => n.id.clone(),
             RecordPayload::OutlineRev(r) => r.id.clone(),
+            RecordPayload::SealedSecret(s) => s.id.clone(),
         };
         if inner != record_id {
             return Err(Error::Invalid("record id mismatch".into()));
@@ -2033,7 +2038,12 @@ impl Vault {
             rep.applied += 1;
             return Ok(());
         };
+        let is_sealed_secret = e.record_id.starts_with(SEALED_SECRET_PREFIX);
         if !local.dirty {
+            if is_sealed_secret && local.deleted && !e.deleted {
+                // Consumed sealed secrets are tombstone-wins and cannot be resurrected by stale copies.
+                return Ok(());
+            }
             if local.ciphertext != remote_ct || local.deleted != e.deleted {
                 take_remote(self)?;
                 if is_rev {
@@ -2053,6 +2063,11 @@ impl Vault {
                 rep.applied += 1;
             }
             (true, Some(remote)) => {
+                if is_sealed_secret {
+                    // Consumed sealed secrets are tombstone-wins; keep our local tombstone.
+                    rep.conflicts += 1;
+                    return Ok(());
+                }
                 // We deleted, they edited -> keep their edit (never lose notes).
                 take_remote(self)?;
                 if let RecordPayload::OutlineNode(ref remote_node) = remote {
@@ -2066,6 +2081,12 @@ impl Vault {
                 rep.conflicts += 1;
             }
             (false, None) => {
+                if is_sealed_secret {
+                    // Consumed sealed secrets are tombstone-wins; accept remote tombstone.
+                    take_remote(self)?;
+                    rep.applied += 1;
+                    return Ok(());
+                }
                 // They deleted, we edited -> keep ours (stays dirty, re-pushed).
                 if let Ok(RecordPayload::OutlineNode(local_node)) =
                     self.decrypt_payload(&e.record_id, &local.ciphertext)
@@ -2193,7 +2214,8 @@ impl Vault {
             RecordPayload::Attachment(_)
             | RecordPayload::Meta(_)
             | RecordPayload::OutlineNode(_)
-            | RecordPayload::OutlineRev(_) => return Ok(false),
+            | RecordPayload::OutlineRev(_)
+            | RecordPayload::SealedSecret(_) => return Ok(false),
         };
         let ts = now_ms();
         let payload = match payload {
@@ -3029,6 +3051,23 @@ impl Vault {
         let all: Vec<&OutlineNode> = self.outline_nodes.values().collect();
         let (markdown, branch_ids) = outline::render_outline_markdown(&all, root_id)
             .ok_or_else(|| Error::NotFound(format!("active outline node {root_id}")))?;
+        let branch_set: std::collections::HashSet<&str> =
+            branch_ids.iter().map(String::as_str).collect();
+        let uncollected_secret_ids: Vec<String> = self
+            .list_sealed_secrets(None)?
+            .into_iter()
+            .filter(|s| branch_set.contains(s.node_id.as_str()))
+            .map(|s| s.id)
+            .collect();
+        let archive_warnings = if uncollected_secret_ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "archived branch still has {} uncollected sealed secret(s): {}",
+                uncollected_secret_ids.len(),
+                uncollected_secret_ids.join(", ")
+            )]
+        };
         let root = self.outline_nodes[root_id].clone();
 
         let raw_name = page_name
@@ -3127,6 +3166,8 @@ impl Vault {
             page,
             archived_node_ids: branch_ids,
             rev,
+            uncollected_secret_ids,
+            warnings: archive_warnings,
         })
     }
 
@@ -3375,6 +3416,676 @@ impl Vault {
         self.write_row(&cid, ts, &self.device_id, false, &ct, None, true)?;
         self.record_rev_arrival(&cid)?;
         Ok(true)
+    }
+
+
+    // --------------------------------------------------------- sealed secrets
+
+    /// Return the published X25519 recipient public key metadata for write-only
+    /// sealed secrets, if configured on this vault.
+    pub fn sealed_secret_public_key(&self) -> Option<&SealedSecretKeyMeta> {
+        self.meta.sealed_secret_key.as_ref()
+    }
+
+    /// Publish (or rotate) the X25519 recipient public key for write-only sealed
+    /// secrets in [`VaultMeta`]. Owner-only when sync role is set.
+    pub fn set_sealed_secret_public_key(&mut self, pubkey_meta: SealedSecretKeyMeta) -> Result<()> {
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only the vault owner can set the sealed secret public key".into(),
+            ));
+        }
+        sealed::verify_key_meta(&pubkey_meta)?;
+        let mut m = self.meta.clone();
+        m.sealed_secret_key = Some(pubkey_meta);
+        self.set_meta(m)
+    }
+
+    /// Resolve and verify the vault's sealed secret public key against `pinned_key_id`.
+    fn resolve_verified_sealed_key(&self, pinned_key_id: &str) -> Result<([u8; 32], String)> {
+        let pinned = pinned_key_id.trim();
+        if pinned.is_empty() {
+            return Err(Error::Invalid(
+                "pinned key_id fingerprint is required to deposit a sealed secret".into(),
+            ));
+        }
+        let key_meta = self.meta.sealed_secret_key.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "vault has no sealed secret public key configured (owner must run `secret init-key` first)".into(),
+            )
+        })?;
+        let recipient_pk = sealed::verify_key_meta(key_meta)?;
+        if key_meta.key_id != pinned {
+            return Err(Error::Invalid(format!(
+                "sealed secret key_id mismatch: pinned {pinned}, vault has {}",
+                key_meta.key_id
+            )));
+        }
+        Ok((recipient_pk, key_meta.key_id.clone()))
+    }
+
+    fn append_secret_reference(text: &str, reference: &str) -> String {
+        if text.contains(reference) {
+            text.to_string()
+        } else if text.is_empty() {
+            reference.to_string()
+        } else {
+            format!("{text} {reference}")
+        }
+    }
+
+    /// Deposit a write-only sealed secret onto an existing active outline node.
+    ///
+    /// Verifies the vault's published public key matches `pinned_key_id` (and
+    /// `SHA-256(public_key)`), seals `payload`, writes `ssec_<uuid>`, appends
+    /// `[[secret:ssec_<uuid>|<label>]]` to the node text, and records a
+    /// `SecretAdd` revision — all in a single SQLite transaction. Never stores
+    /// secret plaintext in the node, revision, or search index.
+    pub fn deposit_sealed_secret(
+        &mut self,
+        node_id: &str,
+        label: &str,
+        author: &str,
+        pinned_key_id: &str,
+        payload: &SealedSecretPayload,
+    ) -> Result<SealedDepositResult> {
+        self.check_outline_writable()?;
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(Error::Invalid("sealed secret label must not be empty".into()));
+        }
+        if payload.value.is_empty() {
+            return Err(Error::Invalid("sealed secret value must not be empty".into()));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+
+        let (recipient_pk, key_id) = self.resolve_verified_sealed_key(pinned_key_id)?;
+        let current = self
+            .outline_nodes
+            .get(node_id)
+            .filter(|n| !n.deleted)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("active outline node {node_id}")))?;
+
+        let secret_id = SealedSecretRecord::new_id();
+        let reference = format!("[[secret:{secret_id}|{label}]]");
+        let sealed_ct = sealed::seal_secret(
+            &recipient_pk,
+            &self.vault_id,
+            &secret_id,
+            &current.id,
+            &key_id,
+            payload,
+        )?;
+
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let prev_text = current.text.clone();
+        let prev_head = current.head_rev.clone();
+        let mut node = current;
+        node.text = Self::append_secret_reference(&node.text, &reference);
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let secret_rec = SealedSecretRecord {
+            id: secret_id.clone(),
+            outline_id: node.outline_id.clone(),
+            node_id: node.id.clone(),
+            label: label.to_string(),
+            author: author.to_string(),
+            created_at: ts,
+            key_id,
+            version: SEALED_SECRET_VERSION,
+            ephemeral_public_key: crypto::b64(&sealed_ct.ephemeral_public_key),
+            nonce: crypto::b64(&sealed_ct.nonce),
+            sealed: crypto::b64(&sealed_ct.ciphertext),
+            device_id: self.device_id.clone(),
+        };
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: node.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::SecretAdd,
+            base_rev: Some(prev_head),
+            prev_text: Some(prev_text),
+            new_text: Some(node.text.clone()),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: Some(secret_id.clone()),
+            secret_label: Some(label.to_string()),
+        };
+
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(ts)?;
+            self.store_local(&secret_id, &RecordPayload::SealedSecret(secret_rec), ts)?;
+            self.store_local(&node.id, &RecordPayload::OutlineNode(node.clone()), ts)?;
+            self.store_local(&rev.id, &RecordPayload::OutlineRev(rev.clone()), ts)?;
+            self.record_rev_arrival(&rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        self.index.upsert_outline_node(&node);
+        self.outline_nodes.insert(node.id.clone(), node.clone());
+
+        Ok(SealedDepositResult {
+            secret_id,
+            reference,
+            node,
+            rev,
+        })
+    }
+
+    /// Atomically add a new outline node and deposit a write-only sealed secret
+    /// on it in a single SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_outline_node_with_secret(
+        &mut self,
+        parent_id: Option<&str>,
+        text: &str,
+        status: OutlineStatus,
+        author: &str,
+        links: Vec<OutlineLink>,
+        before_id: Option<&str>,
+        after_id: Option<&str>,
+        secret_label: &str,
+        pinned_key_id: &str,
+        payload: &SealedSecretPayload,
+    ) -> Result<(OutlineMutationOutcome, SealedDepositResult)> {
+        self.check_outline_writable()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::Invalid("outline node text must not be empty".into()));
+        }
+        let secret_label = secret_label.trim();
+        if secret_label.is_empty() {
+            return Err(Error::Invalid("sealed secret label must not be empty".into()));
+        }
+        if payload.value.is_empty() {
+            return Err(Error::Invalid("sealed secret value must not be empty".into()));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+
+        let (recipient_pk, key_id) = self.resolve_verified_sealed_key(pinned_key_id)?;
+
+        let node_id = OutlineNode::new_id();
+        let outline_id = match parent_id {
+            None => node_id.clone(),
+            Some(pid) => {
+                let parent = self
+                    .outline_nodes
+                    .get(pid)
+                    .filter(|p| !p.deleted)
+                    .ok_or_else(|| Error::NotFound(format!("parent outline node {pid}")))?;
+                parent.outline_id.clone()
+            }
+        };
+        let order_key = self.compute_sibling_order_key(parent_id, None, before_id, after_id)?;
+
+        let secret_id = SealedSecretRecord::new_id();
+        let reference = format!("[[secret:{secret_id}|{secret_label}]]");
+        let sealed_ct = sealed::seal_secret(
+            &recipient_pk,
+            &self.vault_id,
+            &secret_id,
+            &node_id,
+            &key_id,
+            payload,
+        )?;
+
+        let ts = now_ms();
+        let ts_secret = ts + 1;
+        let create_rev_id = OutlineRev::new_id();
+        let secret_rev_id = OutlineRev::new_id();
+        let final_text = Self::append_secret_reference(text, &reference);
+
+        let node = OutlineNode {
+            id: node_id.clone(),
+            outline_id: outline_id.clone(),
+            parent_id: parent_id.map(str::to_string),
+            order_key: order_key.clone(),
+            text: final_text.clone(),
+            status,
+            author: author.to_string(),
+            modified_by: author.to_string(),
+            created_at: ts,
+            modified_at: ts_secret,
+            deleted: false,
+            head_rev: secret_rev_id.clone(),
+            links,
+            device_id: self.device_id.clone(),
+        };
+
+        let create_rev = OutlineRev {
+            id: create_rev_id.clone(),
+            node_id: node_id.clone(),
+            outline_id: outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Create,
+            base_rev: None,
+            prev_text: None,
+            new_text: Some(text.to_string()),
+            prev_status: None,
+            new_status: Some(status),
+            prev_parent_id: None,
+            new_parent_id: parent_id.map(str::to_string),
+            prev_order_key: None,
+            new_order_key: Some(order_key),
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+
+        let secret_rev = OutlineRev {
+            id: secret_rev_id,
+            node_id: node_id.clone(),
+            outline_id: outline_id.clone(),
+            timestamp: ts_secret,
+            author: author.to_string(),
+            op: OutlineOp::SecretAdd,
+            base_rev: Some(create_rev_id.clone()),
+            prev_text: Some(text.to_string()),
+            new_text: Some(final_text),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: Some(secret_id.clone()),
+            secret_label: Some(secret_label.to_string()),
+        };
+
+        let secret_rec = SealedSecretRecord {
+            id: secret_id.clone(),
+            outline_id,
+            node_id,
+            label: secret_label.to_string(),
+            author: author.to_string(),
+            created_at: ts_secret,
+            key_id,
+            version: SEALED_SECRET_VERSION,
+            ephemeral_public_key: crypto::b64(&sealed_ct.ephemeral_public_key),
+            nonce: crypto::b64(&sealed_ct.nonce),
+            sealed: crypto::b64(&sealed_ct.ciphertext),
+            device_id: self.device_id.clone(),
+        };
+
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(ts)?;
+            self.store_local(&secret_id, &RecordPayload::SealedSecret(secret_rec), ts_secret)?;
+            self.store_local(&node.id, &RecordPayload::OutlineNode(node.clone()), ts_secret)?;
+            self.store_local(&create_rev_id, &RecordPayload::OutlineRev(create_rev), ts)?;
+            self.record_rev_arrival(&create_rev_id)?;
+            self.store_local(&secret_rev.id, &RecordPayload::OutlineRev(secret_rev.clone()), ts_secret)?;
+            self.record_rev_arrival(&secret_rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        self.index.upsert_outline_node(&node);
+        self.outline_nodes.insert(node.id.clone(), node.clone());
+
+        let warnings = Self::outline_text_warnings(text);
+        let outcome = OutlineMutationOutcome::Saved {
+            node: node.clone(),
+            rev: secret_rev.clone(),
+            warnings,
+        };
+        let deposit = SealedDepositResult {
+            secret_id,
+            reference,
+            node,
+            rev: secret_rev,
+        };
+        Ok((outcome, deposit))
+    }
+
+    /// Atomically edit an outline node's text and deposit a write-only sealed
+    /// secret on it in a single SQLite transaction.
+    ///
+    /// If `expect_rev` mismatches the node's current `head_rev`, records a
+    /// conflict revision and does NOT seal or store the secret.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_outline_node_with_secret(
+        &mut self,
+        id: &str,
+        new_text: &str,
+        author: &str,
+        expect_rev: Option<&str>,
+        secret_label: &str,
+        pinned_key_id: &str,
+        payload: &SealedSecretPayload,
+    ) -> Result<(OutlineMutationOutcome, Option<SealedDepositResult>)> {
+        self.check_outline_writable()?;
+        let new_text = new_text.trim();
+        if new_text.is_empty() {
+            return Err(Error::Invalid("outline node text must not be empty".into()));
+        }
+        let secret_label = secret_label.trim();
+        if secret_label.is_empty() {
+            return Err(Error::Invalid("sealed secret label must not be empty".into()));
+        }
+        if payload.value.is_empty() {
+            return Err(Error::Invalid("sealed secret value must not be empty".into()));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+
+        let (recipient_pk, key_id) = self.resolve_verified_sealed_key(pinned_key_id)?;
+        let current = self
+            .outline_nodes
+            .get(id)
+            .filter(|n| !n.deleted)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("active outline node {id}")))?;
+
+        if let Some(exp) = expect_rev {
+            if exp != current.head_rev {
+                let ts = self.next_timestamp(&current.id)?;
+                let conflict_rev = OutlineRev {
+                    id: OutlineRev::new_id(),
+                    node_id: current.id.clone(),
+                    outline_id: current.outline_id.clone(),
+                    timestamp: ts,
+                    author: author.to_string(),
+                    op: OutlineOp::Conflict,
+                    base_rev: Some(exp.to_string()),
+                    prev_text: Some(current.text.clone()),
+                    new_text: Some(new_text.to_string()),
+                    prev_status: None,
+                    new_status: None,
+                    prev_parent_id: None,
+                    new_parent_id: None,
+                    prev_order_key: None,
+                    new_order_key: None,
+                    conflict_of: Some(current.head_rev.clone()),
+                    secret_id: None,
+                    secret_label: None,
+                };
+                self.write_conflict_rev_tx(&conflict_rev)?;
+                return Ok((
+                    OutlineMutationOutcome::Conflict {
+                        current,
+                        conflict_rev,
+                    },
+                    None,
+                ));
+            }
+        }
+
+        let secret_id = SealedSecretRecord::new_id();
+        let reference = format!("[[secret:{secret_id}|{secret_label}]]");
+        let sealed_ct = sealed::seal_secret(
+            &recipient_pk,
+            &self.vault_id,
+            &secret_id,
+            &current.id,
+            &key_id,
+            payload,
+        )?;
+
+        let ts = self.next_timestamp(&current.id)?;
+        let text_changed = current.text != new_text;
+        let ts_secret = if text_changed { ts + 1 } else { ts };
+        let prev_text = current.text.clone();
+        let base_rev = current.head_rev.clone();
+        let final_text = Self::append_secret_reference(new_text, &reference);
+
+        let edit_rev = if text_changed {
+            Some(OutlineRev {
+                id: OutlineRev::new_id(),
+                node_id: current.id.clone(),
+                outline_id: current.outline_id.clone(),
+                timestamp: ts,
+                author: author.to_string(),
+                op: OutlineOp::Edit,
+                base_rev: Some(base_rev.clone()),
+                prev_text: Some(prev_text),
+                new_text: Some(new_text.to_string()),
+                prev_status: None,
+                new_status: None,
+                prev_parent_id: None,
+                new_parent_id: None,
+                prev_order_key: None,
+                new_order_key: None,
+                conflict_of: None,
+                secret_id: None,
+                secret_label: None,
+            })
+        } else {
+            None
+        };
+
+        let secret_base_rev = edit_rev
+            .as_ref()
+            .map(|r| r.id.clone())
+            .unwrap_or(base_rev);
+        let secret_rev_id = OutlineRev::new_id();
+        let secret_rev = OutlineRev {
+            id: secret_rev_id.clone(),
+            node_id: current.id.clone(),
+            outline_id: current.outline_id.clone(),
+            timestamp: ts_secret,
+            author: author.to_string(),
+            op: OutlineOp::SecretAdd,
+            base_rev: Some(secret_base_rev),
+            prev_text: Some(new_text.to_string()),
+            new_text: Some(final_text.clone()),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: Some(secret_id.clone()),
+            secret_label: Some(secret_label.to_string()),
+        };
+
+        let mut node = current;
+        node.text = final_text;
+        node.modified_by = author.to_string();
+        node.modified_at = ts_secret;
+        node.head_rev = secret_rev_id;
+        node.device_id = self.device_id.clone();
+
+        let secret_rec = SealedSecretRecord {
+            id: secret_id.clone(),
+            outline_id: node.outline_id.clone(),
+            node_id: node.id.clone(),
+            label: secret_label.to_string(),
+            author: author.to_string(),
+            created_at: ts_secret,
+            key_id,
+            version: SEALED_SECRET_VERSION,
+            ephemeral_public_key: crypto::b64(&sealed_ct.ephemeral_public_key),
+            nonce: crypto::b64(&sealed_ct.nonce),
+            sealed: crypto::b64(&sealed_ct.ciphertext),
+            device_id: self.device_id.clone(),
+        };
+
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(ts)?;
+            self.store_local(&secret_id, &RecordPayload::SealedSecret(secret_rec), ts_secret)?;
+            self.store_local(&node.id, &RecordPayload::OutlineNode(node.clone()), ts_secret)?;
+            if let Some(ref er) = edit_rev {
+                self.store_local(&er.id, &RecordPayload::OutlineRev(er.clone()), ts)?;
+                self.record_rev_arrival(&er.id)?;
+            }
+            self.store_local(&secret_rev.id, &RecordPayload::OutlineRev(secret_rev.clone()), ts_secret)?;
+            self.record_rev_arrival(&secret_rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        self.index.upsert_outline_node(&node);
+        self.outline_nodes.insert(node.id.clone(), node.clone());
+
+        let warnings = Self::outline_text_warnings(new_text);
+        let outcome = OutlineMutationOutcome::Saved {
+            node: node.clone(),
+            rev: secret_rev.clone(),
+            warnings,
+        };
+        let deposit = SealedDepositResult {
+            secret_id,
+            reference,
+            node,
+            rev: secret_rev,
+        };
+        Ok((outcome, Some(deposit)))
+    }
+
+    /// Lazily list non-secret metadata for active `ssec_` records (never unseals).
+    pub fn list_sealed_secrets(&self, node_id: Option<&str>) -> Result<Vec<SealedSecretSummary>> {
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT record_id, ciphertext FROM records WHERE deleted = 0 AND record_id LIKE 'ssec_%'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for (id, ct) in rows {
+            let Ok(RecordPayload::SealedSecret(rec)) = self.decrypt_payload(&id, &ct) else {
+                continue;
+            };
+            if let Some(target) = node_id {
+                if rec.node_id != target {
+                    continue;
+                }
+            }
+            out.push(SealedSecretSummary {
+                id: rec.id,
+                outline_id: rec.outline_id,
+                node_id: rec.node_id,
+                label: rec.label,
+                author: rec.author,
+                created_at: rec.created_at,
+                key_id: rec.key_id,
+            });
+        }
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    /// Owner-side decryption of a sealed secret using the recipient [`SealedKeypair`].
+    pub fn unseal_sealed_secret(
+        &self,
+        secret_id: &str,
+        private_key: &SealedKeypair,
+    ) -> Result<(SealedSecretRecord, SealedSecretPayload)> {
+        if !secret_id.starts_with(SEALED_SECRET_PREFIX) {
+            return Err(Error::Invalid(format!(
+                "invalid sealed secret id: {secret_id}"
+            )));
+        }
+        let row = self
+            .row(secret_id)?
+            .filter(|r| !r.deleted)
+            .ok_or_else(|| Error::NotFound(format!("sealed secret {secret_id}")))?;
+        let payload = self.decrypt_payload(secret_id, &row.ciphertext)?;
+        let RecordPayload::SealedSecret(rec) = payload else {
+            return Err(Error::Invalid(format!("record {secret_id} is not a sealed secret")));
+        };
+        let plain = sealed::unseal_record(private_key, &self.vault_id, &rec)?;
+        Ok((rec, plain))
+    }
+
+    /// Consume (delete) a sealed secret by writing an authenticated tombstone
+    /// and logging an `OutlineOp::SecretRemove` revision in one transaction.
+    ///
+    /// Consumed sealed secrets are tombstone-wins during sync so stale offline
+    /// copies cannot resurrect them.
+    pub fn consume_sealed_secret(&mut self, secret_id: &str, author: &str) -> Result<()> {
+        self.check_outline_writable()?;
+        if !secret_id.starts_with(SEALED_SECRET_PREFIX) {
+            return Err(Error::Invalid(format!(
+                "invalid sealed secret id: {secret_id}"
+            )));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let row = self
+            .row(secret_id)?
+            .filter(|r| !r.deleted)
+            .ok_or_else(|| Error::NotFound(format!("sealed secret {secret_id}")))?;
+        let payload = self.decrypt_payload(secret_id, &row.ciphertext)?;
+        let RecordPayload::SealedSecret(rec) = payload else {
+            return Err(Error::Invalid(format!("record {secret_id} is not a sealed secret")));
+        };
+
+        let ts = now_ms().max(row.updated_at + 1);
+        let rev = OutlineRev {
+            id: OutlineRev::new_id(),
+            node_id: rec.node_id,
+            outline_id: rec.outline_id,
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::SecretRemove,
+            base_rev: None,
+            prev_text: None,
+            new_text: None,
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: Some(rec.id),
+            secret_label: Some(rec.label),
+        };
+
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(ts)?;
+            self.store_tombstone(secret_id)?;
+            self.store_local(&rev.id, &RecordPayload::OutlineRev(rev.clone()), ts)?;
+            self.record_rev_arrival(&rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Deterministic conflict revision when one side tombstoned an `OutlineNode`

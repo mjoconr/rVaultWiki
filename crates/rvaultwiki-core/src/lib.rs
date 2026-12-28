@@ -18,6 +18,7 @@ pub mod membership;
 pub mod model;
 pub mod outline;
 pub mod pairing;
+pub mod sealed;
 pub mod secrets;
 pub mod sse;
 pub mod sync;

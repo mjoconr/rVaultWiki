@@ -302,6 +302,17 @@ pub struct AttachmentInfo {
     pub created_at: i64,
 }
 
+/// Public X25519 recipient key published in [`VaultMeta`] for write-only sealed secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct SealedSecretKeyMeta {
+    /// Base64-encoded 32-byte X25519 public key.
+    pub public_key: String,
+    /// Deterministic 64-char lowercase hex SHA-256 fingerprint of the raw public key.
+    pub key_id: String,
+    #[zeroize(skip)]
+    pub version: u32,
+}
+
 /// Synced, vault-wide metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 pub struct VaultMeta {
@@ -327,6 +338,9 @@ pub struct VaultMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[zeroize(skip)]
     pub outline_version: Option<u32>,
+    /// Published X25519 public key for write-only sealed secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_secret_key: Option<SealedSecretKeyMeta>,
 }
 
 impl Default for VaultMeta {
@@ -339,6 +353,7 @@ impl Default for VaultMeta {
             autolink_camelcase: true,
             ignored_autolink_words: Vec::new(),
             outline_version: None,
+            sealed_secret_key: None,
         }
     }
 }
@@ -597,6 +612,56 @@ impl OutlineRev {
         format!("{OUTLINE_REV_PREFIX}cf_{hex}")
     }
 }
+/// One write-only sealed secret deposited on an outline node (`ssec_<uuid>`).
+///
+/// Its inner `sealed` payload is encrypted to the vault owner's X25519 public
+/// key so agents with access to the coordination vault can deposit credentials
+/// without ever being able to unseal them. Never indexed in full-text search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct SealedSecretRecord {
+    pub id: String,
+    pub outline_id: String,
+    pub node_id: String,
+    pub label: String,
+    pub author: String,
+    pub created_at: i64,
+    pub key_id: String,
+    #[zeroize(skip)]
+    pub version: u32,
+    pub ephemeral_public_key: String,
+    pub nonce: String,
+    pub sealed: String,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl SealedSecretRecord {
+    pub fn new_id() -> String {
+        format!("{SEALED_SECRET_PREFIX}{}", Uuid::new_v4())
+    }
+}
+
+/// Non-secret metadata for a [`SealedSecretRecord`] (returned by list calls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedSecretSummary {
+    pub id: String,
+    pub outline_id: String,
+    pub node_id: String,
+    pub label: String,
+    pub author: String,
+    pub created_at: i64,
+    pub key_id: String,
+}
+
+/// Result of depositing a write-only sealed secret onto an outline node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedDepositResult {
+    pub secret_id: String,
+    pub reference: String,
+    pub node: OutlineNode,
+    pub rev: OutlineRev,
+}
+
 /// One decrypted record as stored inside a ciphertext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -607,6 +672,7 @@ pub enum RecordPayload {
     Meta(VaultMeta),
     OutlineNode(OutlineNode),
     OutlineRev(OutlineRev),
+    SealedSecret(SealedSecretRecord),
 }
 
 impl RecordPayload {
@@ -619,6 +685,7 @@ impl RecordPayload {
             RecordPayload::Meta(m) => (m.updated_at, &m.device_id),
             RecordPayload::OutlineNode(n) => (n.modified_at, &n.device_id),
             RecordPayload::OutlineRev(r) => (r.timestamp, ""),
+            RecordPayload::SealedSecret(s) => (s.created_at, &s.device_id),
         }
     }
 }

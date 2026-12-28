@@ -37,6 +37,8 @@ rand = "0.8"
 base64 = "0.22"
 regex = "1"
 sha2 = "0.10"
+hkdf = "0.12"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "zeroize"] }
 url = "2"
 plist = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
