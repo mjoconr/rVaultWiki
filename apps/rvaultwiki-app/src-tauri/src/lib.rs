@@ -15,12 +15,15 @@
 //!   `authorize_secret_access` succeeds.
 
 mod live_sync;
+mod mounts;
+mod outliner;
 mod pairing;
 mod quick_unlock;
 mod shared;
 mod updater;
 mod vaults;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex as StdMutex, OnceLock};
@@ -176,8 +179,10 @@ fn today() -> LocalDay {
     local_day_at(unix_now_secs())
 }
 
-struct AppState {
-    vault: Mutex<Option<Vault>>,
+pub(crate) struct AppState {
+    pub(crate) vault: Mutex<Option<Vault>>,
+    pub(crate) mounted_vaults: Mutex<HashMap<String, mounts::MountedVaultState>>,
+    pub(crate) sealed_keypair: StdMutex<Option<rvaultwiki_core::sealed::SealedKeypair>>,
     last_activity: StdMutex<Instant>,
     /// Idle minutes before auto-lock (from the vault's UI state).
     auto_lock_minutes: AtomicU32,
@@ -201,6 +206,8 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             vault: Mutex::new(None),
+            mounted_vaults: Mutex::new(HashMap::new()),
+            sealed_keypair: StdMutex::new(None),
             last_activity: StdMutex::new(Instant::now()),
             auto_lock_minutes: AtomicU32::new(10),
             lock_daily: AtomicBool::new(true),
@@ -236,6 +243,8 @@ impl AppState {
             // Start listening for live updates if this vault syncs.
             live_sync::restart(app).await;
             shared::restart_status_checks(app).await;
+            // Automatically open any mounted shared vaults stored in this primary vault.
+            mounts::open_all_mounts(app).await;
         }
     }
 
@@ -244,6 +253,10 @@ impl AppState {
     async fn lock_all(&self) {
         self.live.stop();
         self.status.stop();
+        mounts::stop_and_clear_all(self).await;
+        if let Ok(mut kp) = self.sealed_keypair.lock() {
+            *kp = None;
+        }
         *self.vault.lock().await = None;
         self.with_secret_auth(SecretAuth::clear);
         if let Ok(mut d) = self.unlocked_on.lock() {
@@ -291,7 +304,7 @@ impl AppState {
             + BACKEND_GRACE
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         if let Ok(mut t) = self.last_activity.lock() {
             *t = Instant::now();
         }
@@ -580,7 +593,7 @@ pub(crate) fn new_vault_path(dir: &Path, name: &str) -> PathBuf {
 
 /// Only allow opening vault files that live in our vault directory, or that
 /// the user added with "Open Existing Vault…" (desktop).
-fn checked_vault_path(app: &AppHandle, path: &str) -> CmdResult<PathBuf> {
+pub(crate) fn checked_vault_path(app: &AppHandle, path: &str) -> CmdResult<PathBuf> {
     let dir = vault_dir(app)?.canonicalize().map_err(|e| e.to_string())?;
     if let Ok(p) = check_in_dir(&dir, path) {
         return Ok(p);
@@ -655,7 +668,7 @@ pub(crate) fn local_vault_with_id(dir: &Path, vault_id: &str) -> Option<PathBuf>
     scan(dir).or_else(|| scan(&vaults::member_dir(dir)))
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|e| e.to_string())
@@ -669,6 +682,40 @@ macro_rules! with_vault {
             .as_mut()
             .ok_or_else(|| "Vault is locked".to_string())?;
         $body
+    }};
+}
+
+macro_rules! with_target_vault {
+    ($state:expr, $vault_id:expr, $v:ident => $body:expr) => {{
+        $state.touch();
+        let vid_opt: Option<&str> = $vault_id.as_deref();
+        let is_primary = match vid_opt {
+            None => true,
+            Some(vid) => {
+                let guard = $state.vault.lock().await;
+                let primary = guard.as_ref().ok_or_else(|| "Vault is locked".to_string())?;
+                primary.vault_id() == vid
+            }
+        };
+        if is_primary {
+            let mut guard = $state.vault.lock().await;
+            let $v = guard
+                .as_mut()
+                .ok_or_else(|| "Vault is locked".to_string())?;
+            $body
+        } else {
+            let vid = vid_opt.unwrap();
+            let mut map = $state.mounted_vaults.lock().await;
+            let st = map
+                .get_mut(vid)
+                .ok_or_else(|| "Mounted vault not found".to_string())?;
+            let $v = st.vault.as_mut().ok_or_else(|| {
+                st.error
+                    .clone()
+                    .unwrap_or_else(|| "Mounted vault is not open".to_string())
+            })?;
+            $body
+        }
     }};
 }
 
@@ -992,19 +1039,19 @@ async fn export_vault_backup(state: State<'_, AppState>, dest_path: String) -> C
 // ------------------------------------------------------------------ pages
 
 #[tauri::command]
-async fn list_pages(state: State<'_, AppState>) -> CmdResult<Vec<PageRef>> {
-    with_vault!(state, v => Ok(v.list_pages()))
+async fn list_pages(state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<Vec<PageRef>> {
+    with_target_vault!(state, vault_id, v => Ok(v.list_pages()))
 }
 
 #[tauri::command]
-async fn recent_pages(state: State<'_, AppState>, limit: Option<usize>) -> CmdResult<Vec<PageRef>> {
-    with_vault!(state, v => Ok(v.recent_pages(limit.unwrap_or(20).min(200))))
+async fn recent_pages(state: State<'_, AppState>, limit: Option<usize>, vault_id: Option<String>) -> CmdResult<Vec<PageRef>> {
+    with_target_vault!(state, vault_id, v => Ok(v.recent_pages(limit.unwrap_or(20).min(200))))
 }
 
 #[tauri::command]
-async fn get_page(state: State<'_, AppState>, id: String) -> CmdResult<PageBundle> {
+async fn get_page(state: State<'_, AppState>, id: String, vault_id: Option<String>) -> CmdResult<PageBundle> {
     let id = parse_id(&id)?;
-    with_vault!(state, v => bundle(v, id))
+    with_target_vault!(state, vault_id, v => bundle(v, id))
 }
 
 /// Open a page by name or alias, creating it when `create` is set
@@ -1014,8 +1061,9 @@ async fn open_page_by_name(
     state: State<'_, AppState>,
     name: String,
     create: bool,
+    vault_id: Option<String>,
 ) -> CmdResult<Option<Uuid>> {
-    with_vault!(state, v => {
+    with_target_vault!(state, vault_id, v => {
         if let Some(p) = v.page_by_name(&name) {
             return Ok(Some(p.id));
         }
@@ -1032,13 +1080,14 @@ async fn create_page(
     state: State<'_, AppState>,
     name: String,
     body_md: Option<String>,
+    vault_id: Option<String>,
 ) -> CmdResult<Page> {
-    with_vault!(state, v => v.create_page(&name, body_md.as_deref().unwrap_or("")).map_err(friendly))
+    with_target_vault!(state, vault_id, v => v.create_page(&name, body_md.as_deref().unwrap_or("")).map_err(friendly))
 }
 
 #[tauri::command]
-async fn save_page(state: State<'_, AppState>, update: PageUpdate) -> CmdResult<PageBundle> {
-    with_vault!(state, v => {
+async fn save_page(state: State<'_, AppState>, update: PageUpdate, vault_id: Option<String>) -> CmdResult<PageBundle> {
+    with_target_vault!(state, vault_id, v => {
         let edit = PageEdit {
             id: update.id,
             display_name: update.display_name,
@@ -1065,9 +1114,9 @@ async fn save_page(state: State<'_, AppState>, update: PageUpdate) -> CmdResult<
 }
 
 #[tauri::command]
-async fn delete_page(state: State<'_, AppState>, id: String) -> CmdResult<VaultInfo> {
+async fn delete_page(state: State<'_, AppState>, id: String, vault_id: Option<String>) -> CmdResult<VaultInfo> {
     let id = parse_id(&id)?;
-    with_vault!(state, v => {
+    with_target_vault!(state, vault_id, v => {
         v.delete_page(id).map_err(friendly)?;
         v.ensure_default_page().map_err(friendly)?;
         Ok(info(v))
@@ -1232,16 +1281,17 @@ async fn search(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
+    vault_id: Option<String>,
 ) -> CmdResult<Vec<SearchHit>> {
-    with_vault!(state, v => Ok(v.search(&query, limit.unwrap_or(50).min(500))))
+    with_target_vault!(state, vault_id, v => Ok(v.search(&query, limit.unwrap_or(50).min(500))))
 }
 
 // ------------------------------------------------------------------ secrets
 
 #[tauri::command]
-async fn list_secrets(state: State<'_, AppState>, page_id: String) -> CmdResult<Vec<SecretView>> {
+async fn list_secrets(state: State<'_, AppState>, page_id: String, vault_id: Option<String>) -> CmdResult<Vec<SecretView>> {
     let id = parse_id(&page_id)?;
-    with_vault!(state, v => Ok(v.secrets_for(id).into_iter().map(SecretView::from).collect()))
+    with_target_vault!(state, vault_id, v => Ok(v.secrets_for(id).into_iter().map(SecretView::from).collect()))
 }
 
 /// Explicit **Show**: the only path that sends a secret value to the UI.
@@ -1250,10 +1300,11 @@ async fn reveal_secret(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    vault_id: Option<String>,
 ) -> CmdResult<String> {
     let id = parse_id(&id)?;
     require_secret_access(&app, &state, id).await?;
-    with_vault!(state, v => v.secret(id).map(|s| s.value.to_string()).ok_or_else(|| "Secret not found".to_string()))
+    with_target_vault!(state, vault_id, v => v.secret(id).map(|s| s.value.to_string()).ok_or_else(|| "Secret not found".to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1366,10 +1417,11 @@ async fn copy_secret(
     state: State<'_, AppState>,
     id: String,
     clear_after_secs: Option<u64>,
+    vault_id: Option<String>,
 ) -> CmdResult<()> {
     let id = parse_id(&id)?;
     require_secret_access(&app, &state, id).await?;
-    let value = with_vault!(state, v => v.secret(id).map(|s| s.value.clone()).ok_or_else(|| "Secret not found".to_string()))?;
+    let value = with_target_vault!(state, vault_id, v => v.secret(id).map(|s| s.value.clone()).ok_or_else(|| "Secret not found".to_string()))?;
     put_secret_on_clipboard(&app, &state, value, clear_after_secs)
 }
 
@@ -1381,7 +1433,7 @@ async fn read_clipboard_text(app: AppHandle, state: State<'_, AppState>) -> CmdR
     app.clipboard().read_text().map_err(|e| e.to_string())
 }
 
-fn put_secret_on_clipboard(
+pub(crate) fn put_secret_on_clipboard(
     app: &AppHandle,
     state: &AppState,
     text: Zeroizing<String>,
@@ -1814,7 +1866,7 @@ pub(crate) async fn after_password_unlock(app: &AppHandle, state: &AppState) {
 }
 
 /// Gate for `reveal_secret` / `copy_secret`.
-async fn require_secret_access(app: &AppHandle, state: &AppState, id: Uuid) -> CmdResult<()> {
+pub(crate) async fn require_secret_access(app: &AppHandle, state: &AppState, id: Uuid) -> CmdResult<()> {
     let (mode, _, _) = secret_auth_mode(app, state).await?;
     if state.with_secret_auth(|a| a.allow(id, mode.fast(), Instant::now())) {
         Ok(())
@@ -2047,7 +2099,16 @@ async fn clear_sync_config(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 }
 
 #[tauri::command]
-async fn sync_now(app: AppHandle, state: State<'_, AppState>) -> CmdResult<SyncReport> {
+async fn sync_now(app: AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<SyncReport> {
+    if let Some(ref vid) = vault_id {
+        let is_primary = {
+            let guard = state.vault.lock().await;
+            guard.as_ref().map(|v| v.vault_id() == vid).unwrap_or(false)
+        };
+        if !is_primary {
+            return mounts::sync_mounted_vault(&app, &state, vid).await;
+        }
+    }
     // Visible to the live-sync watcher so it doesn't start a second sync.
     let _running = state.live.begin_manual();
     let vault_id = with_vault!(state, v => Ok::<_, String>(v.vault_id().to_string()))?;
@@ -2770,6 +2831,28 @@ pub fn run() {
             updater::app_version,
             updater::check_for_update,
             updater::install_update,
+            mounts::list_mounted_vaults,
+            mounts::mount_shared_vault,
+            mounts::unmount_shared_vault,
+            outliner::list_outlines,
+            outliner::get_outline_tree,
+            outliner::add_outline_node,
+            outliner::edit_outline_node,
+            outliner::set_outline_status,
+            outliner::move_outline_node,
+            outliner::delete_outline_node,
+            outliner::restore_outline_node,
+            outliner::archive_outline_branch,
+            outliner::get_outline_timeline,
+            outliner::prune_outline_revisions,
+            outliner::search_outline,
+            outliner::sealed_secret_key_status,
+            outliner::init_sealed_secret_key,
+            outliner::publish_sealed_secret_key,
+            outliner::list_sealed_secrets,
+            outliner::reveal_sealed_secret,
+            outliner::copy_sealed_secret,
+            outliner::move_sealed_secret_to_primary,
         ])
         .build(tauri::generate_context!())
         .expect("error while building rVaultWiki");
