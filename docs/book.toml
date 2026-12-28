@@ -1,0 +1,13 @@
+[book]
+title = "rVaultWiki Manual"
+description = "Usage and manual for rVaultWiki, an encrypted personal and shared wiki with an agent coordination outliner"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+site-url = "/rVaultWiki/"
+git-repository-url = "https://github.com/mjoconr/rVaultWiki"
+edit-url-template = "https://github.com/mjoconr/rVaultWiki/edit/main/docs/{path}"
