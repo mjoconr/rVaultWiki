@@ -16,6 +16,7 @@ pub mod error;
 pub mod invite;
 pub mod membership;
 pub mod model;
+pub mod outline;
 pub mod pairing;
 pub mod secrets;
 pub mod sse;

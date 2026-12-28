@@ -26,6 +26,10 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::{self, KdfParams, KeyBundle, SecretKey};
 use crate::invite::SyncInvite;
 use crate::model::*;
+use crate::outline::{
+    self, OutlineArchiveResult, OutlineChangesResult, OutlineMutationOutcome, OutlinePruneReport,
+    OutlineSearchHit, OutlineTimelineFilter, OutlineTree,
+};
 use crate::secrets::{self, SecretCandidate, SecretMeta};
 use crate::sync::{valid_vault_id, validate_server_url, Envelope};
 use crate::wiki::{LinkCache, LinkMatcher, LinkRules, LinkSpan, PageRef, SearchHit, SearchIndex};
@@ -34,6 +38,7 @@ use crate::{format_utc, now_ms, Error, Result};
 const FORMAT: i64 = 1;
 const SYNC_CONFIG_AAD_ID: &str = "__sync_config__";
 const UI_STATE_AAD_ID: &str = "__ui_state__";
+const OUTLINE_ARRIVAL_AAD_ID: &str = "__outline_arrival_log__";
 
 /// Per-vault sync settings (stored encrypted in the local vault file only).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +111,7 @@ enum Decoded {
 }
 
 /// Record kinds this version understands (`RecordPayload`'s serde tags).
-const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta"];
+const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta", "outline_node", "outline_rev"];
 
 /// Only the `kind` tag of a record (the `data` is skipped, not copied).
 #[derive(Deserialize)]
@@ -169,6 +174,12 @@ pub struct VaultStats {
     pub pages_with_detected_secrets: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct OutlineArrivalLog {
+    next_seq: u64,
+    entries: Vec<(u64, String)>,
+}
+
 struct RecordRow {
     updated_at: i64,
     device_id: String,
@@ -189,6 +200,7 @@ pub struct Vault {
     pages: HashMap<Uuid, Page>,
     secrets: HashMap<Uuid, PageSecret>,
     attachments: HashMap<Uuid, Attachment>,
+    outline_nodes: HashMap<String, OutlineNode>,
     index: SearchIndex,
     /// Derived link/secret-flag caches (RAM only; wiped with the vault).
     cache: Mutex<LinkCache>,
@@ -391,6 +403,7 @@ impl Vault {
             pages: HashMap::new(),
             secrets: HashMap::new(),
             attachments: HashMap::new(),
+            outline_nodes: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
             unreadable: Vec::new(),
@@ -454,6 +467,7 @@ impl Vault {
             pages: HashMap::new(),
             secrets: HashMap::new(),
             attachments: HashMap::new(),
+            outline_nodes: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
             unreadable: Vec::new(),
@@ -488,7 +502,10 @@ impl Vault {
         let mut readable = 0usize;
         let mut auth_failed = 0usize;
         for (id, ct) in rows {
-            if id == KEYRING_RECORD_ID {
+            if id == KEYRING_RECORD_ID
+                || id.starts_with(OUTLINE_REV_PREFIX)
+                || id.starts_with(SEALED_SECRET_PREFIX)
+            {
                 continue;
             }
             match self.decode_payload(&id, &ct) {
@@ -506,6 +523,15 @@ impl Vault {
                             self.attachments.insert(a.id, a);
                         }
                         RecordPayload::Meta(m) => self.meta = m,
+                        RecordPayload::OutlineNode(n) => {
+                            if !n.deleted {
+                                self.index.upsert_outline_node(&n);
+                            }
+                            self.outline_nodes.insert(n.id.clone(), n);
+                        }
+                        RecordPayload::OutlineRev(_) => {
+                            // Revisions are loaded lazily on demand and never indexed.
+                        }
                     }
                 }
                 Ok(Decoded::Unknown(kind)) => {
@@ -557,9 +583,13 @@ impl Vault {
         for a in self.attachments.values_mut() {
             a.zeroize();
         }
+        for n in self.outline_nodes.values_mut() {
+            n.zeroize();
+        }
         self.pages.clear();
         self.secrets.clear();
         self.attachments.clear();
+        self.outline_nodes.clear();
         self.meta.zeroize();
         self.index.clear();
         self.cache().clear();
@@ -695,6 +725,8 @@ impl Vault {
             RecordPayload::Secret(s) => s.id.to_string(),
             RecordPayload::Attachment(a) => a.id.to_string(),
             RecordPayload::Meta(_) => META_RECORD_ID.to_string(),
+            RecordPayload::OutlineNode(n) => n.id.clone(),
+            RecordPayload::OutlineRev(r) => r.id.clone(),
         };
         if inner != record_id {
             return Err(Error::Invalid("record id mismatch".into()));
@@ -1992,14 +2024,21 @@ impl Vault {
                 false,
             )
         };
+        let is_rev = matches!(remote, Some(RecordPayload::OutlineRev(_)));
         let Some(local) = self.row(&e.record_id)? else {
             take_remote(self)?;
+            if is_rev {
+                self.record_rev_arrival(&e.record_id)?;
+            }
             rep.applied += 1;
             return Ok(());
         };
         if !local.dirty {
             if local.ciphertext != remote_ct || local.deleted != e.deleted {
                 take_remote(self)?;
+                if is_rev {
+                    self.record_rev_arrival(&e.record_id)?;
+                }
                 rep.applied += 1;
             }
             return Ok(());
@@ -2013,51 +2052,111 @@ impl Vault {
                 take_remote(self)?;
                 rep.applied += 1;
             }
-            (true, Some(_)) => {
-                // We deleted, they edited → keep their edit (never lose notes).
+            (true, Some(remote)) => {
+                // We deleted, they edited -> keep their edit (never lose notes).
                 take_remote(self)?;
+                if let RecordPayload::OutlineNode(ref remote_node) = remote {
+                    if self.store_outline_tombstone_conflict_rev(remote_node, &local.device_id, local.updated_at)? {
+                        rep.conflict_copies += 1;
+                    }
+                } else if matches!(remote, RecordPayload::OutlineRev(_)) {
+                    self.record_rev_arrival(&e.record_id)?;
+                }
                 rep.applied += 1;
                 rep.conflicts += 1;
             }
             (false, None) => {
-                // They deleted, we edited → keep ours (stays dirty, re-pushed).
+                // They deleted, we edited -> keep ours (stays dirty, re-pushed).
+                if let Ok(RecordPayload::OutlineNode(local_node)) =
+                    self.decrypt_payload(&e.record_id, &local.ciphertext)
+                {
+                    if self.store_outline_tombstone_conflict_rev(&local_node, &e.device_id, e.updated_at)? {
+                        rep.conflict_copies += 1;
+                    }
+                }
                 rep.conflicts += 1;
             }
             (false, Some(remote)) => {
                 let Ok(local_payload) = self.decrypt_payload(&e.record_id, &local.ciphertext)
                 else {
-                    // Our own copy is damaged / unreadable: the authentic
-                    // remote version replaces it.
                     take_remote(self)?;
+                    if is_rev {
+                        self.record_rev_arrival(&e.record_id)?;
+                    }
                     rep.applied += 1;
                     return Ok(());
                 };
                 if content_value(&local_payload)? == content_value(&remote)? {
                     take_remote(self)?;
+                    if is_rev {
+                        self.record_rev_arrival(&e.record_id)?;
+                    }
                     return Ok(());
                 }
-                rep.conflicts += 1;
-                let local_wins = (local.updated_at, local.device_id.as_str())
-                    > (e.updated_at, e.device_id.as_str());
-                let loser = if local_wins {
-                    // Keep ours (dirty); remember theirs as the new base.
-                    self.write_row(
-                        &e.record_id,
-                        local.updated_at,
-                        &local.device_id,
-                        false,
-                        &local.ciphertext,
-                        Some(&remote_ct),
-                        true,
-                    )?;
-                    remote
-                } else {
-                    take_remote(self)?;
-                    rep.applied += 1;
-                    local_payload
-                };
-                if self.store_conflict_copy(loser)? {
-                    rep.conflict_copies += 1;
+                match (local_payload, remote) {
+                    (RecordPayload::OutlineNode(local_node), RecordPayload::OutlineNode(remote_node)) => {
+                        rep.conflicts += 1;
+                        // Delete-vs-edit always preserves the non-deleted edited node.
+                        let local_wins = if local_node.deleted != remote_node.deleted {
+                            !local_node.deleted
+                        } else {
+                            (local.updated_at, local.device_id.as_str())
+                                > (e.updated_at, e.device_id.as_str())
+                        };
+                        let (winner, loser) = if local_wins {
+                            self.write_row(
+                                &e.record_id,
+                                local.updated_at,
+                                &local.device_id,
+                                false,
+                                &local.ciphertext,
+                                Some(&remote_ct),
+                                true,
+                            )?;
+                            (local_node, remote_node)
+                        } else {
+                            take_remote(self)?;
+                            rep.applied += 1;
+                            (remote_node, local_node)
+                        };
+                        if self.store_outline_conflict_rev(&winner, &loser)? {
+                            rep.conflict_copies += 1;
+                        }
+                    }
+                    (RecordPayload::OutlineRev(_), RecordPayload::OutlineRev(_)) => {
+                        // Revisions are append-only; LWW without spawning conflict copies.
+                        if (local.updated_at, local.device_id.as_str())
+                            <= (e.updated_at, e.device_id.as_str())
+                        {
+                            take_remote(self)?;
+                            self.record_rev_arrival(&e.record_id)?;
+                            rep.applied += 1;
+                        }
+                    }
+                    (local_payload, remote) => {
+                        rep.conflicts += 1;
+                        let local_wins = (local.updated_at, local.device_id.as_str())
+                            > (e.updated_at, e.device_id.as_str());
+                        let loser = if local_wins {
+                            self.write_row(
+                                &e.record_id,
+                                local.updated_at,
+                                &local.device_id,
+                                false,
+                                &local.ciphertext,
+                                Some(&remote_ct),
+                                true,
+                            )?;
+                            remote
+                        } else {
+                            take_remote(self)?;
+                            rep.applied += 1;
+                            local_payload
+                        };
+                        if self.store_conflict_copy(loser)? {
+                            rep.conflict_copies += 1;
+                        }
+                    }
                 }
             }
         }
@@ -2091,7 +2190,10 @@ impl Vault {
                 RecordPayload::Secret(s)
             }
             // Attachments and vault metadata: last write wins.
-            RecordPayload::Attachment(_) | RecordPayload::Meta(_) => return Ok(false),
+            RecordPayload::Attachment(_)
+            | RecordPayload::Meta(_)
+            | RecordPayload::OutlineNode(_)
+            | RecordPayload::OutlineRev(_) => return Ok(false),
         };
         let ts = now_ms();
         let payload = match payload {
@@ -2127,7 +2229,11 @@ impl Vault {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?;
         for (id, ct) in rows {
-            if id == KEYRING_RECORD_ID || id == META_RECORD_ID {
+            if id == KEYRING_RECORD_ID
+                || id == META_RECORD_ID
+                || id.starts_with(OUTLINE_REV_PREFIX)
+                || id.starts_with(SEALED_SECRET_PREFIX)
+            {
                 continue;
             }
             if let Ok(RecordPayload::Page(p)) = self.decrypt_payload(&id, &ct) {
@@ -2139,6 +2245,1177 @@ impl Vault {
         Ok(false)
     }
 
+    // ------------------------------------------------------------------ outline
+
+    pub fn outline_node(&self, id: &str) -> Option<&OutlineNode> {
+        self.outline_nodes.get(id)
+    }
+
+    pub fn outline_nodes(&self) -> impl Iterator<Item = &OutlineNode> {
+        self.outline_nodes.values()
+    }
+
+    pub fn outline_roots(&self, include_deleted: bool) -> Vec<&OutlineNode> {
+        let mut roots: Vec<&OutlineNode> = self
+            .outline_nodes
+            .values()
+            .filter(|n| n.is_root() && (include_deleted || !n.deleted))
+            .collect();
+        roots.sort_by(|a, b| outline::cmp_outline_siblings(a, b));
+        roots
+    }
+
+    pub fn outline_tree(&self, outline_id: Option<&str>, include_deleted: bool) -> OutlineTree {
+        let all: Vec<&OutlineNode> = self.outline_nodes.values().collect();
+        outline::build_outline_tree(&all, outline_id, include_deleted)
+    }
+
+    pub fn search_outline(&self, query: &str, limit: usize) -> Vec<OutlineSearchHit> {
+        self.index.search_outline(query, limit)
+    }
+
+    /// Mark this vault as outline-enabled (`outline_version = Some(OUTLINE_FORMAT_VERSION)`).
+    pub fn enable_outlines(&mut self) -> Result<()> {
+        self.check_outline_writable()?;
+        if self.meta.outline_version.is_none() {
+            let ts = now_ms();
+            let mut meta = self.meta.clone();
+            meta.outline_version = Some(OUTLINE_FORMAT_VERSION);
+            meta.updated_at = ts;
+            meta.device_id = self.device_id.clone();
+            self.store_local(META_RECORD_ID, &RecordPayload::Meta(meta.clone()), ts)?;
+            self.meta = meta;
+        }
+        Ok(())
+    }
+
+    /// Check that this vault's `outline_version` is supported for writing.
+    pub fn check_outline_writable(&self) -> Result<()> {
+        if let Some(ver) = self.meta.outline_version {
+            if ver > OUTLINE_FORMAT_VERSION {
+                return Err(Error::Invalid(format!(
+                    "vault outline format version {ver} is newer than supported version {OUTLINE_FORMAT_VERSION}; upgrade rVaultWiki before editing outlines"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_outline_version_in_tx(&mut self, ts: i64) -> Result<()> {
+        self.check_outline_writable()?;
+        if self.meta.outline_version.is_none() {
+            let mut meta = self.meta.clone();
+            meta.outline_version = Some(OUTLINE_FORMAT_VERSION);
+            meta.updated_at = ts;
+            meta.device_id = self.device_id.clone();
+            self.store_local(META_RECORD_ID, &RecordPayload::Meta(meta.clone()), ts)?;
+            self.meta = meta;
+        }
+        Ok(())
+    }
+
+    fn outline_text_warnings(text: &str) -> Vec<String> {
+        let mut warnings = outline::concision_warnings(text);
+        if !secrets::detect_secrets(text).is_empty() {
+            warnings.push(
+                "secret: text appears to contain a credential or API key; avoid storing plaintext secrets in outline nodes"
+                    .into(),
+            );
+        }
+        warnings
+    }
+
+    fn is_outline_descendant(&self, candidate_id: &str, ancestor_id: &str) -> bool {
+        let mut cur = Some(candidate_id);
+        let mut hops = 0usize;
+        let max_hops = self.outline_nodes.len() + 1;
+        while let Some(id) = cur {
+            if id == ancestor_id {
+                return true;
+            }
+            hops += 1;
+            if hops > max_hops {
+                break;
+            }
+            cur = self
+                .outline_nodes
+                .get(id)
+                .and_then(|n| n.parent_id.as_deref());
+        }
+        false
+    }
+
+    fn compute_sibling_order_key(
+        &self,
+        parent_id: Option<&str>,
+        exclude_id: Option<&str>,
+        before_id: Option<&str>,
+        after_id: Option<&str>,
+    ) -> Result<String> {
+        if before_id.is_some() && after_id.is_some() {
+            return Err(Error::Invalid(
+                "specify at most one of --before or --after".into(),
+            ));
+        }
+        let mut siblings: Vec<&OutlineNode> = self
+            .outline_nodes
+            .values()
+            .filter(|n| {
+                !n.deleted
+                    && n.parent_id.as_deref() == parent_id
+                    && exclude_id.is_none_or(|ex| n.id != ex)
+            })
+            .collect();
+        siblings.sort_by(|a, b| outline::cmp_outline_siblings(a, b));
+
+        let (prev, next) = if let Some(bid) = before_id {
+            let idx = siblings
+                .iter()
+                .position(|n| n.id == bid)
+                .ok_or_else(|| Error::NotFound(format!("sibling node {bid}")))?;
+            let prev = idx.checked_sub(1).map(|i| siblings[i].order_key.as_str());
+            (prev, Some(siblings[idx].order_key.as_str()))
+        } else if let Some(aid) = after_id {
+            let idx = siblings
+                .iter()
+                .position(|n| n.id == aid)
+                .ok_or_else(|| Error::NotFound(format!("sibling node {aid}")))?;
+            let next = siblings.get(idx + 1).map(|n| n.order_key.as_str());
+            (Some(siblings[idx].order_key.as_str()), next)
+        } else {
+            (siblings.last().map(|n| n.order_key.as_str()), None)
+        };
+        Ok(outline::order_key_between(prev, next))
+    }
+
+    fn load_arrival_log(&self) -> Result<OutlineArrivalLog> {
+        Ok(self
+            .get_local_encrypted("outline_arrival_log", OUTLINE_ARRIVAL_AAD_ID)?
+            .unwrap_or_default())
+    }
+
+    fn record_rev_arrival(&self, rev_id: &str) -> Result<u64> {
+        let mut log = self.load_arrival_log()?;
+        if let Some((seq, _)) = log.entries.iter().find(|(_, id)| id == rev_id) {
+            return Ok(*seq);
+        }
+        log.next_seq = log.next_seq.saturating_add(1);
+        let seq = log.next_seq;
+        log.entries.push((seq, rev_id.to_string()));
+        self.set_local_encrypted("outline_arrival_log", OUTLINE_ARRIVAL_AAD_ID, &log)?;
+        Ok(seq)
+    }
+
+    fn write_outline_node_and_rev(
+        &mut self,
+        node: &OutlineNode,
+        rev: &OutlineRev,
+    ) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(node.modified_at)?;
+            self.store_local(
+                &node.id,
+                &RecordPayload::OutlineNode(node.clone()),
+                node.modified_at,
+            )?;
+            self.store_local(
+                &rev.id,
+                &RecordPayload::OutlineRev(rev.clone()),
+                rev.timestamp,
+            )?;
+            self.record_rev_arrival(&rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        if node.deleted {
+            self.index.remove_outline_node(&node.id);
+        } else {
+            self.index.upsert_outline_node(node);
+        }
+        self.outline_nodes.insert(node.id.clone(), node.clone());
+        Ok(())
+    }
+
+    fn write_conflict_rev_tx(&mut self, rev: &OutlineRev) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(rev.timestamp)?;
+            self.store_local(
+                &rev.id,
+                &RecordPayload::OutlineRev(rev.clone()),
+                rev.timestamp,
+            )?;
+            self.record_rev_arrival(&rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a new outline node. When `parent_id` is `None`, creates a new root
+    /// outline page (`outline_id == id`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_outline_node(
+        &mut self,
+        parent_id: Option<&str>,
+        text: &str,
+        status: OutlineStatus,
+        author: &str,
+        links: Vec<OutlineLink>,
+        before_id: Option<&str>,
+        after_id: Option<&str>,
+    ) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(Error::Invalid("outline node text must not be empty".into()));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+
+        let node_id = OutlineNode::new_id();
+        let outline_id = match parent_id {
+            None => node_id.clone(),
+            Some(pid) => {
+                let parent = self
+                    .outline_nodes
+                    .get(pid)
+                    .filter(|p| !p.deleted)
+                    .ok_or_else(|| Error::NotFound(format!("parent outline node {pid}")))?;
+                parent.outline_id.clone()
+            }
+        };
+
+        let order_key = self.compute_sibling_order_key(parent_id, None, before_id, after_id)?;
+        let ts = now_ms();
+        let rev_id = OutlineRev::new_id();
+        let node = OutlineNode {
+            id: node_id.clone(),
+            outline_id: outline_id.clone(),
+            parent_id: parent_id.map(str::to_string),
+            order_key: order_key.clone(),
+            text: text.to_string(),
+            status,
+            author: author.to_string(),
+            modified_by: author.to_string(),
+            created_at: ts,
+            modified_at: ts,
+            deleted: false,
+            head_rev: rev_id.clone(),
+            links,
+            device_id: self.device_id.clone(),
+        };
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id,
+            outline_id,
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Create,
+            base_rev: None,
+            prev_text: None,
+            new_text: Some(text.to_string()),
+            prev_status: None,
+            new_status: Some(status),
+            prev_parent_id: None,
+            new_parent_id: parent_id.map(str::to_string),
+            prev_order_key: None,
+            new_order_key: Some(order_key),
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+        self.write_outline_node_and_rev(&node, &rev)?;
+        let warnings = Self::outline_text_warnings(text);
+        Ok(OutlineMutationOutcome::Saved { node, rev, warnings })
+    }
+
+    /// Edit an outline node's text with optional optimistic concurrency (`expect_rev`).
+    pub fn edit_outline_node(
+        &mut self,
+        id: &str,
+        new_text: &str,
+        author: &str,
+        expect_rev: Option<&str>,
+    ) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let new_text = new_text.trim();
+        if new_text.is_empty() {
+            return Err(Error::Invalid("outline node text must not be empty".into()));
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let current = self
+            .outline_nodes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("outline node {id}")))?;
+
+        if let Some(exp) = expect_rev {
+            if exp != current.head_rev {
+                let ts = self.next_timestamp(&current.id)?;
+                let conflict_rev = OutlineRev {
+                    id: OutlineRev::new_id(),
+                    node_id: current.id.clone(),
+                    outline_id: current.outline_id.clone(),
+                    timestamp: ts,
+                    author: author.to_string(),
+                    op: OutlineOp::Conflict,
+                    base_rev: Some(exp.to_string()),
+                    prev_text: Some(current.text.clone()),
+                    new_text: Some(new_text.to_string()),
+                    prev_status: None,
+                    new_status: None,
+                    prev_parent_id: None,
+                    new_parent_id: None,
+                    prev_order_key: None,
+                    new_order_key: None,
+                    conflict_of: Some(current.head_rev.clone()),
+                    secret_id: None,
+                    secret_label: None,
+                };
+                self.write_conflict_rev_tx(&conflict_rev)?;
+                return Ok(OutlineMutationOutcome::Conflict {
+                    current,
+                    conflict_rev,
+                });
+            }
+        }
+
+        if current.text == new_text {
+            return Ok(OutlineMutationOutcome::NoOp { node: current });
+        }
+
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let prev_text = current.text.clone();
+        let base_rev = current.head_rev.clone();
+        let mut node = current;
+        node.text = new_text.to_string();
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: node.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Edit,
+            base_rev: Some(base_rev),
+            prev_text: Some(prev_text),
+            new_text: Some(new_text.to_string()),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+        self.write_outline_node_and_rev(&node, &rev)?;
+        let warnings = Self::outline_text_warnings(new_text);
+        Ok(OutlineMutationOutcome::Saved { node, rev, warnings })
+    }
+
+    /// Change an outline node's status with optional optimistic concurrency (`expect_rev`).
+    pub fn set_outline_status(
+        &mut self,
+        id: &str,
+        new_status: OutlineStatus,
+        author: &str,
+        expect_rev: Option<&str>,
+    ) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let current = self
+            .outline_nodes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("outline node {id}")))?;
+
+        if let Some(exp) = expect_rev {
+            if exp != current.head_rev {
+                let ts = self.next_timestamp(&current.id)?;
+                let conflict_rev = OutlineRev {
+                    id: OutlineRev::new_id(),
+                    node_id: current.id.clone(),
+                    outline_id: current.outline_id.clone(),
+                    timestamp: ts,
+                    author: author.to_string(),
+                    op: OutlineOp::Conflict,
+                    base_rev: Some(exp.to_string()),
+                    prev_text: None,
+                    new_text: None,
+                    prev_status: Some(current.status),
+                    new_status: Some(new_status),
+                    prev_parent_id: None,
+                    new_parent_id: None,
+                    prev_order_key: None,
+                    new_order_key: None,
+                    conflict_of: Some(current.head_rev.clone()),
+                    secret_id: None,
+                    secret_label: None,
+                };
+                self.write_conflict_rev_tx(&conflict_rev)?;
+                return Ok(OutlineMutationOutcome::Conflict {
+                    current,
+                    conflict_rev,
+                });
+            }
+        }
+
+        if current.status == new_status {
+            return Ok(OutlineMutationOutcome::NoOp { node: current });
+        }
+
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let prev_status = current.status;
+        let base_rev = current.head_rev.clone();
+        let mut node = current;
+        node.status = new_status;
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: node.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Status,
+            base_rev: Some(base_rev),
+            prev_text: None,
+            new_text: None,
+            prev_status: Some(prev_status),
+            new_status: Some(new_status),
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+        self.write_outline_node_and_rev(&node, &rev)?;
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Move/reorder an outline node under `new_parent_id`. Rejects cycles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn move_outline_node(
+        &mut self,
+        id: &str,
+        new_parent_id: &str,
+        before_id: Option<&str>,
+        after_id: Option<&str>,
+        author: &str,
+        expect_rev: Option<&str>,
+    ) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let current = self
+            .outline_nodes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("outline node {id}")))?;
+        if current.is_root() {
+            return Err(Error::Invalid(
+                "cannot move a root outline page under another node".into(),
+            ));
+        }
+        let new_parent = self
+            .outline_nodes
+            .get(new_parent_id)
+            .filter(|p| !p.deleted)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("target parent node {new_parent_id}")))?;
+
+        if new_parent_id == id || self.is_outline_descendant(new_parent_id, id) {
+            return Err(Error::Invalid(
+                "move would create a cycle in the outline".into(),
+            ));
+        }
+
+        let new_order_key = self.compute_sibling_order_key(
+            Some(new_parent_id),
+            Some(id),
+            before_id,
+            after_id,
+        )?;
+
+        if let Some(exp) = expect_rev {
+            if exp != current.head_rev {
+                let ts = self.next_timestamp(&current.id)?;
+                let conflict_rev = OutlineRev {
+                    id: OutlineRev::new_id(),
+                    node_id: current.id.clone(),
+                    outline_id: current.outline_id.clone(),
+                    timestamp: ts,
+                    author: author.to_string(),
+                    op: OutlineOp::Conflict,
+                    base_rev: Some(exp.to_string()),
+                    prev_text: None,
+                    new_text: None,
+                    prev_status: None,
+                    new_status: None,
+                    prev_parent_id: current.parent_id.clone(),
+                    new_parent_id: Some(new_parent_id.to_string()),
+                    prev_order_key: Some(current.order_key.clone()),
+                    new_order_key: Some(new_order_key),
+                    conflict_of: Some(current.head_rev.clone()),
+                    secret_id: None,
+                    secret_label: None,
+                };
+                self.write_conflict_rev_tx(&conflict_rev)?;
+                return Ok(OutlineMutationOutcome::Conflict {
+                    current,
+                    conflict_rev,
+                });
+            }
+        }
+
+        // No-op if same parent and already in the exact requested position.
+        if current.parent_id.as_deref() == Some(new_parent_id)
+            && before_id.is_none()
+            && after_id.is_none()
+        {
+            let any_after = self.outline_nodes.values().any(|n| {
+                !n.deleted
+                    && n.id != current.id
+                    && n.parent_id.as_deref() == Some(new_parent_id)
+                    && outline::cmp_outline_siblings(n, &current) == std::cmp::Ordering::Greater
+            });
+            if !any_after {
+                return Ok(OutlineMutationOutcome::NoOp { node: current });
+            }
+        }
+
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let prev_parent_id = current.parent_id.clone();
+        let prev_order_key = current.order_key.clone();
+        let base_rev = current.head_rev.clone();
+        let new_outline_id = new_parent.outline_id.clone();
+        let outline_changed = new_outline_id != current.outline_id;
+
+        let mut node = current;
+        node.parent_id = Some(new_parent_id.to_string());
+        node.outline_id = new_outline_id.clone();
+        node.order_key = new_order_key.clone();
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: new_outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Move,
+            base_rev: Some(base_rev),
+            prev_text: None,
+            new_text: None,
+            prev_status: None,
+            new_status: None,
+            prev_parent_id,
+            new_parent_id: Some(new_parent_id.to_string()),
+            prev_order_key: Some(prev_order_key),
+            new_order_key: Some(new_order_key),
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+
+        // If moved across outlines, also update descendants' outline_id atomically.
+        let mut updated_descendants: Vec<OutlineNode> = Vec::new();
+        if outline_changed {
+            let desc_ids: Vec<String> = self
+                .outline_nodes
+                .keys()
+                .filter(|k| k.as_str() != node.id && self.is_outline_descendant(k, &node.id))
+                .cloned()
+                .collect();
+            for did in desc_ids {
+                if let Some(mut d) = self.outline_nodes.get(&did).cloned() {
+                    d.outline_id = new_outline_id.clone();
+                    d.modified_at = ts;
+                    d.device_id = self.device_id.clone();
+                    updated_descendants.push(d);
+                }
+            }
+        }
+
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(ts)?;
+            self.store_local(&node.id, &RecordPayload::OutlineNode(node.clone()), ts)?;
+            for d in &updated_descendants {
+                self.store_local(&d.id, &RecordPayload::OutlineNode(d.clone()), ts)?;
+            }
+            self.store_local(&rev.id, &RecordPayload::OutlineRev(rev.clone()), ts)?;
+            self.record_rev_arrival(&rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+        if !node.deleted {
+            self.index.upsert_outline_node(&node);
+        }
+        self.outline_nodes.insert(node.id.clone(), node.clone());
+        for d in updated_descendants {
+            if !d.deleted {
+                self.index.upsert_outline_node(&d);
+            }
+            self.outline_nodes.insert(d.id.clone(), d);
+        }
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Soft-delete an outline node (`deleted = true`) and record a `delete` revision.
+    pub fn delete_outline_node(&mut self, id: &str, author: &str) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let current = self
+            .outline_nodes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("outline node {id}")))?;
+        if current.deleted {
+            return Ok(OutlineMutationOutcome::NoOp { node: current });
+        }
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let base_rev = current.head_rev.clone();
+        let mut node = current;
+        node.deleted = true;
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: node.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Delete,
+            base_rev: Some(base_rev),
+            prev_text: Some(node.text.clone()),
+            new_text: None,
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+        self.write_outline_node_and_rev(&node, &rev)?;
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Restore a soft-deleted outline node (`deleted = false`) and record a `restore` revision.
+    pub fn restore_outline_node(
+        &mut self,
+        id: &str,
+        author: &str,
+    ) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let current = self
+            .outline_nodes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("outline node {id}")))?;
+        if !current.deleted {
+            return Ok(OutlineMutationOutcome::NoOp { node: current });
+        }
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let base_rev = current.head_rev.clone();
+        let mut node = current;
+        node.deleted = false;
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: node.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Restore,
+            base_rev: Some(base_rev),
+            prev_text: None,
+            new_text: Some(node.text.clone()),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+        self.write_outline_node_and_rev(&node, &rev)?;
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// Render an outline branch to a normal Markdown page and soft-delete the
+    /// branch nodes (plus an `archive` revision) in a single transaction.
+    pub fn archive_outline_branch(
+        &mut self,
+        root_id: &str,
+        page_name: Option<&str>,
+        author: &str,
+    ) -> Result<OutlineArchiveResult> {
+        self.check_outline_writable()?;
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let all: Vec<&OutlineNode> = self.outline_nodes.values().collect();
+        let (markdown, branch_ids) = outline::render_outline_markdown(&all, root_id)
+            .ok_or_else(|| Error::NotFound(format!("active outline node {root_id}")))?;
+        let root = self.outline_nodes[root_id].clone();
+
+        let raw_name = page_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let t: String = root
+                    .text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(80)
+                    .collect();
+                format!("Archive - {t}")
+            });
+        let mut final_name = raw_name.clone();
+        let mut suffix = 2usize;
+        while self.page_by_name(&final_name).is_some() {
+            final_name = format!("{raw_name} {suffix}");
+            suffix += 1;
+        }
+
+        let ts = now_ms();
+        let mut page = Page::new(&final_name, &markdown);
+        page.created_at = ts;
+        page.modified_at = ts;
+        page.device_id = self.device_id.clone();
+
+        let rev_id = OutlineRev::new_id();
+        let rev = OutlineRev {
+            id: rev_id.clone(),
+            node_id: root.id.clone(),
+            outline_id: root.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Archive,
+            base_rev: Some(root.head_rev.clone()),
+            prev_text: Some(root.text.clone()),
+            new_text: Some(format!("Archived to page: {}", page.display_name)),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+        };
+
+        let mut updated_nodes: Vec<OutlineNode> = Vec::with_capacity(branch_ids.len());
+        for nid in &branch_ids {
+            if let Some(mut n) = self.outline_nodes.get(nid).cloned() {
+                n.deleted = true;
+                n.modified_by = author.to_string();
+                n.modified_at = ts.max(n.modified_at + 1);
+                if n.id == root.id {
+                    n.head_rev = rev_id.clone();
+                }
+                n.device_id = self.device_id.clone();
+                updated_nodes.push(n);
+            }
+        }
+
+        let page_rid = page.id.to_string();
+        self.conn.execute_batch("BEGIN")?;
+        let res = (|| -> Result<()> {
+            self.ensure_outline_version_in_tx(ts)?;
+            self.store_local(&page_rid, &RecordPayload::Page(page.clone()), ts)?;
+            for n in &updated_nodes {
+                self.store_local(&n.id, &RecordPayload::OutlineNode(n.clone()), n.modified_at)?;
+            }
+            self.store_local(&rev.id, &RecordPayload::OutlineRev(rev.clone()), ts)?;
+            self.record_rev_arrival(&rev.id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                return Err(e);
+            }
+        }
+
+        self.index.upsert(&page);
+        self.pages.insert(page.id, page.clone());
+        self.cache().page_changed(None, &page);
+        for n in updated_nodes {
+            self.index.remove_outline_node(&n.id);
+            self.outline_nodes.insert(n.id.clone(), n);
+        }
+
+        Ok(OutlineArchiveResult {
+            page,
+            archived_node_ids: branch_ids,
+            rev,
+        })
+    }
+
+    /// Lazily decrypt outline revisions from SQLite on demand (never cached in RAM).
+    pub fn load_outline_revisions(
+        &self,
+        filter: &OutlineTimelineFilter,
+    ) -> Result<Vec<OutlineRev>> {
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT record_id, ciphertext FROM records WHERE deleted = 0 AND record_id LIKE 'rev_%'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut revs = Vec::new();
+        for (id, ct) in rows {
+            let Ok(RecordPayload::OutlineRev(rev)) = self.decrypt_payload(&id, &ct) else {
+                continue;
+            };
+            if let Some(ref nid) = filter.node_id {
+                if &rev.node_id != nid {
+                    continue;
+                }
+            }
+            if let Some(ref oid) = filter.outline_id {
+                if &rev.outline_id != oid {
+                    continue;
+                }
+            }
+            if let Some(ref author) = filter.author {
+                if !rev.author.eq_ignore_ascii_case(author) {
+                    continue;
+                }
+            }
+            if let Some(since) = filter.since {
+                if rev.timestamp < since {
+                    continue;
+                }
+            }
+            if filter.conflicts_only && rev.op != OutlineOp::Conflict {
+                continue;
+            }
+            revs.push(rev);
+        }
+        revs.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+        if filter.offset > 0 {
+            if filter.offset >= revs.len() {
+                return Ok(Vec::new());
+            }
+            revs.drain(..filter.offset);
+        }
+        if let Some(limit) = filter.limit {
+            revs.truncate(limit);
+        }
+        Ok(revs)
+    }
+
+    /// Alias for [`Self::load_outline_revisions`].
+    pub fn outline_timeline(&self, filter: &OutlineTimelineFilter) -> Result<Vec<OutlineRev>> {
+        self.load_outline_revisions(filter)
+    }
+
+    /// Return outline revisions in chronological order since `since_ms` and/or
+    /// local arrival `cursor` (catching late-arriving offline edits).
+    pub fn outline_changes_since(
+        &self,
+        since_ms: Option<i64>,
+        cursor: Option<u64>,
+    ) -> Result<OutlineChangesResult> {
+        let log = self.load_arrival_log()?;
+        let current_cursor = log.next_seq;
+        let mut changes = Vec::new();
+
+        if let Some(c) = cursor {
+            for (seq, rev_id) in &log.entries {
+                if *seq <= c {
+                    continue;
+                }
+                let Some(row) = self.row(rev_id)? else {
+                    continue;
+                };
+                if row.deleted {
+                    continue;
+                }
+                if let Ok(RecordPayload::OutlineRev(rev)) = self.decrypt_payload(rev_id, &row.ciphertext) {
+                    changes.push(rev);
+                }
+            }
+            if let Some(since) = since_ms {
+                // Also include any revision matching since_ms that arrived earlier if requested.
+                let mut seen: std::collections::HashSet<String> =
+                    changes.iter().map(|r| r.id.clone()).collect();
+                let by_time = self.load_outline_revisions(&OutlineTimelineFilter {
+                    since: Some(since),
+                    ..Default::default()
+                })?;
+                for r in by_time {
+                    if seen.insert(r.id.clone()) {
+                        changes.push(r);
+                    }
+                }
+            }
+        } else {
+            changes = self.load_outline_revisions(&OutlineTimelineFilter {
+                since: since_ms,
+                ..Default::default()
+            })?;
+        }
+
+        changes.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        Ok(OutlineChangesResult {
+            changes,
+            cursor: current_cursor,
+        })
+    }
+
+    /// Manually prune old outline revisions (owner-only when sync role is set).
+    ///
+    /// Never prunes unsynced (`dirty`) revisions, unresolved `conflict` revisions,
+    /// or any revision referenced by a node's `head_rev`.
+    pub fn prune_outline_revisions(
+        &mut self,
+        before_ts: Option<i64>,
+        keep_per_node: Option<usize>,
+        apply: bool,
+    ) -> Result<OutlinePruneReport> {
+        self.check_outline_writable()?;
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only the vault owner can prune outline revisions".into(),
+            ));
+        }
+        if before_ts.is_none() && keep_per_node.is_none() {
+            return Err(Error::Invalid(
+                "specify --before and/or --keep-per-node to select revisions to prune".into(),
+            ));
+        }
+
+        let head_revs: std::collections::HashSet<String> = self
+            .outline_nodes
+            .values()
+            .map(|n| n.head_rev.clone())
+            .collect();
+
+        let rows: Vec<(String, Vec<u8>, bool)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT record_id, ciphertext, dirty FROM records WHERE deleted = 0 AND record_id LIKE 'rev_%'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+
+        let mut by_node: HashMap<String, Vec<(OutlineRev, bool)>> = HashMap::new();
+        for (id, ct, dirty) in rows {
+            if let Ok(RecordPayload::OutlineRev(rev)) = self.decrypt_payload(&id, &ct) {
+                by_node.entry(rev.node_id.clone()).or_default().push((rev, dirty));
+            }
+        }
+
+        let mut protected_count = 0usize;
+        let mut pruned_ids = Vec::new();
+
+        for list in by_node.values_mut() {
+            list.sort_by(|(a, _), (b, _)| {
+                b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id))
+            });
+            for (idx, (rev, dirty)) in list.iter().enumerate() {
+                let is_protected = *dirty
+                    || rev.op == OutlineOp::Conflict
+                    || head_revs.contains(&rev.id);
+                if is_protected {
+                    protected_count += 1;
+                    continue;
+                }
+                let matches_time = before_ts.is_none_or(|ts| rev.timestamp < ts);
+                let matches_keep = keep_per_node.is_none_or(|k| idx >= k);
+                if matches_time && matches_keep {
+                    pruned_ids.push(rev.id.clone());
+                }
+            }
+        }
+
+        pruned_ids.sort();
+        if apply && !pruned_ids.is_empty() {
+            self.conn.execute_batch("BEGIN")?;
+            let res = (|| -> Result<()> {
+                for id in &pruned_ids {
+                    self.store_tombstone(id)?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => self.conn.execute_batch("COMMIT")?,
+                Err(e) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+        }
+
+        Ok(OutlinePruneReport {
+            candidate_count: pruned_ids.len(),
+            protected_count,
+            pruned_ids,
+            applied: apply,
+        })
+    }
+
+    /// Deterministic conflict revision for two colliding `OutlineNode` edits.
+    fn store_outline_conflict_rev(
+        &mut self,
+        winner: &OutlineNode,
+        loser: &OutlineNode,
+    ) -> Result<bool> {
+        let cid = OutlineRev::conflict_id(&winner.head_rev, &loser.head_rev);
+        if self.row(&cid)?.is_some() {
+            return Ok(false);
+        }
+        let ts = loser.modified_at.max(winner.modified_at);
+        let rev = OutlineRev {
+            id: cid.clone(),
+            node_id: winner.id.clone(),
+            outline_id: winner.outline_id.clone(),
+            timestamp: ts,
+            author: loser.modified_by.clone(),
+            op: OutlineOp::Conflict,
+            base_rev: Some(loser.head_rev.clone()),
+            prev_text: Some(winner.text.clone()),
+            new_text: if loser.deleted {
+                Some("[deleted]".into())
+            } else {
+                Some(loser.text.clone())
+            },
+            prev_status: Some(winner.status),
+            new_status: Some(loser.status),
+            prev_parent_id: winner.parent_id.clone(),
+            new_parent_id: loser.parent_id.clone(),
+            prev_order_key: Some(winner.order_key.clone()),
+            new_order_key: Some(loser.order_key.clone()),
+            conflict_of: Some(winner.head_rev.clone()),
+            secret_id: None,
+            secret_label: None,
+        };
+        let ct = self.encrypt_payload(&cid, &RecordPayload::OutlineRev(rev))?;
+        self.write_row(&cid, ts, &self.device_id, false, &ct, None, true)?;
+        self.record_rev_arrival(&cid)?;
+        Ok(true)
+    }
+
+    /// Deterministic conflict revision when one side tombstoned an `OutlineNode`
+    /// while another side edited it.
+    fn store_outline_tombstone_conflict_rev(
+        &mut self,
+        winner: &OutlineNode,
+        deleter_device: &str,
+        delete_ts: i64,
+    ) -> Result<bool> {
+        let synthetic_del = format!("del:{deleter_device}:{delete_ts}");
+        let cid = OutlineRev::conflict_id(&winner.head_rev, &synthetic_del);
+        if self.row(&cid)?.is_some() {
+            return Ok(false);
+        }
+        let ts = winner.modified_at.max(delete_ts);
+        let rev = OutlineRev {
+            id: cid.clone(),
+            node_id: winner.id.clone(),
+            outline_id: winner.outline_id.clone(),
+            timestamp: ts,
+            author: deleter_device.to_string(),
+            op: OutlineOp::Conflict,
+            base_rev: None,
+            prev_text: Some(winner.text.clone()),
+            new_text: Some("[deleted]".into()),
+            prev_status: Some(winner.status),
+            new_status: None,
+            prev_parent_id: winner.parent_id.clone(),
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: Some(winner.head_rev.clone()),
+            secret_id: None,
+            secret_label: None,
+        };
+        let ct = self.encrypt_payload(&cid, &RecordPayload::OutlineRev(rev))?;
+        self.write_row(&cid, ts, &self.device_id, false, &ct, None, true)?;
+        self.record_rev_arrival(&cid)?;
+        Ok(true)
+    }
     /// Raw record rows on disk (for tests / diagnostics).
     pub fn raw_record_count(&self) -> Result<i64> {
         Ok(self
