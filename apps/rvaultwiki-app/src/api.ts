@@ -446,6 +446,7 @@ export const backend = {
   // misc
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   platformInfo: () => invoke<PlatformInfo>("platform_info"),
+  updateSidebarMenu: (open: boolean, enabled: boolean) => invoke<void>("update_sidebar_menu", { open, enabled }),
   appVersion: () => invoke<string>("app_version"),
   checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
   installUpdate: () => invoke<void>("install_update"),

@@ -2,7 +2,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { backend } from "../api";
 import type { MountedVaultView, OutlineSummary, PageRef, SearchHit } from "../types";
-import { modKey, useDebounced } from "../hooks";
+import { modKey, sidebarShortcut, useDebounced } from "../hooks";
 
 export type SyncState = "off" | "idle" | "syncing" | "error";
 
@@ -59,6 +59,27 @@ function GearIcon() {
   );
 }
 
+function SidebarIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      <path d="M9 4H5.5C4.12 4 3 5.12 3 6.5v11C3 18.88 4.12 20 5.5 20H9Z" fill="currentColor" fillOpacity="0.2" stroke="none" />
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M9 4v16" />
+    </svg>
+  );
+}
+
 export function Toolbar(p: ToolbarProps) {
   const [q, setQ] = useState("");
   const dq = useDebounced(q, 200);
@@ -86,15 +107,26 @@ export function Toolbar(p: ToolbarProps) {
     return () => window.removeEventListener("mousedown", close);
   }, []);
 
-  const cycleSidebar = () => p.onSidebar(p.sidebar === null ? "pages" : p.sidebar === "pages" ? "backlinks" : null);
-  // Phones: ☰ simply opens / closes the full-screen Pages drawer (Backlinks is a tab inside it).
+  // Opens / closes the sidebar; on phones it is a full-screen Pages drawer (Backlinks is a tab inside it).
   const toggleSidebar = () => p.onSidebar(p.sidebar ? null : "pages");
+  const sidebarAction = p.sidebar ? "Hide Sidebar" : "Show Sidebar";
+  const sidebarLabel = p.phone ? sidebarAction : `${sidebarAction} (${sidebarShortcut})`;
 
   return (
     <header className={`toolbar${p.phone ? " toolbar-phone" : ""}`}>
-      {p.phone && (
-        <button className={`icon-btn ${p.sidebar ? "active" : ""}`} onClick={toggleSidebar} aria-label="Pages" title="Pages & backlinks">
-          ☰
+      {p.phone ? (
+        <button className={`icon-btn sidebar-toggle ${p.sidebar ? "active" : ""}`} onClick={toggleSidebar} aria-label={sidebarLabel} title="Pages & backlinks">
+          <SidebarIcon />
+        </button>
+      ) : (
+        <button
+          className={`icon-btn sidebar-toggle ${p.sidebar ? "active" : ""}`}
+          onClick={toggleSidebar}
+          aria-label={sidebarLabel}
+          aria-expanded={!!p.sidebar}
+          title={sidebarLabel}
+        >
+          <SidebarIcon />
         </button>
       )}
       {!p.phone && p.vaultSwitcher && (
@@ -179,9 +211,6 @@ export function Toolbar(p: ToolbarProps) {
             ⌘K
           </button>
           <span className="spacer" />
-          <button className={`icon-btn ${p.sidebar ? "active" : ""}`} onClick={cycleSidebar} title="Sidebar: pages → backlinks → hidden">
-            {p.sidebar === "backlinks" ? "⇠" : "☰"}
-          </button>
         </>
       )}
       <button

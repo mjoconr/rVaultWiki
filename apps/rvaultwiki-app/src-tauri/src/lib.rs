@@ -2507,6 +2507,43 @@ fn tidy_text(text: String) -> String {
 /// Menu item id for quitting (app menu, File menu and tray menu).
 #[cfg(desktop)]
 const QUIT_ID: &str = "quit";
+#[cfg(desktop)]
+const SIDEBAR_MENU_ID: &str = "toggle-sidebar";
+#[cfg(desktop)]
+const VIEW_MENU_ID: &str = "view-menu";
+
+/// View menu: show or hide the sidebar. The frontend updates the item's label.
+#[cfg(desktop)]
+fn view_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::Submenu<R>> {
+    let (title, accelerator) = if cfg!(target_os = "macos") {
+        ("View", "Ctrl+Cmd+S")
+    } else {
+        ("&View", "Ctrl+Alt+S")
+    };
+    let sidebar =
+        tauri::menu::MenuItem::with_id(h, SIDEBAR_MENU_ID, "Hide Sidebar", true, Some(accelerator))?;
+    tauri::menu::Submenu::with_id_and_items(h, VIEW_MENU_ID, title, true, &[&sidebar])
+}
+
+/// Keep the native View menu in step with the sidebar and the current layout.
+#[tauri::command]
+fn update_sidebar_menu(app: AppHandle, open: bool, enabled: bool) -> CmdResult<()> {
+    #[cfg(desktop)]
+    {
+        let item = app
+            .menu()
+            .and_then(|menu| menu.get(VIEW_MENU_ID))
+            .and_then(|view| view.as_submenu().and_then(|v| v.get(SIDEBAR_MENU_ID)));
+        if let Some(item) = item.as_ref().and_then(|i| i.as_menuitem()) {
+            item.set_text(if open { "Hide Sidebar" } else { "Show Sidebar" })
+                .map_err(|e| e.to_string())?;
+            item.set_enabled(enabled).map_err(|e| e.to_string())?;
+        }
+    }
+    #[cfg(mobile)]
+    let _ = (app, open, enabled);
+    Ok(())
+}
 #[cfg(all(desktop, not(target_os = "macos")))]
 const TRAY_SHOW_ID: &str = "tray-show";
 
@@ -2597,7 +2634,8 @@ fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::M
         ],
     )?;
     let window = Submenu::with_items(h, "Window", true, &[&P::minimize(h, None)?])?;
-    Menu::with_items(h, &[&app, &edit, &window])
+    let view = view_menu(h)?;
+    Menu::with_items(h, &[&app, &edit, &view, &window])
 }
 
 /// Windows / Linux: a small menu bar whose File → Exit really quits the app
@@ -2607,7 +2645,8 @@ fn app_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::M
     use tauri::menu::{Menu, MenuItem, Submenu};
     let exit = MenuItem::with_id(h, QUIT_ID, "E&xit", true, Some("CmdOrCtrl+Q"))?;
     let file = Submenu::with_items(h, "&File", true, &[&exit])?;
-    Menu::with_items(h, &[&file])
+    let view = view_menu(h)?;
+    Menu::with_items(h, &[&file, &view])
 }
 
 /// Linux: WebKitGTK has spell checking disabled by default and neither Tauri nor
@@ -2700,6 +2739,8 @@ pub fn run() {
     let builder = builder.menu(app_menu).on_menu_event(|app, event| {
         if event.id().as_ref() == QUIT_ID {
             app.exit(0);
+        } else if event.id().as_ref() == SIDEBAR_MENU_ID {
+            let _ = app.emit(SIDEBAR_MENU_ID, ());
         }
     });
     let builder = builder
@@ -2821,6 +2862,7 @@ pub fn run() {
             apply_sync_invite,
             open_url,
             platform_info,
+            update_sidebar_menu,
             shared::join_member_invite,
             shared::is_member_invite,
             shared::create_member_invite,

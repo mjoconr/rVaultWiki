@@ -144,6 +144,17 @@ export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(
 export const modKey = isMac ? "⌘" : "Ctrl+";
 export const altKey = isMac ? "⌥" : "Alt+";
 
+// Ctrl+Shift+S is already "Paste as Secret" on Windows / Linux, so use the
+// same Ctrl+Alt mapping as the other ⌃⌘ shortcut there.
+export const sidebarShortcut = isMac ? "⌃⌘S" : "Ctrl+Alt+S";
+
+export function isSidebarShortcut(e: KeyboardEvent): boolean {
+  if (e.isComposing || e.shiftKey || typeof e.key !== "string") return false;
+  if (e.key.toLowerCase() !== "s") return false;
+  if (isMac) return e.ctrlKey && e.metaKey && !e.altKey;
+  return e.ctrlKey && e.altKey && !e.metaKey && !e.getModifierState?.("AltGraph");
+}
+
 /** Cmd on macOS, Ctrl elsewhere. */
 export function hasMod(e: { metaKey: boolean; ctrlKey: boolean }): boolean {
   return isMac ? e.metaKey : e.ctrlKey;

@@ -515,6 +515,9 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 /* ---------- toolbar Settings gear (inline SVG, same as rContact) ---------- */
 .icon-btn.settings-btn { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 .settings-btn .gear-icon { display: block; width: 20px; height: 20px; }
+.icon-btn.sidebar-toggle { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.sidebar-toggle svg { display: block; }
+.app:not(.phone) .sidebar-toggle { margin-right: 2px; }
 .app.phone .settings-btn .gear-icon { width: 22px; height: 22px; }
 
 /* ---------- emergency sheet (printable, same layout as rContact) ---------- */

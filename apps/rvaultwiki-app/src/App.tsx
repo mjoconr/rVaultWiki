@@ -36,7 +36,7 @@ import { SettingsModal } from "./components/Settings";
 import { UpdateDialog, useUpdater } from "./components/UpdateDialog";
 import { InsertTableDialog } from "./components/InsertTable";
 import { ImportSummaryText } from "./components/InspectTable";
-import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
+import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow, isSidebarShortcut } from "./hooks";
 import { SecretAuthPrompt } from "./secretAuth";
 import { confirmDialog, isPromptDialogOpen, PromptDialogHost, promptText } from "./components/PromptDialog";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
@@ -65,8 +65,29 @@ const DEFAULT_UI: UiState = {
   secret_unlock_minutes: 30,
   auto_sync: true,
 };
-// New key so everyone starts with the sidebar hidden (the old key defaulted to open).
+// Phones keep their original sidebar preference.
 const SIDEBAR_KEY = "rvw.sidebar.v2";
+// Separate desktop key: the old key was saved on every start, so its hidden
+// value cannot distinguish a user's choice from the previous hidden default.
+const DESKTOP_SIDEBAR_KEY = "rvw.sidebar.desktop";
+type SidebarState = "pages" | "backlinks" | null;
+
+/** The backend reports mobile builds asynchronously; recognise them before the first render. */
+const mobileUserAgent =
+  typeof navigator !== "undefined" &&
+  /iPhone|iPad|iPod|Android/i.test(`${navigator.platform} ${navigator.userAgent}`);
+
+function initialPhoneSidebar(): boolean {
+  if (typeof window === "undefined") return false;
+  return mobileUserAgent || window.matchMedia("(max-width: 720px)").matches;
+}
+
+function readSidebar(phone: boolean): SidebarState {
+  const v = localStorage.getItem(phone ? SIDEBAR_KEY : DESKTOP_SIDEBAR_KEY);
+  if (v === "pages" || v === "backlinks") return v;
+  if (!phone && v !== "") return "pages";
+  return null;
+}
 const AUTOSAVE_MS = 700;
 const AUTO_SYNC_MS = 120_000;
 const FIRST_SYNC_MS = 1_500;
@@ -216,11 +237,10 @@ export default function App() {
   const [history, setHistory] = useState<{ back: string[]; fwd: string[] }>({ back: [], fwd: [] });
   // One plain editor by default; Preview is an occasional, per-session peek at rendered Markdown.
   const [preview, setPreview] = useState(false);
-  // The Pages/Backlinks sidebar starts hidden (VoodooPad-style) and only opens when asked.
-  const [sidebar, setSidebar] = useState<"pages" | "backlinks" | null>(() => {
-    const v = localStorage.getItem(SIDEBAR_KEY);
-    return v === "pages" || v === "backlinks" ? v : null;
-  });
+  // Desktop: the sidebar starts open and remembers whether it was left open or closed.
+  // Phones: keep the existing preference for the full-screen drawer.
+  const [sidebar, setSidebar] = useState<SidebarState>(() => readSidebar(initialPhoneSidebar()));
+  const [sidebarPhone, setSidebarPhone] = useState<boolean>(initialPhoneSidebar);
   const [drawer, setDrawer] = useState(false);
   // Half-typed "Add Secret" forms, per page id. In memory only (they can hold a password).
   const [secretDrafts, setSecretDrafts] = useState<Record<string, NewSecretDraft>>({});
@@ -264,13 +284,22 @@ export default function App() {
     window.setTimeout(() => setToastMsg((cur: React.ReactNode) => (cur === m ? null : cur)), 6000);
   }, []);
 
-  useEffect(() => localStorage.setItem(SIDEBAR_KEY, sidebar ?? ""), [sidebar]);
-
   // ---------------------------------------------------------------- phone layout
   const mobileApp = useIsMobileApp();
   const narrow = useIsNarrow();
   const compactHead = useIsCompactHead();
   const phone = mobileApp || narrow;
+
+  // Each layout keeps its own sidebar preference when the desktop window is resized.
+  const phoneSidebar = phone || mobileUserAgent;
+  if (phoneSidebar !== sidebarPhone) {
+    setSidebarPhone(phoneSidebar);
+    setSidebar(readSidebar(phoneSidebar));
+  }
+  useEffect(() => {
+    if (phoneSidebar !== sidebarPhone) return;
+    localStorage.setItem(phoneSidebar ? SIDEBAR_KEY : DESKTOP_SIDEBAR_KEY, sidebar ?? "");
+  }, [sidebar, phoneSidebar, sidebarPhone]);
   useEffect(() => {
     document.documentElement.classList.toggle("mobile-app", mobileApp);
   }, [mobileApp]);
@@ -1711,6 +1740,8 @@ export default function App() {
     if (!vault) return;
     const onKey = (e: KeyboardEvent) => {
       if (isPromptDialogOpen()) return;
+      // Handled separately below; do not treat it as the Save shortcut.
+      if (!phone && isSidebarShortcut(e)) return;
       // Alt+Left / Alt+Right = Back / Forward. On macOS ⌥← → move by word while typing, so
       // there they only apply outside text fields (use ⌘[ / ⌘] while editing).
       if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
@@ -1764,7 +1795,51 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [vault, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret]);
+  }, [vault, phone, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret]);
+
+  // Desktop sidebar: keyboard shortcut and native View menu share one toggle.
+  const unlockedForSidebar = !!vault;
+  const sidebarShortcutLast = useRef<{ source: "keyboard" | "menu"; at: number } | null>(null);
+  useEffect(() => {
+    if (!unlockedForSidebar || phone) return;
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    const toggle = (source: "keyboard" | "menu") => {
+      if (isPromptDialogOpen() || document.querySelector('[aria-modal="true"]')) return;
+      const now = Date.now();
+      const last = sidebarShortcutLast.current;
+      // Some platforms deliver one keypress both to the web view and to the native menu.
+      if (last && last.source !== source && now - last.at < 300) {
+        sidebarShortcutLast.current = null;
+        return;
+      }
+      sidebarShortcutLast.current = { source, at: now };
+      setSidebar((cur) => (cur ? null : "pages"));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (!isSidebarShortcut(e)) return;
+      e.preventDefault();
+      if (!e.repeat) toggle("keyboard");
+    };
+    window.addEventListener("keydown", onKey, true);
+    void listen("toggle-sidebar", () => toggle("menu"))
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      window.removeEventListener("keydown", onKey, true);
+      unlisten?.();
+    };
+  }, [unlockedForSidebar, phone]);
+
+  const sidebarOpen = sidebar !== null;
+  useEffect(() => {
+    if (mobileApp || mobileUserAgent) return;
+    void backend.updateSidebarMenu(sidebarOpen, unlockedForSidebar && !phone).catch(() => {});
+  }, [mobileApp, sidebarOpen, unlockedForSidebar, phone]);
 
   useEffect(() => {
     if (!vault) return;
