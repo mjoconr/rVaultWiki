@@ -25,11 +25,11 @@ The iPhone and iPad app is not attached to the GitHub Releases page. Updates for
 | Tool | What it does | Files |
 |---|---|---|
 | `rvaultwiki-import` | Imports VoodooPad 5 `.vpdoc` documents into an encrypted vault | `rvaultwiki-import-linux-x86_64`, `rvaultwiki-import-macos-aarch64`, `rvaultwiki-import-macos-x86_64`, `rvaultwiki-import-windows-x86_64.exe`, or the archives `rvaultwiki-tools-vx.y.z-<platform>.tar.gz` / `.zip` (with README and LICENSE) |
-| `rvaultwiki-cli` | Headless CLI for outline pages and the sealed secret drop-box, for agents and scripts | Not attached to releases yet. [Build it from source](developers.md#building-rvaultwiki-cli) |
+| `rvaultwiki-cli` | Headless CLI for outline pages and the sealed secret drop-box, for agents and scripts | `rvaultwiki-cli-linux-x86_64`, `rvaultwiki-cli-macos-aarch64`, `rvaultwiki-cli-macos-x86_64`, `rvaultwiki-cli-windows-x86_64.exe`, or the archives `rvaultwiki-tools-vx.y.z-<platform>.tar.gz` / `.zip` (with README and LICENSE). You can also [build it from source](developers.md#building-rvaultwiki-cli). |
 
 ## Checking downloads
 
-`SHA256SUMS.txt` on the release lists SHA-256 checksums for the command-line files. Download it into the same folder as the files and check them:
+`SHA256SUMS.txt` on the release lists SHA-256 checksums for all standalone command-line binaries (`rvaultwiki-import` and `rvaultwiki-cli`) and the `rvaultwiki-tools-*` archives. Download it into the same folder as the files and check them:
 
 ```bash
 # Linux

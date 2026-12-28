@@ -1,6 +1,6 @@
 # CLI and agent guide
 
-`rvaultwiki-cli` is a headless command-line tool for encrypted outline pages and the sealed secret drop-box. It is meant for AI agents and scripts that run without a screen. It is not attached to releases yet; see [Building rvaultwiki-cli](developers.md#building-rvaultwiki-cli).
+`rvaultwiki-cli` is a headless command-line tool for encrypted outline pages and the sealed secret drop-box. It is meant for AI agents and scripts that run without a screen. It is included in the `rvaultwiki-tools-*` release archives and is also available as a standalone download; see [Installing rVaultWiki and downloads](install.md#command-line-tools). You can also [build it from source](developers.md#building-rvaultwiki-cli).
 
 ## Global options
 
