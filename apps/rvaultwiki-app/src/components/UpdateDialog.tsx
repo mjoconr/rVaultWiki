@@ -1,3 +1,4 @@
+import { isPromptDialogOpen } from "./PromptDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { backend, errorText } from "../api";
 import { platformInfo, updateProgressText } from "../hooks";
@@ -152,6 +153,7 @@ function UpdateDialogBody({ updater: u, status }: { updater: Updater; status: Up
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isPromptDialogOpen()) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

@@ -1,3 +1,4 @@
+import { isPromptDialogOpen } from "./PromptDialog";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { backend } from "../api";
@@ -31,6 +32,7 @@ export function EmergencySheet(props: { vault: VaultInfo; onClose: () => void })
   useEffect(() => {
     document.body.classList.add("printing-sheet");
     const onKey = (e: KeyboardEvent) => {
+      if (isPromptDialogOpen()) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

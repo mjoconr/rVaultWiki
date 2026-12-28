@@ -996,3 +996,55 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 .wrap { flex-wrap: wrap; }
 .gap-sm { gap: 6px; }
 .gap-md { gap: 12px; }
+
+/* ---------- in-app text input and confirmation dialogs ---------- */
+.prompt-dialog-host { display: contents; }
+.modal-backdrop.prompt-dialog-backdrop { z-index: 80; padding-bottom: env(safe-area-inset-bottom); padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); overflow: auto; }
+.modal.prompt-dialog { color: var(--text); border: 1px solid var(--border); }
+.prompt-dialog-form { display: flex; flex-direction: column; gap: 12px; }
+.prompt-dialog-form .row.end { margin-top: 0; }
+.prompt-dialog-message { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.app.phone .modal-backdrop.prompt-dialog-backdrop {
+  align-items: flex-start;
+  padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+.app.phone .modal.prompt-dialog {
+  width: 100%; max-width: 440px; height: auto; max-height: 100%; border-radius: 10px;
+  padding-left: 0; padding-right: 0;
+}
+.app.phone .prompt-dialog .modal-head { padding-top: 12px; }
+.app.phone .prompt-dialog .modal-body { padding-bottom: 16px; }
+.app.phone .prompt-dialog input { font-size: 16px; }
+.app.phone .prompt-dialog button { min-height: 40px; }
+
+@media (max-width: 720px) {
+  .modal-backdrop.prompt-dialog-backdrop {
+    align-items: flex-start;
+    padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  }
+  .modal.prompt-dialog {
+    width: 100%; max-width: 440px; height: auto; max-height: 100%; border-radius: 10px;
+    padding-left: 0; padding-right: 0;
+  }
+  .prompt-dialog .modal-head { padding-top: 12px; }
+  .prompt-dialog .modal-body { padding-bottom: 16px; }
+  .prompt-dialog input { font-size: 16px; }
+}
+
+@media (prefers-color-scheme: dark) {
+  .modal-backdrop.prompt-dialog-backdrop { background: rgba(0, 0, 0, 0.55); }
+  .modal.prompt-dialog {
+    --panel: #272c35;
+    --border: #414957;
+    --text: #eceff4;
+    --muted: #b0b8c5;
+    --accent: #2f6fde;
+    --accent-soft: #344866;
+    --danger: #ff8a80;
+    color-scheme: dark;
+    background: var(--panel);
+  }
+  .prompt-dialog input { background: #1d2228; border-color: var(--border); color: var(--text); }
+  .prompt-dialog button:not(.primary):hover:not(:disabled) { background: #363d49; border-color: #626c7d; }
+}

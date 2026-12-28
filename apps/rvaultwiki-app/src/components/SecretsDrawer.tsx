@@ -6,6 +6,7 @@ import type { EditorSelection } from "./Editor";
 import { SECRET_KINDS } from "../types";
 import { formatBytes } from "../hooks";
 import { withSecretAuth } from "../secretAuth";
+import { confirmDialog } from "./PromptDialog";
 
 /** A request to open the review form for one detected secret. */
 export interface CandidateReview {
@@ -260,7 +261,12 @@ export function SecretsDrawer(props: Props) {
   };
 
   const remove = async (s: SecretView) => {
-    if (!window.confirm(`Delete the secret “${s.label}”? The placeholder in the page will stay until you remove it.`)) return;
+    if (!(await confirmDialog({
+      title: "Delete secret",
+      message: `Delete the secret “${s.label}”? The placeholder in the page will stay until you remove it.`,
+      okLabel: "Delete",
+      destructive: true,
+    }))) return;
     try {
       await backend.deleteSecret(s.id);
       props.onChanged();
@@ -281,7 +287,12 @@ export function SecretsDrawer(props: Props) {
   };
 
   const removeAttachment = async (a: AttachmentInfo) => {
-    if (!window.confirm(`Delete the attachment “${a.filename}”?`)) return;
+    if (!(await confirmDialog({
+      title: "Delete attachment",
+      message: `Delete the attachment “${a.filename}”?`,
+      okLabel: "Delete",
+      destructive: true,
+    }))) return;
     try {
       await backend.deleteAttachment(a.id);
       props.onChanged();

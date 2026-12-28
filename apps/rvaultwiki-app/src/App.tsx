@@ -38,6 +38,7 @@ import { InsertTableDialog } from "./components/InsertTable";
 import { ImportSummaryText } from "./components/InspectTable";
 import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer, useIsCompactHead, useIsMobileApp, useIsNarrow } from "./hooks";
 import { SecretAuthPrompt } from "./secretAuth";
+import { confirmDialog, isPromptDialogOpen, PromptDialogHost, promptText } from "./components/PromptDialog";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
@@ -514,7 +515,7 @@ export default function App() {
 
   const createNewOutline = useCallback(
     async (vaultId?: string) => {
-      const title = window.prompt("New outline title:");
+      const title = await promptText({ title: "New outline", placeholder: "Outline title", okLabel: "Create" });
       if (!title || !title.trim()) return;
       try {
         const out = await backend.addOutlineNode({
@@ -535,7 +536,7 @@ export default function App() {
 
   const createNewMountedPage = useCallback(
     async (vaultId: string) => {
-      const title = window.prompt("New page title in shared vault:");
+      const title = await promptText({ title: "New page in shared vault", placeholder: "Page title", okLabel: "Create" });
       if (!title || !title.trim()) return;
       try {
         const pg = await backend.createPage(title.trim(), "", vaultId);
@@ -1218,7 +1219,12 @@ export default function App() {
 
   const deletePage = useCallback(async () => {
     if (!draft) return;
-    if (!window.confirm(`Delete the page “${draft.title}” with its secrets and attachments? This syncs to your other computers.`)) return;
+    if (!(await confirmDialog({
+      title: "Delete page",
+      message: `Delete the page “${draft.title}” with its secrets and attachments? This syncs to your other computers.`,
+      okLabel: "Delete",
+      destructive: true,
+    }))) return;
     try {
       const id = draft.id;
       setDraft(null);
@@ -1704,6 +1710,7 @@ export default function App() {
   useEffect(() => {
     if (!vault) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isPromptDialogOpen()) return;
       // Alt+Left / Alt+Right = Back / Forward. On macOS ⌥← → move by word while typing, so
       // there they only apply outside text fields (use ⌘[ / ⌘] while editing).
       if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
@@ -2341,6 +2348,7 @@ export default function App() {
       )}
       {quickSecret && <QuickSecretDialog req={quickSecret} onCancel={() => setQuickSecret(null)} onSaved={quickSecretSaved} />}
       <SecretAuthPrompt />
+      <PromptDialogHost />
       {!mobileApp && <UpdateDialog updater={updater} />}
       {toastMsg && (
         <div className="toast" role="status" onClick={() => setToastMsg(null)}>

@@ -4,6 +4,7 @@ import { backend, errorText } from "../api";
 import { syncIncompleteText, unreadableText } from "../lib/syncText";
 import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UnlinkedSecret, VaultInfo } from "../types";
 import { Modal } from "./Modal";
+import { confirmDialog } from "./PromptDialog";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
 import { ConnectVaultDialog, InviteCard, PairDeviceDialog } from "./Pairing";
@@ -291,7 +292,12 @@ function Sync(p: Props) {
   };
 
   const disconnect = async () => {
-    if (!window.confirm("Stop syncing this vault on this computer? Nothing is deleted on the server.")) return;
+    if (!(await confirmDialog({
+      title: "Stop syncing",
+      message: "Stop syncing this vault on this computer? Nothing is deleted on the server.",
+      okLabel: "Stop syncing",
+      destructive: true,
+    }))) return;
     try {
       await backend.clearSyncConfig();
       p.onVault({ ...p.vault, has_sync: false });
