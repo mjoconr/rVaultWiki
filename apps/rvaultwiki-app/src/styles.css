@@ -588,6 +588,17 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
   padding: 2px 4px;
 }
 
+.sidebar-section-empty {
+  padding: 2px 8px;
+}
+
+.sidebar-pages-head {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+  padding-top: 8px;
+  margin-bottom: -8px;
+}
+
 .sidebar-mount-title {
   font-size: 12px;
   font-weight: 600;

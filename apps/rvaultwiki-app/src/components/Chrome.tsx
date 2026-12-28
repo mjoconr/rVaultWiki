@@ -325,6 +325,9 @@ export function Sidebar(p: {
                 + Outline
               </button>
             </div>
+            {primaryOutlines.length === 0 && (
+              <div className="sidebar-section-empty tiny muted">No outlines yet</div>
+            )}
             {primaryOutlines.length > 0 && (
               <ul className="page-list">
                 {primaryOutlines.map((o) => {
@@ -347,6 +350,11 @@ export function Sidebar(p: {
           </div>
         )}
 
+        {p.mode === "pages" && (
+          <div className="sidebar-section-head sidebar-pages-head">
+            <span className="tiny muted">Pages</span>
+          </div>
+        )}
         <ul className="page-list">
           {list.length === 0 && <li className="muted">{p.mode === "pages" ? "No pages" : "No pages link here yet"}</li>}
           {list.map((x) => (
