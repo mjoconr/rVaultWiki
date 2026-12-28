@@ -4038,6 +4038,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rvaultwiki-cli"
+version = "1.0.12"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "rand 0.8.8",
+ "rpassword",
+ "rvaultwiki-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "rvaultwiki-core"
 version = "1.0.12"
 dependencies = [

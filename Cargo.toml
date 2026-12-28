@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rvaultwiki-core",
     "crates/rvaultwiki-import",
+    "crates/rvaultwiki-cli",
     "apps/rvaultwiki-app/src-tauri",
 ]
 # `cargo build` / `cargo test` at the root only touch the pure-Rust crates
@@ -10,6 +11,7 @@ members = [
 default-members = [
     "crates/rvaultwiki-core",
     "crates/rvaultwiki-import",
+    "crates/rvaultwiki-cli",
 ]
 
 [workspace.package]
