@@ -34,6 +34,13 @@ export interface EditorHandle {
   caret: () => EditorSelection | null;
 }
 
+export interface WikiLinkSuggestion {
+  group: string;
+  label: string;
+  insert: string;
+  kind?: "page" | "outline";
+}
+
 interface Props {
   value: string;
   onChange: (v: string) => void;
@@ -71,6 +78,8 @@ interface Props {
   onNotSecret?: (c: SecretCandidate) => void;
   /** Open the Secrets drawer on a detected secret's pre-filled review form. */
   onMoveCandidate?: (c: SecretCandidate) => void;
+  /** Suggestions for `[[` wiki-link autocomplete (scoped to current vault + mounts on primary). */
+  linkSuggestions?: WikiLinkSuggestion[];
   /** Scroll to and flash `[from, to)` (UTF-16 offsets); a new `nonce` re-runs it. */
   jump?: EditorJump | null;
   /** Called once a jump request has been carried out. */
@@ -393,6 +402,47 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   const [flash, setFlash] = useState<{ nonce: number; rects: FlashRect[] } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
+  const [ac, setAc] = useState<{ start: number; end: number; query: string; idx: number } | null>(null);
+
+  const acMatches = useMemo(() => {
+    if (!ac || !props.linkSuggestions || props.linkSuggestions.length === 0) return [];
+    const q = ac.query.toLowerCase();
+    return props.linkSuggestions
+      .filter((s) => !q || s.label.toLowerCase().includes(q) || s.insert.toLowerCase().includes(q) || s.group.toLowerCase().includes(q))
+      .slice(0, 12);
+  }, [ac, props.linkSuggestions]);
+
+  const updateAutocomplete = (text: string, caretPos: number) => {
+    if (!props.linkSuggestions || props.linkSuggestions.length === 0) {
+      if (ac) setAc(null);
+      return;
+    }
+    const before = text.slice(0, caretPos);
+    const openIdx = before.lastIndexOf("[[");
+    if (openIdx === -1) {
+      if (ac) setAc(null);
+      return;
+    }
+    const afterOpen = before.slice(openIdx + 2);
+    if (afterOpen.includes("]]") || afterOpen.includes("\n") || afterOpen.startsWith("secret:")) {
+      if (ac) setAc(null);
+      return;
+    }
+    setAc({ start: openIdx, end: caretPos, query: afterOpen, idx: 0 });
+  };
+
+  const applyAutocomplete = (s: WikiLinkSuggestion) => {
+    if (!ac) return;
+    const inserted = `[[${s.insert}]]`;
+    const nextText = view.text.slice(0, ac.start) + inserted + view.text.slice(ac.end);
+    const nextCaret = ac.start + inserted.length;
+    setAc(null);
+    commitView(nextText, nextCaret);
+    requestAnimationFrame(() => {
+      ta.current?.focus();
+      ta.current?.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
 
   // The text area shows the page with `[[secret:…]]` references folded into
   // compact chips; every offset handed in or out is a page-text offset.
@@ -637,6 +687,28 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (ac && acMatches.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setAc({ ...ac, idx: (ac.idx + 1) % acMatches.length });
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setAc({ ...ac, idx: (ac.idx - 1 + acMatches.length) % acMatches.length });
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        applyAutocomplete(acMatches[ac.idx] ?? acMatches[0]);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setAc(null);
+        return;
+      }
+    }
     if (hasMod(e) && e.shiftKey && e.key.toLowerCase() === "v") {
       htmlPasteNext.current = true;
       window.setTimeout(() => (htmlPasteNext.current = false), 800);
@@ -931,7 +1003,10 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         spellCheck={true}
         autoCapitalize="sentences"
         autoCorrect="on"
-        onChange={(e) => commitView(e.target.value, e.target.selectionEnd)}
+        onChange={(e) => {
+          commitView(e.target.value, e.target.selectionEnd);
+          updateAutocomplete(e.target.value, e.target.selectionEnd);
+        }}
         onCopy={onCopy}
         onCut={onCut}
         onDragStart={onDragStart}
@@ -948,6 +1023,29 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         onMouseMove={onMouseMove}
         placeholder="Start writing… Page names become links automatically. [[New Page]] creates a page."
       />
+      {ac && acMatches.length > 0 && (
+        <div className="wiki-autocomplete" role="listbox" aria-label="Link suggestions">
+          {acMatches.map((s, i) => (
+            <button
+              key={`${s.group}:${s.insert}`}
+              type="button"
+              role="option"
+              aria-selected={i === ac.idx}
+              className={`wiki-ac-item ${i === ac.idx ? "active" : ""}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applyAutocomplete(s);
+              }}
+            >
+              <span className="wiki-ac-label">
+                {s.kind === "outline" ? "≡ " : ""}
+                {s.label}
+              </span>
+              <span className="wiki-ac-group tiny muted">{s.group}</span>
+            </button>
+          ))}
+        </div>
+      )}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
     </div>
   );

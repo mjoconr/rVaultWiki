@@ -7,6 +7,10 @@ import type {
   LinkSettings,
   LinkSpan,
   MemberVaultWiped,
+  MountedVaultUpdateEvent,
+  MountedVaultView,
+  OpenTab,
+  OutlineSummary,
   Page,
   PageBundle,
   PageRef,
@@ -21,7 +25,8 @@ import type {
 import { allowAutoPrompt, LockScreen, NewVaultDialog, type LockScreenUpdate } from "./components/LockScreen";
 import { openExistingVault, useKnownVaults, VaultManager, VaultSwitcher } from "./components/Vaults";
 import { Modal } from "./components/Modal";
-import { Editor, type EditorHandle, type EditorJump, type EditorSelection } from "./components/Editor";
+import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
+import { OutlineView } from "./components/OutlineView";
 import { PageView } from "./components/PageView";
 import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./components/SecretsDrawer";
 import { QuickSecretDialog, headingAbove, userBefore, type QuickSecretRequest } from "./components/QuickSecret";
@@ -38,6 +43,8 @@ import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
 interface Draft {
   id: string;
+  /** Undefined when the page belongs to the primary vault. */
+  vaultId?: string;
   title: string;
   body: string;
   aliases: string;
@@ -75,14 +82,14 @@ function isDirty(d: Draft | null): boolean {
   return !!d && (d.title !== d.saved.title || d.body !== d.saved.body || d.aliases !== d.saved.aliases || d.categories !== d.saved.categories);
 }
 
-function draftFrom(b: PageBundle): Draft {
+function draftFrom(b: PageBundle, vaultId?: string): Draft {
   const saved = {
     title: b.page.display_name,
     body: b.page.body_md,
     aliases: b.page.aliases.join(", "),
     categories: b.page.categories.join(", "),
   };
-  return { id: b.page.id, ...saved, saved, rev: b.rev };
+  return { id: b.page.id, vaultId, ...saved, saved, rev: b.rev };
 }
 
 /**
@@ -177,6 +184,11 @@ export default function App() {
   const [vaultDialog, setVaultDialog] = useState<"new" | "manage" | null>(null);
   const [ui, setUi] = useState<UiState>(DEFAULT_UI);
   const [pages, setPages] = useState<PageRef[]>([]);
+  const [primaryOutlines, setPrimaryOutlines] = useState<OutlineSummary[]>([]);
+  const [mountedVaults, setMountedVaults] = useState<MountedVaultView[]>([]);
+  const [extraTabs, setExtraTabs] = useState<OpenTab[]>([]);
+  const [activeExtraKey, setActiveExtraKey] = useState<string | null>(null);
+  const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
   const [recent, setRecent] = useState<PageRef[]>([]);
   const [bundle, setBundle] = useState<PageBundle | null>(null);
@@ -293,6 +305,37 @@ export default function App() {
    * conflict copy) and `false` when the save failed — the draft is then left
    * exactly as typed (title included), so callers must not discard it.
    */
+  const refreshMountsAndOutlines = useCallback(async () => {
+    try {
+      const [mounts, outs] = await Promise.all([
+        backend.listMountedVaults(),
+        backend.listOutlines(),
+      ]);
+      setMountedVaults(mounts);
+      setPrimaryOutlines(outs);
+      setExtraTabs((prev) =>
+        prev.map((t) => {
+          if (t.kind === "outline") {
+            const list = t.vaultId
+              ? mounts.find((m) => m.shared_vault_id === t.vaultId)?.outlines ?? []
+              : outs;
+            const found = list.find((o) => o.id === t.id);
+            return found ? { ...t, title: found.title } : t;
+          }
+          if (t.vaultId) {
+            const pg = mounts
+              .find((m) => m.shared_vault_id === t.vaultId)
+              ?.pages.find((p) => p.id === t.id);
+            return pg ? { ...t, title: pg.display_name } : t;
+          }
+          return t;
+        })
+      );
+    } catch {
+      // ignore when locked
+    }
+  }, []);
+
   const flush = useCallback(async (): Promise<boolean> => {
     while (saving.current) await saving.current;
     const d = draftRef.current;
@@ -300,14 +343,17 @@ export default function App() {
     const snapshot = { title: d.title, body: d.body, aliases: d.aliases, categories: d.categories };
     const job = (async (): Promise<boolean> => {
       try {
-        const b = await backend.savePage({
-          id: d.id,
-          display_name: snapshot.title.trim() || d.saved.title,
-          body_md: snapshot.body,
-          aliases: splitList(snapshot.aliases),
-          categories: splitList(snapshot.categories),
-          expected_rev: d.rev,
-        });
+        const b = await backend.savePage(
+          {
+            id: d.id,
+            display_name: snapshot.title.trim() || d.saved.title,
+            body_md: snapshot.body,
+            aliases: splitList(snapshot.aliases),
+            categories: splitList(snapshot.categories),
+            expected_rev: d.rev,
+          },
+          d.vaultId,
+        );
         if (b.conflict_copy) {
           await keepConflictCopy(d, snapshot, b);
           return true;
@@ -400,22 +446,116 @@ export default function App() {
     }
   };
 
-  const loadPage = useCallback(async (id: string) => {
-    const b = await backend.getPage(id);
+  const loadPage = useCallback(async (id: string, vaultId?: string) => {
+    const b = await backend.getPage(id, vaultId);
     titleCache.current[id] = b.page.display_name;
     setBundle(b);
-    setDraft(draftFrom(b));
+    setDraft(draftFrom(b, vaultId));
     setScan(scanFrom(b));
     return b;
   }, []);
+
+  const openOutline = useCallback(
+    async (outlineId: string, vaultId?: string) => {
+      if (!(await flush())) return;
+      const key = `outline:${vaultId ?? "primary"}:${outlineId}`;
+      const mv = vaultId ? mountedVaults.find((m) => m.shared_vault_id === vaultId) : undefined;
+      const list = mv ? mv.outlines : primaryOutlines;
+      const title = list.find((o) => o.id === outlineId)?.title ?? "Outline";
+      setExtraTabs((prev) =>
+        prev.some((t) => t.key === key)
+          ? prev
+          : [
+              ...prev,
+              {
+                key,
+                kind: "outline",
+                id: outlineId,
+                vaultId,
+                title,
+                mountName: mv?.display_name,
+              },
+            ]
+      );
+      setActiveExtraKey(key);
+    },
+    [flush, mountedVaults, primaryOutlines],
+  );
+
+  const openMountedPage = useCallback(
+    async (pageId: string, vaultId: string) => {
+      if (!(await flush())) return;
+      try {
+        const b = await loadPage(pageId, vaultId);
+        const key = `page:${vaultId}:${pageId}`;
+        const mv = mountedVaults.find((m) => m.shared_vault_id === vaultId);
+        setExtraTabs((prev) =>
+          prev.some((t) => t.key === key)
+            ? prev
+            : [
+                ...prev,
+                {
+                  key,
+                  kind: "page",
+                  id: pageId,
+                  vaultId,
+                  title: b.page.display_name,
+                  mountName: mv?.display_name,
+                },
+              ]
+        );
+        setActiveExtraKey(key);
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [flush, loadPage, mountedVaults, toast],
+  );
+
+  const createNewOutline = useCallback(
+    async (vaultId?: string) => {
+      const title = window.prompt("New outline title:");
+      if (!title || !title.trim()) return;
+      try {
+        const out = await backend.addOutlineNode({
+          vaultId,
+          parentId: null,
+          text: title.trim(),
+        });
+        await refreshMountsAndOutlines();
+        if (out.outcome === "saved") {
+          await openOutline(out.node.id, vaultId);
+        }
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [openOutline, refreshMountsAndOutlines, toast],
+  );
+
+  const createNewMountedPage = useCallback(
+    async (vaultId: string) => {
+      const title = window.prompt("New page title in shared vault:");
+      if (!title || !title.trim()) return;
+      try {
+        const pg = await backend.createPage(title.trim(), "", vaultId);
+        await refreshMountsAndOutlines();
+        await openMountedPage(pg.id, vaultId);
+      } catch (e) {
+        toast(errorText(e));
+      }
+    },
+    [openMountedPage, refreshMountsAndOutlines, toast],
+  );
 
   /** Navigate to a page. `newTab` opens it beside the current tab. */
   const openPage = useCallback(
     async (id: string, opts: { newTab?: boolean; history?: boolean } = {}): Promise<boolean> => {
       // A failed save keeps the draft open (flush already said why).
       if (!(await flush())) return false;
-      const current = draftRef.current?.id ?? null;
-      if (current === id) return true;
+      const current = !activeExtraKey ? (draftRef.current?.id ?? null) : null;
+      setActiveExtraKey(null);
+      if (current === id && !draftRef.current?.vaultId) return true;
       try {
         await loadPage(id);
       } catch (e) {
@@ -443,6 +583,59 @@ export default function App() {
   const openByName = useCallback(
     async (name: string, newTab = false) => {
       try {
+        const currentVaultId = draftRef.current?.vaultId;
+        // Strict one-way isolation: inside a mounted shared vault, only resolve within that same vault.
+        if (currentVaultId) {
+          const mv = mountedVaults.find((m) => m.shared_vault_id === currentVaultId);
+          const matchedOutline = mv?.outlines.find(
+            (o) => o.title.toLowerCase() === name.trim().toLowerCase()
+          );
+          if (matchedOutline) {
+            await openOutline(matchedOutline.id, currentVaultId);
+            return;
+          }
+          const id = await backend.openPageByName(name, true, currentVaultId);
+          if (id) {
+            await refreshMountsAndOutlines();
+            await openMountedPage(id, currentVaultId);
+          }
+          return;
+        }
+
+        // Primary vault: check for cross-vault [[MountPrefix:Title]] link first.
+        const colon = name.indexOf(":");
+        if (colon > 0) {
+          const prefix = name.slice(0, colon).trim().toLowerCase();
+          const target = name.slice(colon + 1).trim();
+          const mv = mountedVaults.find(
+            (m) => m.open && m.link_prefix.toLowerCase() === prefix
+          );
+          if (mv && target) {
+            const matchedOutline = mv.outlines.find(
+              (o) => o.title.toLowerCase() === target.toLowerCase()
+            );
+            if (matchedOutline) {
+              await openOutline(matchedOutline.id, mv.shared_vault_id);
+              return;
+            }
+            const id = await backend.openPageByName(target, true, mv.shared_vault_id);
+            if (id) {
+              await refreshMountsAndOutlines();
+              await openMountedPage(id, mv.shared_vault_id);
+            }
+            return;
+          }
+        }
+
+        // Primary vault: check if it matches a primary outline title.
+        const primaryOut = primaryOutlines.find(
+          (o) => o.title.toLowerCase() === name.trim().toLowerCase()
+        );
+        if (primaryOut) {
+          await openOutline(primaryOut.id);
+          return;
+        }
+
         const id = await backend.openPageByName(name, true);
         if (id) {
           await refreshPages();
@@ -452,7 +645,16 @@ export default function App() {
         toast(errorText(e));
       }
     },
-    [openPage, refreshPages, toast],
+    [
+      mountedVaults,
+      openMountedPage,
+      openOutline,
+      openPage,
+      primaryOutlines,
+      refreshMountsAndOutlines,
+      refreshPages,
+      toast,
+    ],
   );
 
   // ---------------------------------------------------------------- unlock / lock
@@ -477,6 +679,7 @@ export default function App() {
       }
       const p = await backend.listPages();
       setPages(p);
+      void refreshMountsAndOutlines();
       backend.recentPages(20).then(setRecent).catch(() => {});
       p.forEach((x) => (titleCache.current[x.id] = x.display_name));
       const exists = new Set(p.map((x) => x.id));
@@ -498,6 +701,10 @@ export default function App() {
     setDraft(null);
     setScan(null);
     setPages([]);
+    setPrimaryOutlines([]);
+    setMountedVaults([]);
+    setExtraTabs([]);
+    setActiveExtraKey(null);
     setRecent([]);
     setUi(DEFAULT_UI);
     setSettings(false);
@@ -1552,6 +1759,85 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [vault, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret]);
 
+  useEffect(() => {
+    if (!vault) return;
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    listen<MountedVaultUpdateEvent>("mounted-vault-updated", () => {
+      if (!alive) return;
+      void refreshMountsAndOutlines();
+      setOutlineRefreshTick((n) => n + 1);
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [vault, refreshMountsAndOutlines]);
+
+  // One-way [[ autocomplete suggestions:
+  // - Primary vault pages see primary pages, primary outlines, and mounted vault pages/outlines (Prefix:Title).
+  // - Mounted shared vault pages ONLY see items in that same mounted shared vault (never primary titles!).
+  const linkSuggestions = useMemo<WikiLinkSuggestion[]>(() => {
+    const curVaultId = draft?.vaultId;
+    if (curVaultId) {
+      const mv = mountedVaults.find((m) => m.shared_vault_id === curVaultId);
+      if (!mv) return [];
+      return [
+        ...mv.outlines.map((o) => ({
+          group: `Shared · ${mv.display_name}`,
+          label: o.title,
+          insert: o.title,
+          kind: "outline" as const,
+        })),
+        ...mv.pages.map((pg) => ({
+          group: `Shared · ${mv.display_name}`,
+          label: pg.display_name,
+          insert: pg.display_name,
+          kind: "page" as const,
+        })),
+      ];
+    }
+    const out: WikiLinkSuggestion[] = [
+      ...primaryOutlines.map((o) => ({
+        group: vault?.name ?? "Primary",
+        label: o.title,
+        insert: o.title,
+        kind: "outline" as const,
+      })),
+      ...pages.map((pg) => ({
+        group: vault?.name ?? "Primary",
+        label: pg.display_name,
+        insert: pg.display_name,
+        kind: "page" as const,
+      })),
+    ];
+    for (const mv of mountedVaults) {
+      if (!mv.open) continue;
+      for (const o of mv.outlines) {
+        out.push({
+          group: `Shared · ${mv.display_name}`,
+          label: `${mv.link_prefix}:${o.title}`,
+          insert: `${mv.link_prefix}:${o.title}`,
+          kind: "outline",
+        });
+      }
+      for (const pg of mv.pages) {
+        out.push({
+          group: `Shared · ${mv.display_name}`,
+          label: `${mv.link_prefix}:${pg.display_name}`,
+          insert: `${mv.link_prefix}:${pg.display_name}`,
+          kind: "page",
+        });
+      }
+    }
+    return out;
+  }, [draft?.vaultId, mountedVaults, pages, primaryOutlines, vault?.name]);
+
   // ---------------------------------------------------------------- render
 
   if (!vault) {
@@ -1563,11 +1849,26 @@ export default function App() {
     );
   }
 
-  const tabs = ui.open_tab_page_ids.map((id) => ({
-    id,
-    title: id === draft?.id ? draft.title || "Untitled" : (titleCache.current[id] ?? "…"),
-    dirty: id === draft?.id && isDirty(draft),
-  }));
+  const activeExtraTab = activeExtraKey
+    ? extraTabs.find((t) => t.key === activeExtraKey) ?? null
+    : null;
+  const tabs = [
+    ...ui.open_tab_page_ids.map((id) => ({
+      id,
+      title: !draft?.vaultId && id === draft?.id ? draft.title || "Untitled" : (titleCache.current[id] ?? "…"),
+      dirty: !draft?.vaultId && id === draft?.id && isDirty(draft),
+      shared: false,
+      kind: "page" as const,
+    })),
+    ...extraTabs.map((t) => ({
+      id: t.key,
+      title: t.kind === "page" && draft?.vaultId === t.vaultId && draft?.id === t.id ? draft.title || "Untitled" : t.title,
+      dirty: t.kind === "page" && draft?.vaultId === t.vaultId && draft?.id === t.id && isDirty(draft),
+      shared: Boolean(t.vaultId),
+      mountName: t.mountName,
+      kind: t.kind,
+    })),
+  ];
   // Until the debounced rescan lands, carry the last scan's spans over to the
   // text being typed, so link / secret highlights and the banner don't blink.
   const links = !scanForPage || !scan || !draft ? [] : scanValid ? scan.links : carryLinks(scan.body, draft.body, scan.links);
@@ -1638,9 +1939,25 @@ export default function App() {
       />
       <TabBar
         tabs={tabs}
-        active={ui.active_tab_page_id}
-        onSelect={(id) => void openPage(id)}
-        onClose={(id) => void closeTab(id)}
+        active={activeExtraTab ? activeExtraTab.key : ui.active_tab_page_id}
+        onSelect={(id) => {
+          const extra = extraTabs.find((t) => t.key === id);
+          if (extra) {
+            if (extra.kind === "outline") void openOutline(extra.id, extra.vaultId);
+            else if (extra.vaultId) void openMountedPage(extra.id, extra.vaultId);
+          } else {
+            void openPage(id);
+          }
+        }}
+        onClose={(id) => {
+          const extra = extraTabs.find((t) => t.key === id);
+          if (extra) {
+            setExtraTabs((prev) => prev.filter((t) => t.key !== id));
+            if (activeExtraKey === id) setActiveExtraKey(null);
+          } else {
+            void closeTab(id);
+          }
+        }}
         onNew={() => void newPage()}
       />
       <div className="main">
@@ -1648,20 +1965,49 @@ export default function App() {
           <Sidebar
             mode={sidebar}
             pages={pages}
+            outlines={primaryOutlines}
+            mountedVaults={mountedVaults}
             backlinks={bundle?.backlinks ?? []}
-            active={draft?.id ?? null}
+            active={activeExtraTab?.kind === "outline" ? null : (draft?.id ?? null)}
+            activeOutlineKey={activeExtraTab?.kind === "outline" ? activeExtraTab.key : null}
             defaultId={vault.default_page_id}
-            onOpen={(id) => {
+            onOpen={(id, vaultId) => {
               if (phone) setSidebar(null); // full-screen drawer on phones: close after picking
-              void openPage(id);
+              if (vaultId) void openMountedPage(id, vaultId);
+              else void openPage(id);
             }}
+            onOpenOutline={(outlineId, vaultId) => {
+              if (phone) setSidebar(null);
+              void openOutline(outlineId, vaultId);
+            }}
+            onNewOutline={(vaultId) => void createNewOutline(vaultId)}
+            onNewMountedPage={(vaultId) => void createNewMountedPage(vaultId)}
             onMode={setSidebar}
             onClose={phone ? () => setSidebar(null) : undefined}
             vaultSwitcher={phone ? vaultSwitcher : undefined}
           />
         )}
         <section className="content">
-          {draft ? (
+          {activeExtraTab?.kind === "outline" ? (
+            <OutlineView
+              vaultId={activeExtraTab.vaultId}
+              outlineId={activeExtraTab.id}
+              mountName={activeExtraTab.mountName}
+              isOwner={
+                activeExtraTab.vaultId
+                  ? mountedVaults.find((m) => m.shared_vault_id === activeExtraTab.vaultId)?.sync_role !== "member"
+                  : vault.sync_role !== "member"
+              }
+              phone={phone}
+              refreshTick={outlineRefreshTick}
+              onOutlineChanged={() => void refreshMountsAndOutlines()}
+              onOpenArchivedPage={(pageId, vid) => {
+                if (vid) void openMountedPage(pageId, vid);
+                else void openPage(pageId, { newTab: true });
+              }}
+              onToast={toast}
+            />
+          ) : draft ? (
             <>
               <div className="page-head">
                 <input
@@ -1856,6 +2202,7 @@ export default function App() {
                     onMoveSelection={(sel) => pickSelection(sel)}
                     onNotSecret={(c) => void dismissCandidate(c)}
                     onMoveCandidate={moveCandidate}
+                    linkSuggestions={linkSuggestions}
                     jump={jump}
                     onJumpDone={jumpDone}
                   />
@@ -1951,6 +2298,11 @@ export default function App() {
           onImported={(summary) => void afterImport(summary)}
           onClose={() => setSettings(false)}
           vaultsPane={vaultManager}
+          onMountsChanged={() => {
+            void refreshMountsAndOutlines();
+            setOutlineRefreshTick((n) => n + 1);
+          }}
+          onToast={toast}
           onVaultDeleted={(name) => {
             // The backend already closed and removed the vault: show the lock screen on the next vault.
             void backend.lockVault().catch(() => {});
