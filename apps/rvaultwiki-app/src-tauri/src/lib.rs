@@ -2794,6 +2794,46 @@ fn enchant_dictionaries() -> Vec<String> {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// iPhone: WKWebView puts a form accessory bar (previous / next / done) above the
+/// keyboard for text fields. In landscape that bar, together with the keyboard,
+/// leaves almost no room for the editor. Replace `inputAccessoryView` on the
+/// web view's content view with a method that returns nil, so the bar is not shown.
+/// Only this one method on the private `WKContentView` class changes; if the class
+/// or method is missing, nothing happens.
+#[cfg(target_os = "ios")]
+fn hide_form_accessory() {
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
+    use objc2::sel;
+
+    unsafe extern "C-unwind" fn no_accessory_view(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+    ) -> *mut AnyObject {
+        std::ptr::null_mut()
+    }
+
+    let Some(cls) = AnyClass::get(c"WKContentView") else {
+        return;
+    };
+    let selector = sel!(inputAccessoryView);
+    unsafe {
+        let method = objc2::ffi::class_getInstanceMethod(cls, selector);
+        if method.is_null() {
+            return;
+        }
+        let types = objc2::ffi::method_getTypeEncoding(method);
+        let imp: Imp = std::mem::transmute(
+            no_accessory_view as unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+        );
+        objc2::ffi::class_replaceMethod(
+            cls as *const AnyClass as *mut AnyClass,
+            selector,
+            imp,
+            types,
+        );
+    }
+}
+
 pub fn run() {
     let builder = tauri::Builder::default();
     // Single instance (desktop): must be the first plugin registered. Starting
@@ -2833,6 +2873,8 @@ pub fn run() {
             spawn_auto_lock(app.handle().clone());
             #[cfg(target_os = "linux")]
             enable_spell_checking(app.handle());
+            #[cfg(target_os = "ios")]
+            hide_form_accessory();
             #[cfg(all(desktop, not(target_os = "macos")))]
             setup_tray(app.handle())?;
             Ok(())
@@ -2966,6 +3008,7 @@ pub fn run() {
             outliner::reveal_sealed_secret,
             outliner::copy_sealed_secret,
             outliner::move_sealed_secret_to_primary,
+            outliner::delete_sealed_secret,
         ])
         .build(tauri::generate_context!())
         .expect("error while building rVaultWiki");

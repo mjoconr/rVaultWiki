@@ -448,6 +448,15 @@ export const backend = {
       passphrase: passphrase ?? null,
       clearAfterSecs,
     }),
+  deleteSealedSecret: async (secretId: string, vaultId?: string) => {
+    await invoke<void>("delete_sealed_secret", {
+      vaultId: vaultId ?? null,
+      secretId,
+      author: "Owner",
+    });
+    notifyMutated(undefined);
+    if (vaultId) notifyMutated(vaultId);
+  },
   moveSealedSecretToPrimary: async (params: {
     secretId: string;
     vaultId?: string;

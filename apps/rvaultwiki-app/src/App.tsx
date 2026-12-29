@@ -297,6 +297,61 @@ export default function App() {
     window.setTimeout(() => setToastMsg((cur: React.ReactNode) => (cur === m ? null : cur)), 6000);
   }, []);
 
+  // ---------------------------------------------------------------- on-screen keyboard (iPhone)
+  // iOS keeps the layout viewport at full height when the keyboard opens and only
+  // shrinks the visual viewport, so the bottom of the app ends up behind the
+  // keyboard. Track the keyboard height and the visible height, and let CSS size
+  // the app to the visible area. On a short visible area (landscape phone) the
+  // top bar and tab strip are hidden so the editor keeps a usable height.
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const root = document.documentElement;
+    let fullHeight = window.innerHeight;
+    let timer = 0;
+    const update = () => {
+      const active = document.activeElement as HTMLElement | null;
+      const typing =
+        !!active &&
+        (active.tagName === "TEXTAREA" ||
+          active.tagName === "INPUT" ||
+          active.isContentEditable);
+      if (!typing) fullHeight = Math.max(window.innerHeight, vv.height);
+      const keyboard = Math.max(0, fullHeight - vv.height - vv.offsetTop);
+      const open = typing && keyboard > 80;
+      root.style.setProperty("--keyboard-height", open ? Math.round(keyboard) + "px" : "0px");
+      root.style.setProperty("--visible-height", Math.round(vv.height) + "px");
+      root.classList.toggle("keyboard-open", open);
+      const landscapePhone = window.innerWidth > window.innerHeight && window.innerHeight < 500;
+      root.classList.toggle("keyboard-compact", open && (vv.height < 500 || landscapePhone));
+      if (open) {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => window.dispatchEvent(new Event("rvw-keyboard")), 60);
+      }
+    };
+    const later = () => {
+      update();
+      window.setTimeout(update, 350);
+    };
+    vv.addEventListener("resize", later);
+    vv.addEventListener("scroll", update);
+    window.addEventListener("resize", later);
+    window.addEventListener("orientationchange", later);
+    document.addEventListener("focusin", later);
+    document.addEventListener("focusout", later);
+    update();
+    return () => {
+      window.clearTimeout(timer);
+      vv.removeEventListener("resize", later);
+      vv.removeEventListener("scroll", update);
+      window.removeEventListener("resize", later);
+      window.removeEventListener("orientationchange", later);
+      document.removeEventListener("focusin", later);
+      document.removeEventListener("focusout", later);
+      root.classList.remove("keyboard-open", "keyboard-compact");
+    };
+  }, []);
+
   // ---------------------------------------------------------------- phone layout
   const mobileApp = useIsMobileApp();
   const narrow = useIsNarrow();

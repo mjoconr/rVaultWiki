@@ -52,6 +52,8 @@ tauri-plugin-biometric = "2"
 # as a this-device-only item (never in iCloud Keychain or backups).
 [target.'cfg(target_os = "ios")'.dependencies]
 security-framework = "3"
+# Hiding the keyboard's form accessory bar (see hide_form_accessory in lib.rs).
+objc2 = "0.6"
 
 # "Quick Unlock": the vault key is kept in the OS credential store only when
 # the user turns it on.

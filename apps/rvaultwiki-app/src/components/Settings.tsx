@@ -112,6 +112,63 @@ function Msg({ ok, err }: { ok: string; err: string }) {
   );
 }
 
+const CONTENT_SCALE_KEY = "rvw.contentScale";
+
+function readContentScale(): number {
+  try {
+    const v = Number(localStorage.getItem(CONTENT_SCALE_KEY));
+    if (v >= 0.8 && v <= 2) return v;
+  } catch {
+    // ignore storage errors
+  }
+  return 1;
+}
+
+function applyContentScale(v: number) {
+  const clamped = Math.max(0.8, Math.min(2, Math.round(v * 10) / 10));
+  document.documentElement.style.setProperty("--content-scale", String(clamped));
+  try {
+    localStorage.setItem(CONTENT_SCALE_KEY, String(clamped));
+  } catch {
+    // ignore storage errors
+  }
+  return clamped;
+}
+
+function ContentTextSize() {
+  const [scale, setScale] = useState(readContentScale);
+  const set = (v: number) => setScale(applyContentScale(v));
+  return (
+    <fieldset className="content-text-size">
+      <legend>Content text size</legend>
+      <p className="muted small">
+        Scales the text of pages, the editor and outlines on this device. Toolbars, tabs and the sidebar stay the same size.
+      </p>
+      <div className="row gap-sm">
+        <button type="button" onClick={() => set(scale - 0.1)} disabled={scale <= 0.8} aria-label="Smaller content text">
+          A−
+        </button>
+        <input
+          type="range"
+          min={80}
+          max={200}
+          step={10}
+          value={Math.round(scale * 100)}
+          onChange={(e) => set(Number(e.target.value) / 100)}
+          aria-label="Content text size"
+        />
+        <button type="button" onClick={() => set(scale + 0.1)} disabled={scale >= 2} aria-label="Larger content text">
+          A+
+        </button>
+        <span className="content-text-size-value">{Math.round(scale * 100)}%</span>
+        <button type="button" className="small" onClick={() => set(1)} disabled={scale === 1}>
+          Reset
+        </button>
+      </div>
+    </fieldset>
+  );
+}
+
 function General(p: Props) {
   const [name, setName] = useState(p.vault.name);
   const [minutes, setMinutes] = useState(p.ui.auto_lock_minutes);
@@ -139,6 +196,7 @@ function General(p: Props) {
           <button onClick={() => void run(async () => p.onVault(await backend.renameVault(name)), "Vault renamed.")}>Rename</button>
         </span>
       </label>
+      <ContentTextSize />
       <fieldset className="lock-mode">
         <legend>Vault lock</legend>
         <label className="check">

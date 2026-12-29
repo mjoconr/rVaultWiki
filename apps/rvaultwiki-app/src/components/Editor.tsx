@@ -1434,6 +1434,44 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
   };
 
+  // iOS can move the text area's scroll position on its own (rotation, the
+  // keyboard opening, revealing the caret) without always firing a scroll event
+  // the backdrop hears. Re-sync the backdrop, re-measure the scrollbar gutter and
+  // drop cached glyph positions whenever the viewport changes, then keep the
+  // caret line in view.
+  useEffect(() => {
+    let frame = 0;
+    const realign = () => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(() => {
+        const el = ta.current;
+        if (!el) return;
+        syncScroll();
+        syncGutter();
+        if (document.activeElement === el) {
+          ensureCaretVisible(el, el.selectionDirection === "backward" ? el.selectionStart : el.selectionEnd);
+          syncScroll();
+        }
+      });
+    };
+    const later = () => {
+      realign();
+      window.setTimeout(realign, 300);
+    };
+    window.addEventListener("resize", later);
+    window.addEventListener("orientationchange", later);
+    window.addEventListener("rvw-keyboard", later);
+    window.visualViewport?.addEventListener("resize", later);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", later);
+      window.removeEventListener("orientationchange", later);
+      window.removeEventListener("rvw-keyboard", later);
+      window.visualViewport?.removeEventListener("resize", later);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncGutter]);
+
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) {
       cancelCorrection();

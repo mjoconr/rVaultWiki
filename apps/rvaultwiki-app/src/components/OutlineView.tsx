@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { backend, errorText } from "../api";
 import type {
   OutlineNode,
@@ -10,6 +10,7 @@ import type {
 import { OutlineTimeline } from "./OutlineTimeline";
 import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
+import { ContextMenu, type MenuItem } from "./ContextMenu";
 
 interface Props {
   vaultId?: string;
@@ -25,6 +26,39 @@ interface Props {
 }
 
 const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
+
+/** Small status symbols. Each status has its own shape, so colour is never the only cue. */
+const STATUS_MARKS: Record<OutlineStatus, string> = {
+  open: "○",
+  done: "✓",
+  blocked: "!",
+  decided: "◆",
+  info: "•",
+};
+
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_MOVE_PX = 10;
+
+function countDescendants(tn: OutlineTreeNode): number {
+  return tn.children.reduce((n, c) => n + 1 + countDescendants(c), 0);
+}
+
+function countStatus(tn: OutlineTreeNode, status: OutlineStatus): number {
+  return tn.children.reduce(
+    (n, c) => n + (c.node.status === status ? 1 : 0) + countStatus(c, status),
+    0
+  );
+}
+
+/** A done item stays visible while it still has an unfinished item below it. */
+function hasUnfinishedDescendant(tn: OutlineTreeNode): boolean {
+  return tn.children.some((c) => c.node.status !== "done" || hasUnfinishedDescendant(c));
+}
+
+function subtreeMatches(tn: OutlineTreeNode, q: string): boolean {
+  if (tn.node.text.toLowerCase().includes(q)) return true;
+  return tn.children.some((c) => subtreeMatches(c, q));
+}
 
 function formatRelative(ms: number): string {
   const diff = Math.max(0, Date.now() - ms);
@@ -161,7 +195,21 @@ export function OutlineView(p: Props) {
   const [zoomNodeId, setZoomNodeId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
-  const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
+  const [itemMenu, setItemMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [toolbarMenu, setToolbarMenu] = useState<{ x: number; y: number } | null>(null);
+  const [detailsId, setDetailsId] = useState<string | null>(null);
+  const [filterText, setFilterText] = useState("");
+  const [hideDone, setHideDone] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const [keyboardInset, setKeyboardInset] = useState(0);
+  const longPressRef = useRef<{
+    timer: number;
+    x: number;
+    y: number;
+    fired: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
   const [newItemText, setNewItemText] = useState("");
 
   // Drawers / modals
@@ -177,7 +225,7 @@ export function OutlineView(p: Props) {
     busy: boolean;
   } | null>(null);
 
-  const editInputRef = useRef<HTMLInputElement | null>(null);
+  const editInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const load = useCallback(async () => {
     setErr(null);
@@ -199,9 +247,28 @@ export function OutlineView(p: Props) {
     setLoading(true);
     setZoomNodeId(null);
     setEditingId(null);
-    setMenuNodeId(null);
+    setItemMenu(null);
+    setToolbarMenu(null);
+    setDetailsId(null);
     load();
   }, [load, p.refreshTick]);
+
+  // Keep the phone editing bar just above the on-screen keyboard.
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!p.phone || !vv) return;
+    const update = () => {
+      const inset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+      setKeyboardInset(inset > 40 ? Math.round(inset) : 0);
+    };
+    update();
+    vv.addEventListener("resize", update);
+    vv.addEventListener("scroll", update);
+    return () => {
+      vv.removeEventListener("resize", update);
+      vv.removeEventListener("scroll", update);
+    };
+  }, [p.phone]);
 
   const persistCollapsed = (next: Record<string, boolean>) => {
     setCollapsed(next);
@@ -259,8 +326,18 @@ export function OutlineView(p: Props) {
     persistCollapsed(next);
   };
 
+  const autosizeEdit = (el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = el.scrollHeight + "px";
+  };
+
+  useLayoutEffect(() => {
+    if (editingId) autosizeEdit(editInputRef.current);
+  }, [editingId, editText]);
+
   const startEdit = (node: OutlineNode) => {
-    setMenuNodeId(null);
+    setItemMenu(null);
     setEditingId(node.id);
     setEditText(node.text);
     setTimeout(() => editInputRef.current?.focus(), 0);
@@ -430,7 +507,7 @@ export function OutlineView(p: Props) {
   };
 
   const handleDelete = async (node: OutlineNode) => {
-    setMenuNodeId(null);
+    setItemMenu(null);
     try {
       await backend.deleteOutlineNode(node.id, p.vaultId);
       if (zoomNodeId === node.id) setZoomNodeId(null);
@@ -443,7 +520,7 @@ export function OutlineView(p: Props) {
   };
 
   const handleArchive = async (node: OutlineNode) => {
-    setMenuNodeId(null);
+    setItemMenu(null);
     try {
       const res = await backend.archiveOutlineBranch({
         nodeId: node.id,
@@ -504,53 +581,145 @@ export function OutlineView(p: Props) {
     }
   };
 
+  const query = filterText.trim().toLowerCase();
+  const outlineRootId = rootTreeNode?.node.id ?? null;
+
+  const isHidden = (tn: OutlineTreeNode): boolean => {
+    if (hideDone && tn.node.status === "done" && !hasUnfinishedDescendant(tn)) return true;
+    if (query && !subtreeMatches(tn, query)) return true;
+    return false;
+  };
+
+  const isSectionHeading = (tn: OutlineTreeNode): boolean =>
+    flat.parentOf.get(tn.node.id) === outlineRootId &&
+    tn.children.length > 0 &&
+    tn.node.status === "info";
+
+  const cancelLongPress = () => {
+    const lp = longPressRef.current;
+    if (lp) window.clearTimeout(lp.timer);
+    longPressRef.current = null;
+  };
+
+  const openItemMenu = (id: string, x: number, y: number) => {
+    setToolbarMenu(null);
+    setItemMenu({ id, x, y });
+  };
+
   const renderBranch = (tn: OutlineTreeNode, depth: number) => {
     const { node, children } = tn;
-    const isCollapsed = !!collapsed[node.id];
+    if (isHidden(tn)) return null;
+    const section = isSectionHeading(tn);
+    // While searching, open every branch so matches inside folded branches show.
+    const isCollapsed = !!collapsed[node.id] && query === "";
     const isEditing = editingId === node.id;
     const indentPx = Math.min(depth, p.phone ? 5 : 8) * (p.phone ? 12 : 20);
     const words = isEditing ? wordCount(editText) : 0;
     const concisionWarn = isEditing && (words > 25 || hasMultiSentence(editText));
-    const menuOpen = menuNodeId === node.id;
+    const menuOpen = itemMenu?.id === node.id;
+    const metaTitle = `${node.modified_by} · ${formatRelative(node.modified_at)} (${formatExactLocal(node.modified_at)})`;
+    const visibleChildren = children.filter((c) => !isHidden(c));
+
+    let sectionCount = "";
+    if (section) {
+      const blocked = countStatus(tn, "blocked");
+      sectionCount =
+        blocked > 0
+          ? `${countStatus(tn, "open")} open · ${blocked} blocked`
+          : String(countDescendants(tn));
+    }
+
+    const rowClasses = [
+      "outline-row",
+      isEditing ? "editing" : "",
+      section ? "outline-section" : "",
+      menuOpen ? "menu-open" : "",
+      !section && node.status === "done" ? "is-done" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
 
     return (
       <div key={node.id} className="outline-branch">
         <div
-          className={`outline-row ${isEditing ? "editing" : ""}`}
+          className={rowClasses}
           style={{ paddingLeft: `${indentPx}px` }}
+          title={section ? undefined : metaTitle}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            openItemMenu(node.id, e.clientX, e.clientY);
+          }}
+          onPointerDown={(e) => {
+            if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
+            if ((e.target as HTMLElement).closest("input, .sealed-chip")) return;
+            cancelLongPress();
+            const x = e.clientX;
+            const y = e.clientY;
+            const timer = window.setTimeout(() => {
+              if (longPressRef.current) longPressRef.current.fired = true;
+              suppressClickRef.current = true;
+              openItemMenu(node.id, x, y);
+            }, LONG_PRESS_MS);
+            longPressRef.current = { timer, x, y, fired: false };
+          }}
+          onPointerMove={(e) => {
+            const lp = longPressRef.current;
+            if (!lp || lp.fired) return;
+            if (Math.abs(e.clientX - lp.x) > LONG_PRESS_MOVE_PX || Math.abs(e.clientY - lp.y) > LONG_PRESS_MOVE_PX) {
+              cancelLongPress();
+            }
+          }}
+          onPointerUp={cancelLongPress}
+          onPointerCancel={cancelLongPress}
+          onClickCapture={(e) => {
+            if (suppressClickRef.current) {
+              suppressClickRef.current = false;
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
         >
           <button
             type="button"
             className={`outline-caret ${children.length === 0 ? "leaf" : ""}`}
             onClick={() => children.length > 0 && toggleCollapse(node.id)}
             aria-label={isCollapsed ? "Expand" : "Collapse"}
+            aria-expanded={children.length > 0 ? !isCollapsed : undefined}
+            tabIndex={children.length === 0 ? -1 : 0}
           >
-            {children.length > 0 ? (isCollapsed ? "▸" : "▾") : "•"}
+            {children.length > 0 ? (isCollapsed ? "▸" : "▾") : ""}
           </button>
 
-          <button
-            type="button"
-            className={`status-pill status-${node.status}`}
-            onClick={() => cycleStatus(node)}
-            title="Click to cycle status"
-          >
-            {node.status}
-          </button>
+          {!section && (
+            <button
+              type="button"
+              className={`status-mark status-${node.status}`}
+              onClick={() => cycleStatus(node)}
+              title={`Status: ${node.status}. Click to change.`}
+              aria-label={`Status: ${node.status}`}
+            >
+              <span aria-hidden="true">{STATUS_MARKS[node.status]}</span>
+            </button>
+          )}
 
           <div className="outline-row-main">
             {isEditing ? (
               <div className="outline-edit-wrap">
-                <input
+                <textarea
                   ref={editInputRef}
-                  type="text"
+                  rows={1}
                   className="outline-edit-input"
                   value={editText}
-                  onChange={(e) => setEditText(e.target.value)}
+                  onChange={(e) => {
+                    setEditText(e.target.value);
+                    autosizeEdit(e.currentTarget);
+                  }}
                   onBlur={() => commitEdit(node, false)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
+                      // Items are single bullets, so Enter saves. Shift+Enter does the same.
                       e.preventDefault();
-                      commitEdit(node, true);
+                      commitEdit(node, !e.shiftKey);
                     } else if (e.key === "Escape") {
                       e.preventDefault();
                       setEditingId(null);
@@ -562,10 +731,21 @@ export function OutlineView(p: Props) {
                     }
                   }}
                 />
-                <span className={`tiny ${concisionWarn ? "warn-text" : "muted"}`}>
-                  {words}w{concisionWarn ? " · keep bullets concise (≤25w, 1 sentence)" : ""}
-                </span>
+                {concisionWarn && (
+                  <div className="outline-concision-hint">
+                    {words}w · keep bullets concise (≤25w, 1 sentence)
+                  </div>
+                )}
               </div>
+            ) : section ? (
+              <button
+                type="button"
+                className="outline-section-title"
+                onClick={() => toggleCollapse(node.id)}
+                aria-expanded={!isCollapsed}
+              >
+                <span className="outline-node-text">{node.text}</span>
+              </button>
             ) : (
               <NodeTextDisplay
                 text={node.text}
@@ -575,33 +755,39 @@ export function OutlineView(p: Props) {
                 }
               />
             )}
-
-            <div className="outline-meta tiny muted">
-              <span>{node.modified_by}</span>
-              <span title={formatExactLocal(node.modified_at)}>
-                · {formatRelative(node.modified_at)}
-              </span>
-              {node.links.map((lnk, i) => (
+            {!section && !isEditing && node.status === "blocked" && (
+              <span className="status-word status-word-blocked">Blocked</span>
+            )}
+            {!section && !isEditing &&
+              node.links.map((lnk, i) => (
                 <button
                   key={i}
                   type="button"
-                  className="link-btn tiny"
+                  className="outline-link-mark"
                   onClick={() => backend.openUrl(lnk.url)}
+                  title={lnk.label || lnk.url}
+                  aria-label={`Open link ${lnk.label || lnk.url}`}
                 >
-                  ↗ {lnk.label || lnk.url}
+                  ↗
                 </button>
               ))}
-            </div>
           </div>
 
+          {section && (
+            <span className={`outline-section-count ${countStatus(tn, "blocked") > 0 ? "has-blocked" : ""}`}>
+              {sectionCount}
+            </span>
+          )}
+
           <div className="outline-row-actions">
-            {!p.phone && (
+            {!p.phone && !section && (
               <>
                 <button
                   type="button"
                   className="icon-btn tiny"
                   onClick={() => handleMoveVertical(node, -1)}
                   title="Move up"
+                  tabIndex={-1}
                 >
                   ↑
                 </button>
@@ -610,6 +796,7 @@ export function OutlineView(p: Props) {
                   className="icon-btn tiny"
                   onClick={() => handleMoveVertical(node, 1)}
                   title="Move down"
+                  tabIndex={-1}
                 >
                   ↓
                 </button>
@@ -618,6 +805,7 @@ export function OutlineView(p: Props) {
                   className="icon-btn tiny"
                   onClick={() => handleAddChild(node.id)}
                   title="Add child"
+                  tabIndex={-1}
                 >
                   ＋
                 </button>
@@ -625,84 +813,93 @@ export function OutlineView(p: Props) {
             )}
             <button
               type="button"
-              className="icon-btn tiny"
-              onClick={() => setMenuNodeId(menuOpen ? null : node.id)}
+              className="icon-btn tiny outline-more-btn"
+              onClick={(e) => {
+                if (menuOpen) {
+                  setItemMenu(null);
+                  return;
+                }
+                const r = e.currentTarget.getBoundingClientRect();
+                openItemMenu(node.id, r.right, r.bottom);
+              }}
               title="Item actions"
               aria-label="Item actions"
+              aria-haspopup="menu"
             >
               ⋯
             </button>
           </div>
         </div>
 
-        {menuOpen && (
-          <div className="outline-node-menu" style={{ marginLeft: `${indentPx + 24}px` }}>
-            <button type="button" className="small" onClick={() => handleAddChild(node.id)}>
-              + Child
-            </button>
-            <button type="button" className="small" onClick={() => handleAddSibling(node)}>
-              + Sibling
-            </button>
-            <button type="button" className="small" onClick={() => handleIndent(node)}>
-              Indent →
-            </button>
-            <button type="button" className="small" onClick={() => handleOutdent(node)}>
-              ← Outdent
-            </button>
-            <button type="button" className="small" onClick={() => handleMoveVertical(node, -1)}>
-              Move ↑
-            </button>
-            <button type="button" className="small" onClick={() => handleMoveVertical(node, 1)}>
-              Move ↓
-            </button>
-            <button
-              type="button"
-              className="small"
-              onClick={() => {
-                setZoomNodeId(node.id);
-                setMenuNodeId(null);
-              }}
-            >
-              Zoom
-            </button>
-            <button
-              type="button"
-              className="small"
-              onClick={() => {
-                setDrawer({ kind: "timeline", nodeId: node.id });
-                setMenuNodeId(null);
-              }}
-            >
-              History
-            </button>
-            <button type="button" className="small" onClick={() => handleArchive(node)}>
-              Archive
-            </button>
-            <button type="button" className="small danger" onClick={() => handleDelete(node)}>
-              Delete
-            </button>
-            <select
-              className="small"
-              value={node.status}
-              onChange={(e) => {
-                handleStatus(node, e.target.value as OutlineStatus);
-                setMenuNodeId(null);
-              }}
-              aria-label="Set status"
-            >
-              {STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  Status: {s}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-
-        {!isCollapsed && children.map((child) => renderBranch(child, depth + 1))}
+        {!isCollapsed && visibleChildren.map((child) => renderBranch(child, depth + 1))}
       </div>
     );
   };
+
+  const menuNode = itemMenu ? flat.byId.get(itemMenu.id) ?? null : null;
+  const itemMenuItems: MenuItem[] = menuNode
+    ? [
+        { label: "Edit", onClick: () => startEdit(menuNode.node) },
+        { label: "Details", onClick: () => setDetailsId(menuNode.node.id) },
+        { label: "Add child", onClick: () => handleAddChild(menuNode.node.id), separator: true },
+        { label: "Add sibling", onClick: () => handleAddSibling(menuNode.node) },
+        { label: "Indent", onClick: () => handleIndent(menuNode.node), separator: true },
+        { label: "Outdent", onClick: () => handleOutdent(menuNode.node) },
+        { label: "Move up", onClick: () => handleMoveVertical(menuNode.node, -1) },
+        { label: "Move down", onClick: () => handleMoveVertical(menuNode.node, 1) },
+        {
+          label: "Zoom in",
+          separator: true,
+          onClick: () => setZoomNodeId(menuNode.node.id),
+        },
+        { label: "History", onClick: () => setDrawer({ kind: "timeline", nodeId: menuNode.node.id }) },
+        ...STATUSES.filter((s) => s !== menuNode.node.status).map((s, i) => ({
+          label: `Mark ${s}`,
+          separator: i === 0,
+          onClick: () => handleStatus(menuNode.node, s),
+        })),
+        { label: "Archive branch", separator: true, onClick: () => handleArchive(menuNode.node) },
+        { label: "Delete", onClick: () => handleDelete(menuNode.node) },
+      ]
+    : [];
+
+  const toolbarMenuItems: MenuItem[] = [
+    {
+      label: findOpen ? "Close find" : "Find…",
+      onClick: () => {
+        if (findOpen) {
+          setFilterText("");
+          setFindOpen(false);
+        } else {
+          setFindOpen(true);
+          setTimeout(() => findInputRef.current?.focus(), 0);
+        }
+      },
+    },
+    { label: hideDone ? "Show done items" : "Hide done items", onClick: () => setHideDone(!hideDone) },
+    { label: "Expand all", separator: true, onClick: expandAll },
+    { label: "Collapse all", onClick: collapseAll },
+    {
+      label: "Timeline",
+      onClick: () => setDrawer(drawer?.kind === "timeline" ? null : { kind: "timeline" }),
+    },
+    ...(activeRoot
+      ? [{ label: "Archive outline", separator: true, onClick: () => handleArchive(activeRoot.node) }]
+      : []),
+    ...(p.isOwner
+      ? [
+          {
+            label: "Prune history…",
+            onClick: () =>
+              setPruneModal({ keepPerNode: 20, beforeDays: 90, preview: null, busy: false }),
+          },
+        ]
+      : []),
+  ];
+
+  const detailsNode = detailsId ? flat.byId.get(detailsId)?.node ?? null : null;
+  const editingNode = editingId ? flat.byId.get(editingId)?.node ?? null : null;
+  const keepFocus = (e: React.SyntheticEvent) => e.preventDefault();
 
   if (loading && !tree) {
     return <div className="outline-view muted">Loading outline…</div>;
@@ -710,7 +907,7 @@ export function OutlineView(p: Props) {
 
   return (
     <div className="outline-shell">
-      <div className="outline-main safe-area safe-area-content">
+      <div className={`outline-main safe-area safe-area-content${p.phone && editingNode ? " editing-active" : ""}`}>
         <div className="outline-toolbar">
           <div className="outline-title-group">
             {p.mountName && <span className="shared-badge">Shared · {p.mountName}</span>}
@@ -725,56 +922,53 @@ export function OutlineView(p: Props) {
             )}
           </div>
           <div className="outline-toolbar-actions">
-            <button type="button" className="small" onClick={expandAll}>
-              Expand
-            </button>
-            <button type="button" className="small" onClick={collapseAll}>
-              Collapse
-            </button>
+            {findOpen && (
+              <input
+                ref={findInputRef}
+                type="search"
+                className="outline-filter"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setFilterText("");
+                    setFindOpen(false);
+                  }
+                }}
+                placeholder="Find"
+                aria-label="Find in this outline"
+              />
+            )}
             <button
               type="button"
-              className={`small ${drawer?.kind === "timeline" ? "primary" : ""}`}
-              onClick={() =>
-                setDrawer(drawer?.kind === "timeline" ? null : { kind: "timeline" })
-              }
-            >
-              Timeline
-            </button>
-            <button
-              type="button"
-              className={`small ${drawer?.kind === "secrets" ? "primary" : ""}`}
+              className={`outline-icon-btn outline-secrets-btn ${drawer?.kind === "secrets" ? "active" : ""}`}
               onClick={() =>
                 setDrawer(drawer?.kind === "secrets" ? null : { kind: "secrets" })
               }
+              aria-label={pendingSecretsCount > 0 ? `Secrets (${pendingSecretsCount} waiting)` : "Secrets"}
+              title="Secrets"
             >
-              🔒 Secrets{pendingSecretsCount > 0 ? ` (${pendingSecretsCount})` : ""}
+              <span aria-hidden="true">🔒</span>
+              {pendingSecretsCount > 0 && <span className="outline-secrets-count">{pendingSecretsCount}</span>}
             </button>
-            {activeRoot && (
-              <button
-                type="button"
-                className="small"
-                onClick={() => handleArchive(activeRoot.node)}
-                title="Archive current branch to a Markdown page"
-              >
-                Archive
-              </button>
-            )}
-            {p.isOwner && (
-              <button
-                type="button"
-                className="small"
-                onClick={() =>
-                  setPruneModal({
-                    keepPerNode: 20,
-                    beforeDays: 90,
-                    preview: null,
-                    busy: false,
-                  })
+            <button
+              type="button"
+              className={`outline-icon-btn outline-overflow-btn ${toolbarMenu || drawer?.kind === "timeline" || hideDone || filterText ? "active" : ""}`}
+              aria-label="More outline actions"
+              aria-haspopup="menu"
+              title="Find, hide done, expand, collapse, timeline, archive and prune history"
+              onClick={(e) => {
+                if (toolbarMenu) {
+                  setToolbarMenu(null);
+                  return;
                 }
-              >
-                Prune History
-              </button>
-            )}
+                setItemMenu(null);
+                const r = e.currentTarget.getBoundingClientRect();
+                setToolbarMenu({ x: r.right, y: r.bottom });
+              }}
+            >
+              ⋯
+            </button>
           </div>
         </div>
 
@@ -806,6 +1000,12 @@ export function OutlineView(p: Props) {
                 </div>
               )}
               {activeRoot.children.map((child) => renderBranch(child, 0))}
+              {activeRoot.children.length > 0 &&
+                activeRoot.children.every((child) => isHidden(child)) && (
+                  <div className="muted small outline-empty">
+                    {filterText.trim() ? "No items match this search." : "All items are done and hidden."}
+                  </div>
+                )}
             </>
           ) : (
             <div className="muted small">Outline not found.</div>
@@ -826,6 +1026,130 @@ export function OutlineView(p: Props) {
           </form>
         )}
       </div>
+
+      {itemMenu && menuNode && (
+        <ContextMenu
+          x={itemMenu.x}
+          y={itemMenu.y}
+          items={itemMenuItems}
+          onClose={() => setItemMenu(null)}
+        />
+      )}
+
+      {toolbarMenu && (
+        <ContextMenu
+          x={toolbarMenu.x}
+          y={toolbarMenu.y}
+          items={toolbarMenuItems}
+          onClose={() => setToolbarMenu(null)}
+        />
+      )}
+
+      {detailsNode && (
+        <aside
+          className={`outline-drawer outline-details ${p.phone ? "outline-sheet safe-area" : ""}`}
+          aria-label="Item details"
+        >
+          <div className="drawer-head">
+            <h3>Details</h3>
+            <button type="button" className="icon-btn" onClick={() => setDetailsId(null)} aria-label="Close details">
+              ✕
+            </button>
+          </div>
+          <div className="outline-details-text">{detailsNode.text}</div>
+          <dl className="outline-details-list">
+            <dt>Status</dt>
+            <dd>
+              <span className={`status-mark status-${detailsNode.status}`} aria-hidden="true">
+                {STATUS_MARKS[detailsNode.status]}
+              </span>{" "}
+              {detailsNode.status}
+            </dd>
+            <dt>Last changed by</dt>
+            <dd>{detailsNode.modified_by}</dd>
+            <dt>Last changed</dt>
+            <dd>
+              {formatExactLocal(detailsNode.modified_at)}
+              <span className="muted"> · {formatRelative(detailsNode.modified_at)}</span>
+            </dd>
+            <dt>Created</dt>
+            <dd>{formatExactLocal(detailsNode.created_at)}</dd>
+            {detailsNode.links.length > 0 && (
+              <>
+                <dt>Links</dt>
+                <dd className="outline-details-links">
+                  {detailsNode.links.map((lnk, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      className="link-btn small"
+                      onClick={() => backend.openUrl(lnk.url)}
+                    >
+                      ↗ {lnk.label || lnk.url}
+                    </button>
+                  ))}
+                </dd>
+              </>
+            )}
+          </dl>
+          <div className="row gap-sm">
+            <button
+              type="button"
+              className="small"
+              onClick={() => {
+                startEdit(detailsNode);
+                setDetailsId(null);
+              }}
+            >
+              Edit
+            </button>
+            <button
+              type="button"
+              className="small"
+              onClick={() => {
+                setDrawer({ kind: "timeline", nodeId: detailsNode.id });
+                setDetailsId(null);
+              }}
+            >
+              History
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {p.phone && editingNode && (
+        <div
+          className="outline-edit-bar safe-area"
+          role="toolbar"
+          aria-label="Editing tools"
+          style={{ bottom: `${keyboardInset}px` }}
+        >
+          <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleOutdent(editingNode)} aria-label="Outdent">⇤</button>
+          <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleIndent(editingNode)} aria-label="Indent">⇥</button>
+          <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleMoveVertical(editingNode, -1)} aria-label="Move up">↑</button>
+          <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleMoveVertical(editingNode, 1)} aria-label="Move down">↓</button>
+          <button
+            type="button"
+            onPointerDown={keepFocus}
+            onMouseDown={keepFocus}
+            onClick={() => {
+              const n = editingNode;
+              commitEdit(n, false).then(() => setDetailsId(n.id));
+            }}
+          >
+            Details
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onPointerDown={keepFocus}
+            onMouseDown={keepFocus}
+            onClick={() => commitEdit(editingNode, false)}
+          >
+            Done
+          </button>
+        </div>
+      )}
 
       {drawer?.kind === "timeline" && (
         <OutlineTimeline
@@ -852,6 +1176,7 @@ export function OutlineView(p: Props) {
           nodeId={drawer.nodeId}
           highlightSecretId={drawer.secretId}
           phone={p.phone}
+          isOwner={p.isOwner}
           onClose={() => setDrawer(null)}
           onChanged={() => {
             load();
