@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rvaultwiki-core",
     "crates/rvaultwiki-import",
+    "crates/rvaultwiki-cli",
     "apps/rvaultwiki-app/src-tauri",
 ]
 # `cargo build` / `cargo test` at the root only touch the pure-Rust crates
@@ -10,10 +11,11 @@ members = [
 default-members = [
     "crates/rvaultwiki-core",
     "crates/rvaultwiki-import",
+    "crates/rvaultwiki-cli",
 ]
 
 [workspace.package]
-version = "1.0.12"
+version = "1.0.13"
 edition = "2021"
 license = "MIT"
 rust-version = "1.89"
@@ -35,6 +37,8 @@ rand = "0.8"
 base64 = "0.22"
 regex = "1"
 sha2 = "0.10"
+hkdf = "0.12"
+x25519-dalek = { version = "3.0", features = ["static_secrets", "zeroize"] }
 url = "2"
 plist = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

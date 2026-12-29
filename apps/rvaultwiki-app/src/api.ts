@@ -34,6 +34,21 @@ import type {
   Uuid,
   VaultFile,
   VaultInfo,
+  MountedVaultView,
+  MountSharedVaultRequest,
+  OutlineArchiveResult,
+  OutlineLink,
+  OutlineMutationOutcome,
+  OutlinePruneReport,
+  OutlineSearchHit,
+  OutlineStatus,
+  OutlineSummary,
+  OutlineTree,
+  TimelinePageView,
+  SealedKeyStatus,
+  SealedSecretItem,
+  UnsealedSecretView,
+  MoveSealedSecretResult,
 } from "./types";
 
 /** Turn a rejected `invoke` into a readable message. */
@@ -91,17 +106,20 @@ export const backend = {
   exportVaultBackup: (destPath: string) => invoke<void>("export_vault_backup", { destPath }),
 
   // pages
-  listPages: () => invoke<PageRef[]>("list_pages"),
-  recentPages: (limit?: number) => invoke<PageRef[]>("recent_pages", { limit }),
-  getPage: (id: Uuid) => invoke<PageBundle>("get_page", { id }),
-  openPageByName: async (name: string, create: boolean) => {
-    const id = await invoke<Uuid | null>("open_page_by_name", { name, create });
+  listPages: (vaultId?: string) => invoke<PageRef[]>("list_pages", { vaultId: vaultId ?? null }),
+  recentPages: (limit?: number, vaultId?: string) => invoke<PageRef[]>("recent_pages", { limit, vaultId: vaultId ?? null }),
+  getPage: (id: Uuid, vaultId?: string) => invoke<PageBundle>("get_page", { id, vaultId: vaultId ?? null }),
+  openPageByName: async (name: string, create: boolean, vaultId?: string) => {
+    const id = await invoke<Uuid | null>("open_page_by_name", { name, create, vaultId: vaultId ?? null });
     if (create && id) mutationListeners.forEach((cb) => cb()); // may have created the page
     return id;
   },
-  createPage: (name: string, bodyMd?: string) => mutates(invoke<Page>("create_page", { name, bodyMd })),
-  savePage: (update: PageUpdate) => mutates(invoke<PageBundle>("save_page", { update })),
-  deletePage: (id: Uuid) => mutates(invoke<VaultInfo>("delete_page", { id })),
+  createPage: (name: string, bodyMd?: string, vaultId?: string) =>
+    mutates(invoke<Page>("create_page", { name, bodyMd, vaultId: vaultId ?? null })),
+  savePage: (update: PageUpdate, vaultId?: string) =>
+    mutates(invoke<PageBundle>("save_page", { update, vaultId: vaultId ?? null })),
+  deletePage: (id: Uuid, vaultId?: string) =>
+    mutates(invoke<VaultInfo>("delete_page", { id, vaultId: vaultId ?? null })),
   setDefaultPage: (id: Uuid) => mutates(invoke<VaultInfo>("set_default_page", { id })),
   findLinks: (text: string, pageId: Uuid | null) => invoke<LinkSpan[]>("find_links", { text, pageId }),
   detectSecretsInText: (text: string, pageId: Uuid | null) =>
@@ -171,7 +189,7 @@ export const backend = {
   getSyncConfig: () => invoke<SyncConfigView | null>("get_sync_config"),
   setSyncConfig: (serverUrl: string, token: string) => invoke<void>("set_sync_config", { serverUrl, token }),
   clearSyncConfig: () => invoke<void>("clear_sync_config"),
-  syncNow: () => invoke<SyncReport>("sync_now"),
+  syncNow: (vaultId?: string) => invoke<SyncReport>("sync_now", { vaultId: vaultId ?? null }),
   joinVault: (serverUrl: string, token: string, vaultId: string, password: string, name: string) =>
     invoke<VaultInfo>("join_vault", { serverUrl, token, vaultId, password, name }),
 
@@ -214,9 +232,221 @@ export const backend = {
     await scanner.cancel();
   },
 
+  // mounted shared vaults
+  listMountedVaults: () => invoke<MountedVaultView[]>("list_mounted_vaults"),
+  mountSharedVault: (req: MountSharedVaultRequest) =>
+    mutates(invoke<MountedVaultView>("mount_shared_vault", { req })),
+  unmountSharedVault: (mountId: string) =>
+    mutates(invoke<void>("unmount_shared_vault", { mountId })),
+
+  // outlines
+  listOutlines: (vaultId?: string) =>
+    invoke<OutlineSummary[]>("list_outlines", { vaultId: vaultId ?? null }),
+  getOutlineTree: (outlineId?: string, vaultId?: string, includeDeleted = false) =>
+    invoke<OutlineTree>("get_outline_tree", {
+      vaultId: vaultId ?? null,
+      outlineId: outlineId ?? null,
+      includeDeleted,
+    }),
+  addOutlineNode: (params: {
+    vaultId?: string;
+    parentId?: string | null;
+    text: string;
+    status?: OutlineStatus;
+    author?: string;
+    links?: OutlineLink[];
+    beforeId?: string | null;
+    afterId?: string | null;
+  }) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("add_outline_node", {
+        vaultId: params.vaultId ?? null,
+        parentId: params.parentId ?? null,
+        text: params.text,
+        status: params.status ?? "open",
+        author: params.author ?? "Owner",
+        links: params.links ?? [],
+        beforeId: params.beforeId ?? null,
+        afterId: params.afterId ?? null,
+      })
+    ),
+  editOutlineNode: (params: {
+    vaultId?: string;
+    id: string;
+    text: string;
+    author?: string;
+    expectRev?: string | null;
+  }) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("edit_outline_node", {
+        vaultId: params.vaultId ?? null,
+        id: params.id,
+        text: params.text,
+        author: params.author ?? "Owner",
+        expectRev: params.expectRev ?? null,
+      })
+    ),
+  setOutlineStatus: (params: {
+    vaultId?: string;
+    id: string;
+    status: OutlineStatus;
+    author?: string;
+    expectRev?: string | null;
+  }) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("set_outline_status", {
+        vaultId: params.vaultId ?? null,
+        id: params.id,
+        status: params.status,
+        author: params.author ?? "Owner",
+        expectRev: params.expectRev ?? null,
+      })
+    ),
+  moveOutlineNode: (params: {
+    vaultId?: string;
+    id: string;
+    newParentId: string;
+    beforeId?: string | null;
+    afterId?: string | null;
+    author?: string;
+    expectRev?: string | null;
+  }) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("move_outline_node", {
+        vaultId: params.vaultId ?? null,
+        id: params.id,
+        newParentId: params.newParentId,
+        beforeId: params.beforeId ?? null,
+        afterId: params.afterId ?? null,
+        author: params.author ?? "Owner",
+        expectRev: params.expectRev ?? null,
+      })
+    ),
+  deleteOutlineNode: (id: string, vaultId?: string, author = "Owner") =>
+    mutates(
+      invoke<OutlineMutationOutcome>("delete_outline_node", {
+        vaultId: vaultId ?? null,
+        id,
+        author,
+      })
+    ),
+  restoreOutlineNode: (params: {
+    id: string;
+    vaultId?: string;
+    restoreText?: string | null;
+    author?: string;
+  }) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("restore_outline_node", {
+        vaultId: params.vaultId ?? null,
+        id: params.id,
+        restoreText: params.restoreText ?? null,
+        author: params.author ?? "Owner",
+      })
+    ),
+  archiveOutlineBranch: (params: {
+    nodeId: string;
+    vaultId?: string;
+    pageName?: string | null;
+    author?: string;
+  }) =>
+    mutates(
+      invoke<OutlineArchiveResult>("archive_outline_branch", {
+        vaultId: params.vaultId ?? null,
+        nodeId: params.nodeId,
+        pageName: params.pageName ?? null,
+        author: params.author ?? "Owner",
+      })
+    ),
+  getOutlineTimeline: (params: {
+    vaultId?: string;
+    outlineId?: string | null;
+    nodeId?: string | null;
+    author?: string | null;
+    sinceMs?: number | null;
+    conflictsOnly?: boolean;
+    limit?: number;
+    offset?: number;
+  }) =>
+    invoke<TimelinePageView>("get_outline_timeline", {
+      vaultId: params.vaultId ?? null,
+      outlineId: params.outlineId ?? null,
+      nodeId: params.nodeId ?? null,
+      author: params.author ?? null,
+      sinceMs: params.sinceMs ?? null,
+      conflictsOnly: params.conflictsOnly ?? false,
+      limit: params.limit ?? 50,
+      offset: params.offset ?? 0,
+    }),
+  pruneOutlineRevisions: (params: {
+    vaultId?: string;
+    beforeMs?: number | null;
+    keepPerNode?: number | null;
+    apply?: boolean;
+  }) =>
+    invoke<OutlinePruneReport>("prune_outline_revisions", {
+      vaultId: params.vaultId ?? null,
+      beforeMs: params.beforeMs ?? null,
+      keepPerNode: params.keepPerNode ?? null,
+      apply: params.apply ?? false,
+    }),
+  searchOutline: (query: string, vaultId?: string, limit = 50) =>
+    invoke<OutlineSearchHit[]>("search_outline", {
+      vaultId: vaultId ?? null,
+      query,
+      limit,
+    }),
+
+  // sealed secrets (write-only drop-box)
+  sealedSecretKeyStatus: () => invoke<SealedKeyStatus>("sealed_secret_key_status"),
+  initSealedSecretKey: (passphrase: string, publishToVaultId?: string) =>
+    mutates(
+      invoke<SealedKeyStatus>("init_sealed_secret_key", {
+        passphrase,
+        publishToVaultId: publishToVaultId ?? null,
+      })
+    ),
+  publishSealedSecretKey: (targetVaultId: string) =>
+    mutates(invoke<SealedKeyStatus>("publish_sealed_secret_key", { targetVaultId })),
+  listSealedSecrets: (vaultId?: string, nodeId?: string) =>
+    invoke<SealedSecretItem[]>("list_sealed_secrets", {
+      vaultId: vaultId ?? null,
+      nodeId: nodeId ?? null,
+    }),
+  revealSealedSecret: (secretId: string, vaultId?: string, passphrase?: string) =>
+    invoke<UnsealedSecretView>("reveal_sealed_secret", {
+      vaultId: vaultId ?? null,
+      secretId,
+      passphrase: passphrase ?? null,
+    }),
+  copySealedSecret: (secretId: string, vaultId?: string, passphrase?: string, clearAfterSecs = 30) =>
+    invoke<void>("copy_sealed_secret", {
+      vaultId: vaultId ?? null,
+      secretId,
+      passphrase: passphrase ?? null,
+      clearAfterSecs,
+    }),
+  moveSealedSecretToPrimary: (params: {
+    secretId: string;
+    vaultId?: string;
+    targetPageName?: string;
+    passphrase?: string;
+    author?: string;
+  }) =>
+    mutates(
+      invoke<MoveSealedSecretResult>("move_sealed_secret_to_primary", {
+        vaultId: params.vaultId ?? null,
+        secretId: params.secretId,
+        targetPageName: params.targetPageName ?? null,
+        passphrase: params.passphrase ?? null,
+        author: params.author ?? "Owner",
+      })
+    ),
+
   // misc
   openUrl: (url: string) => invoke<void>("open_url", { url }),
   platformInfo: () => invoke<PlatformInfo>("platform_info"),
+  updateSidebarMenu: (open: boolean, enabled: boolean) => invoke<void>("update_sidebar_menu", { open, enabled }),
   appVersion: () => invoke<string>("app_version"),
   checkForUpdate: () => invoke<UpdateStatus>("check_for_update"),
   installUpdate: () => invoke<void>("install_update"),

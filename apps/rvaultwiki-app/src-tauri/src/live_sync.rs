@@ -127,7 +127,7 @@ pub fn open_action(e: &EventsError) -> OpenAction {
 pub struct LiveSync {
     task: StdMutex<Option<JoinHandle<()>>>,
     /// Wakes a watcher that is sleeping in backoff or parked after a 401/403.
-    wake: Arc<Notify>,
+    pub(crate) wake: Arc<Notify>,
     /// Number of syncs currently running or queued on the vault lock.
     running: AtomicUsize,
 }
@@ -186,7 +186,7 @@ impl LiveSync {
         self.task.lock().map(|t| t.is_some()).unwrap_or(false)
     }
 
-    fn install(&self, handle: JoinHandle<()>) {
+    pub(crate) fn install(&self, handle: JoinHandle<()>) {
         if let Ok(mut t) = self.task.lock() {
             if let Some(old) = t.replace(handle) {
                 old.abort();

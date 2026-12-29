@@ -8,6 +8,8 @@ documents across without ever writing plaintext to disk.
 
 MIT licensed · Copyright (c) 2026 Michael O'Connor
 
+📖 **Manual and downloads:** <https://mjoconr.github.io/rVaultWiki/>
+
 ## Features
 
 - **Wiki pages in Markdown.** You get a monospace editor with Edit, Split and View modes.

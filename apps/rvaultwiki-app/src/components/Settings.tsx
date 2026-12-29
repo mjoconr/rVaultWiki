@@ -4,6 +4,7 @@ import { backend, errorText } from "../api";
 import { syncIncompleteText, unreadableText } from "../lib/syncText";
 import type { ImportSummary, InviteOutcome, LinkSettings, InspectReport, LockMode, QuickUnlockStatus, SyncConfigView, SyncReport, UiState, UnlinkedSecret, VaultInfo } from "../types";
 import { Modal } from "./Modal";
+import { confirmDialog } from "./PromptDialog";
 import { InspectTable, ImportSummaryText } from "./InspectTable";
 import { deviceAuthName, pickVpdoc } from "./LockScreen";
 import { ConnectVaultDialog, InviteCard, PairDeviceDialog } from "./Pairing";
@@ -13,8 +14,9 @@ import type { Updater } from "./UpdateDialog";
 import { DeleteVaultDialog } from "./DeleteVaultDialog";
 import { EmergencySheet } from "./EmergencySheet";
 import { MEMBER_RESTRICTED_HINT, SharedMembersPanel } from "./SharedVaults";
+import { MountedVaultsSettings } from "./MountedVaultsSettings";
 
-type Tab = "general" | "vaults" | "sync" | "security" | "backup" | "about";
+type Tab = "general" | "vaults" | "mounts" | "sync" | "security" | "backup" | "about";
 
 interface Props {
   updater: Updater;
@@ -34,6 +36,9 @@ interface Props {
   vaultsPane?: ReactNode;
   /** The open vault's local copy was deleted (Danger Zone). */
   onVaultDeleted: (name: string) => void;
+  /** Called after mounting/unmounting a shared vault or publishing sealed keys. */
+  onMountsChanged?: () => void;
+  onToast?: (msg: string) => void;
 }
 
 export function SettingsModal(p: Props) {
@@ -45,6 +50,7 @@ export function SettingsModal(p: Props) {
           [
             ["general", "General"],
             ["vaults", "Vaults"],
+            ["mounts", "Shared Mounts"],
             ["sync", "Sync"],
             ["security", "Security"],
             ["backup", "Backup & Import"],
@@ -61,6 +67,15 @@ export function SettingsModal(p: Props) {
         <div className="settings-pane">
           {p.vaultsPane}
           <DangerZone {...p} />
+        </div>
+      )}
+      {tab === "mounts" && (
+        <div className="settings-pane">
+          <MountedVaultsSettings
+            isMemberVault={p.vault.sync_role === "member"}
+            onMountsChanged={() => p.onMountsChanged?.()}
+            onToast={p.onToast}
+          />
         </div>
       )}
       {tab === "sync" && <Sync {...p} />}
@@ -277,7 +292,12 @@ function Sync(p: Props) {
   };
 
   const disconnect = async () => {
-    if (!window.confirm("Stop syncing this vault on this computer? Nothing is deleted on the server.")) return;
+    if (!(await confirmDialog({
+      title: "Stop syncing",
+      message: "Stop syncing this vault on this computer? Nothing is deleted on the server.",
+      okLabel: "Stop syncing",
+      destructive: true,
+    }))) return;
     try {
       await backend.clearSyncConfig();
       p.onVault({ ...p.vault, has_sync: false });

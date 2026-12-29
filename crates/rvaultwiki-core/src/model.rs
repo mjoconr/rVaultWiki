@@ -13,6 +13,16 @@ pub const META_RECORD_ID: &str = "__meta__";
 pub const DEFAULT_PAGE_NAME: &str = "Index";
 /// Largest attachment accepted (bytes, before encryption).
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Current outline record schema version stored in `VaultMeta::outline_version`.
+pub const OUTLINE_FORMAT_VERSION: u32 = 1;
+/// Record ID prefix for outline nodes (`node_<uuid>`).
+pub const OUTLINE_NODE_PREFIX: &str = "node_";
+/// Record ID prefix for append-only outline revisions (`rev_<uuid>` or `rev_cf_<hex>`).
+pub const OUTLINE_REV_PREFIX: &str = "rev_";
+/// Record ID prefix reserved for write-only sealed secrets (`ssec_<uuid>`).
+pub const SEALED_SECRET_PREFIX: &str = "ssec_";
+/// Record ID prefix reserved for mounted shared vaults (`mount_<uuid>`).
+pub const VAULT_MOUNT_PREFIX: &str = "mount_";
 
 /// Normalised link key for a page name or alias: trimmed, whitespace
 /// collapsed, lowercase. `"  Pop!_OS  Notes "` → `"pop!_os notes"`.
@@ -292,6 +302,17 @@ pub struct AttachmentInfo {
     pub created_at: i64,
 }
 
+/// Public X25519 recipient key published in [`VaultMeta`] for write-only sealed secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct SealedSecretKeyMeta {
+    /// Base64-encoded 32-byte X25519 public key.
+    pub public_key: String,
+    /// Deterministic 64-char lowercase hex SHA-256 fingerprint of the raw public key.
+    pub key_id: String,
+    #[zeroize(skip)]
+    pub version: u32,
+}
+
 /// Synced, vault-wide metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
 pub struct VaultMeta {
@@ -312,6 +333,19 @@ pub struct VaultMeta {
     /// `[[Word]]` links still resolve.
     #[serde(default)]
     pub ignored_autolink_words: Vec<String>,
+    /// Outline schema version. `None` for vaults that have not used outlines yet.
+    /// If greater than [`OUTLINE_FORMAT_VERSION`], outline writes are blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub outline_version: Option<u32>,
+    /// Published X25519 public key for write-only sealed secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_secret_key: Option<SealedSecretKeyMeta>,
+    /// Owner's passphrase-wrapped X25519 private key (stored in the primary
+    /// vault so it syncs encrypted across the owner's devices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub sealed_private_key: Option<crate::sealed::WrappedSealedPrivateKey>,
 }
 
 impl Default for VaultMeta {
@@ -323,6 +357,9 @@ impl Default for VaultMeta {
             device_id: String::new(),
             autolink_camelcase: true,
             ignored_autolink_words: Vec::new(),
+            outline_version: None,
+            sealed_secret_key: None,
+            sealed_private_key: None,
         }
     }
 }
@@ -390,6 +427,296 @@ impl Default for UiState {
     }
 }
 
+/// Status tag for an [`OutlineNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineStatus {
+    #[default]
+    Open,
+    Decided,
+    Done,
+    Blocked,
+    Info,
+}
+
+impl OutlineStatus {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "decided" => Some(Self::Decided),
+            "done" => Some(Self::Done),
+            "blocked" => Some(Self::Blocked),
+            "info" => Some(Self::Info),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Decided => "decided",
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+            Self::Info => "info",
+        }
+    }
+}
+
+impl std::fmt::Display for OutlineStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A labelled external or internal reference attached to an [`OutlineNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct OutlineLink {
+    pub label: String,
+    pub target: String,
+}
+
+/// Operation kind recorded by an append-only [`OutlineRev`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineOp {
+    Create,
+    Edit,
+    Move,
+    Status,
+    Delete,
+    Restore,
+    Archive,
+    Conflict,
+    SecretAdd,
+    SecretRemove,
+}
+
+impl OutlineOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Edit => "edit",
+            Self::Move => "move",
+            Self::Status => "status",
+            Self::Delete => "delete",
+            Self::Restore => "restore",
+            Self::Archive => "archive",
+            Self::Conflict => "conflict",
+            Self::SecretAdd => "secret_add",
+            Self::SecretRemove => "secret_remove",
+        }
+    }
+}
+
+impl std::fmt::Display for OutlineOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One node in an encrypted outline page.
+///
+/// Root outline pages have `outline_id == id` and `parent_id == None`; their
+/// `text` is the outline page title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct OutlineNode {
+    pub id: String,
+    pub outline_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    pub order_key: String,
+    pub text: String,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub status: OutlineStatus,
+    pub author: String,
+    pub modified_by: String,
+    pub created_at: i64,
+    pub modified_at: i64,
+    #[serde(default)]
+    pub deleted: bool,
+    pub head_rev: String,
+    #[serde(default)]
+    pub links: Vec<OutlineLink>,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl OutlineNode {
+    pub fn new_id() -> String {
+        format!("{OUTLINE_NODE_PREFIX}{}", Uuid::new_v4())
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.parent_id.is_none() && self.outline_id == self.id
+    }
+}
+
+/// One append-only revision entry for an [`OutlineNode`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct OutlineRev {
+    pub id: String,
+    pub node_id: String,
+    pub outline_id: String,
+    pub timestamp: i64,
+    pub author: String,
+    #[zeroize(skip)]
+    pub op: OutlineOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub prev_status: Option<OutlineStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[zeroize(skip)]
+    pub new_status: Option<OutlineStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_order_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_order_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_label: Option<String>,
+}
+
+impl OutlineRev {
+    pub fn new_id() -> String {
+        format!("{OUTLINE_REV_PREFIX}{}", Uuid::new_v4())
+    }
+
+    /// Deterministic conflict revision ID derived from the two colliding
+    /// `head_rev` IDs so repeated merges never create duplicate conflict records.
+    pub fn conflict_id(rev_a: &str, rev_b: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let (first, second) = if rev_a <= rev_b {
+            (rev_a, rev_b)
+        } else {
+            (rev_b, rev_a)
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(first.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(second.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("{OUTLINE_REV_PREFIX}cf_{hex}")
+    }
+}
+/// One write-only sealed secret deposited on an outline node (`ssec_<uuid>`).
+///
+/// Its inner `sealed` payload is encrypted to the vault owner's X25519 public
+/// key so agents with access to the coordination vault can deposit credentials
+/// without ever being able to unseal them. Never indexed in full-text search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct SealedSecretRecord {
+    pub id: String,
+    pub outline_id: String,
+    pub node_id: String,
+    pub label: String,
+    pub author: String,
+    pub created_at: i64,
+    pub key_id: String,
+    #[zeroize(skip)]
+    pub version: u32,
+    pub ephemeral_public_key: String,
+    pub nonce: String,
+    pub sealed: String,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl SealedSecretRecord {
+    pub fn new_id() -> String {
+        format!("{SEALED_SECRET_PREFIX}{}", Uuid::new_v4())
+    }
+}
+
+/// Non-secret metadata for a [`SealedSecretRecord`] (returned by list calls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedSecretSummary {
+    pub id: String,
+    pub outline_id: String,
+    pub node_id: String,
+    pub label: String,
+    pub author: String,
+    pub created_at: i64,
+    pub key_id: String,
+}
+
+/// Result of depositing a write-only sealed secret onto an outline node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedDepositResult {
+    pub secret_id: String,
+    pub reference: String,
+    pub node: OutlineNode,
+    pub rev: OutlineRev,
+}
+
+/// A mounted shared vault stored inside the owner's primary vault (`mount_<uuid>`).
+///
+/// Stored encrypted inside the primary vault so unlocking the primary vault
+/// automatically opens mounted shared vaults across all owner devices without
+/// switching vaults. Never indexed in full-text search.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct VaultMount {
+    pub id: String,
+    pub shared_vault_id: String,
+    pub display_name: String,
+    pub link_prefix: String,
+    pub data_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_token: Option<String>,
+    pub created_at: i64,
+    pub modified_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl std::fmt::Debug for VaultMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultMount")
+            .field("id", &self.id)
+            .field("shared_vault_id", &self.shared_vault_id)
+            .field("display_name", &self.display_name)
+            .field("link_prefix", &self.link_prefix)
+            .field("data_key_b64", &"<redacted>")
+            .field("sync_server_url", &self.sync_server_url)
+            .field(
+                "sync_token",
+                &self.sync_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultMount {
+    pub fn new_id() -> String {
+        format!("{VAULT_MOUNT_PREFIX}{}", Uuid::new_v4())
+    }
+}
+
+/// Normalize a cross-vault link prefix (trimmed, collapsed whitespace).
+pub fn normalize_link_prefix(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One decrypted record as stored inside a ciphertext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -398,6 +725,10 @@ pub enum RecordPayload {
     Secret(PageSecret),
     Attachment(Attachment),
     Meta(VaultMeta),
+    OutlineNode(OutlineNode),
+    OutlineRev(OutlineRev),
+    SealedSecret(SealedSecretRecord),
+    VaultMount(VaultMount),
 }
 
 impl RecordPayload {
@@ -408,6 +739,10 @@ impl RecordPayload {
             RecordPayload::Secret(s) => (s.modified_at, &s.device_id),
             RecordPayload::Attachment(a) => (a.modified_at.max(a.created_at), &a.device_id),
             RecordPayload::Meta(m) => (m.updated_at, &m.device_id),
+            RecordPayload::OutlineNode(n) => (n.modified_at, &n.device_id),
+            RecordPayload::OutlineRev(r) => (r.timestamp, ""),
+            RecordPayload::SealedSecret(s) => (s.created_at, &s.device_id),
+            RecordPayload::VaultMount(m) => (m.modified_at, &m.device_id),
         }
     }
 }

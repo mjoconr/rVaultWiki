@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use crate::model::{page_key, Page};
+use crate::model::{page_key, OutlineNode, OutlineStatus, Page};
+use crate::outline::OutlineSearchHit;
 use crate::secrets;
 
 /// Shortest page name / alias that is auto-linked (avoids linking "a", "I"…).
@@ -745,9 +746,24 @@ impl Drop for Indexed {
 /// In-memory full-text index over page names, aliases, categories and
 /// bodies. Secret values ([`crate::PageSecret`]) are never added, and any
 /// secret still sitting in a page body is masked before indexing.
+struct IndexedOutline {
+    outline_id: String,
+    text: String,
+    status: OutlineStatus,
+    modified_at: i64,
+}
+
+impl Drop for IndexedOutline {
+    fn drop(&mut self) {
+        self.outline_id.zeroize();
+        self.text.zeroize();
+    }
+}
+
 #[derive(Default)]
 pub struct SearchIndex {
     pages: HashMap<Uuid, Indexed>,
+    outline_nodes: HashMap<String, IndexedOutline>,
 }
 
 impl SearchIndex {
@@ -776,8 +792,33 @@ impl SearchIndex {
         self.pages.remove(&id);
     }
 
+    pub fn upsert_outline_node(&mut self, n: &OutlineNode) {
+        if n.deleted {
+            self.outline_nodes.remove(&n.id);
+            return;
+        }
+        self.outline_nodes.insert(
+            n.id.clone(),
+            IndexedOutline {
+                outline_id: n.outline_id.clone(),
+                text: secrets::mask_secrets(&n.text),
+                status: n.status,
+                modified_at: n.modified_at,
+            },
+        );
+    }
+
+    pub fn remove_outline_node(&mut self, id: &str) {
+        self.outline_nodes.remove(id);
+    }
+
+    pub fn outline_len(&self) -> usize {
+        self.outline_nodes.len()
+    }
+
     pub fn clear(&mut self) {
         self.pages.clear();
+        self.outline_nodes.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -863,6 +904,61 @@ impl SearchIndex {
                         .to_lowercase()
                         .cmp(&b.display_name.to_lowercase()),
                 )
+        });
+        hits.truncate(limit);
+        hits
+    }
+
+    /// Full-text search over active outline nodes (revisions are never indexed).
+    pub fn search_outline(&self, query: &str, limit: usize) -> Vec<OutlineSearchHit> {
+        let terms: Vec<Regex> = query
+            .split_whitespace()
+            .filter_map(|t| {
+                regex::RegexBuilder::new(&regex::escape(t))
+                    .case_insensitive(true)
+                    .build()
+                    .ok()
+            })
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (id, ix) in &self.outline_nodes {
+            let mut score = 0u32;
+            let mut all = true;
+            for t in &terms {
+                if let Some(m) = t.find(&ix.text) {
+                    let n = u32::try_from(t.find_iter(&ix.text).take(20).count()).unwrap_or(20);
+                    score += if m.start() == 0 { 400 } else { 100 } + n * 5;
+                } else {
+                    all = false;
+                    break;
+                }
+            }
+            if !all {
+                continue;
+            }
+            let snippet = terms
+                .iter()
+                .find_map(|t| t.find(&ix.text))
+                .map(|m| snippet_around(&ix.text, m.start(), m.end()))
+                .unwrap_or_else(|| snippet_around(&ix.text, 0, 0));
+            hits.push(OutlineSearchHit {
+                node_id: id.clone(),
+                outline_id: ix.outline_id.clone(),
+                text: ix.text.clone(),
+                status: ix.status,
+                snippet,
+                score,
+                modified_at: ix.modified_at,
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then(b.modified_at.cmp(&a.modified_at))
+                .then(a.node_id.cmp(&b.node_id))
         });
         hits.truncate(limit);
         hits

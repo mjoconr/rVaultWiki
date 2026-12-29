@@ -1,0 +1,837 @@
+//! Outline and write-only sealed secret Tauri commands.
+//!
+//! All outline commands accept an optional `vault_id`:
+//! - `None` (or matching the primary vault's ID) targets the unlocked primary vault.
+//! - `Some(vid)` targets the mounted shared vault with `shared_vault_id == vid`.
+//!
+//! Sealed secret commands unwrap the owner's X25519 private key in Rust (stored
+//! passphrase-wrapped in the primary vault's `VaultMeta::sealed_private_key`)
+//! and never send plaintext to the web view except on explicit **Show**.
+
+use rvaultwiki_core::crypto::KdfParams;
+use rvaultwiki_core::model::{
+    OutlineLink, OutlineOp, OutlineRev, OutlineStatus, SealedSecretSummary, SecretKind,
+};
+use rvaultwiki_core::outline::{
+    word_diff, OutlineArchiveResult, OutlineMutationOutcome, OutlinePruneReport, OutlineSearchHit,
+    OutlineTimelineFilter, OutlineTree,
+};
+use rvaultwiki_core::sealed::SealedKeypair;
+use rvaultwiki_core::sync::{self, SyncClient};
+use rvaultwiki_core::Vault;
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{friendly, put_secret_on_clipboard, require_secret_access, AppState, CmdResult};
+
+/// Summary of one root outline page inside a vault.
+#[derive(Debug, Clone, Serialize)]
+pub struct OutlineSummary {
+    pub id: String,
+    pub title: String,
+    pub node_count: usize,
+    pub modified_at: i64,
+    pub pending_sealed_secrets: usize,
+}
+
+pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
+    let secrets = v.list_sealed_secrets(None).unwrap_or_default();
+    let mut roots = v.outline_roots(false);
+    roots.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
+    roots
+        .into_iter()
+        .map(|root| {
+            let mut count = 0usize;
+            let mut latest = root.modified_at;
+            for n in v.outline_nodes() {
+                if !n.deleted && n.outline_id == root.id {
+                    count += 1;
+                    if n.modified_at > latest {
+                        latest = n.modified_at;
+                    }
+                }
+            }
+            let pending = secrets.iter().filter(|s| s.outline_id == root.id).count();
+            OutlineSummary {
+                id: root.id.clone(),
+                title: root.text.clone(),
+                node_count: count,
+                modified_at: latest,
+                pending_sealed_secrets: pending,
+            }
+        })
+        .collect()
+}
+
+/// Execute a closure against either the primary vault or a mounted shared vault.
+async fn with_target_vault<T>(
+    state: &AppState,
+    vault_id: Option<&str>,
+    f: impl FnOnce(&mut Vault) -> CmdResult<T>,
+) -> CmdResult<T> {
+    state.touch();
+    let target_is_primary = match vault_id {
+        None => true,
+        Some(vid) => {
+            let guard = state.vault.lock().await;
+            let primary = guard.as_ref().ok_or("Vault is locked")?;
+            primary.vault_id() == vid
+        }
+    };
+    if target_is_primary {
+        let mut guard = state.vault.lock().await;
+        let v = guard.as_mut().ok_or("Vault is locked")?;
+        return f(v);
+    }
+    let vid = vault_id.unwrap();
+    let mut map = state.mounted_vaults.lock().await;
+    let st = map
+        .get_mut(vid)
+        .ok_or_else(|| "Mounted vault not found".to_string())?;
+    let v = st.vault.as_mut().ok_or_else(|| {
+        st.error
+            .clone()
+            .unwrap_or_else(|| "Mounted vault is not open".into())
+    })?;
+    f(v)
+}
+
+#[tauri::command]
+pub async fn list_outlines(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+) -> CmdResult<Vec<OutlineSummary>> {
+    with_target_vault(&state, vault_id.as_deref(), |v| Ok(summaries_for_vault(v))).await
+}
+
+#[tauri::command]
+pub async fn get_outline_tree(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    outline_id: Option<String>,
+    include_deleted: Option<bool>,
+) -> CmdResult<OutlineTree> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        Ok(v.outline_tree(outline_id.as_deref(), include_deleted.unwrap_or(false)))
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn add_outline_node(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    parent_id: Option<String>,
+    text: String,
+    status: Option<OutlineStatus>,
+    author: Option<String>,
+    links: Option<Vec<OutlineLink>>,
+    before_id: Option<String>,
+    after_id: Option<String>,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.add_outline_node(
+            parent_id.as_deref(),
+            &text,
+            status.unwrap_or(OutlineStatus::Open),
+            author.as_deref().unwrap_or("Owner"),
+            links.unwrap_or_default(),
+            before_id.as_deref(),
+            after_id.as_deref(),
+        )
+        .map_err(friendly)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn edit_outline_node(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    id: String,
+    text: String,
+    author: Option<String>,
+    expect_rev: Option<String>,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.edit_outline_node(
+            &id,
+            &text,
+            author.as_deref().unwrap_or("Owner"),
+            expect_rev.as_deref(),
+        )
+        .map_err(friendly)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_outline_status(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    id: String,
+    status: OutlineStatus,
+    author: Option<String>,
+    expect_rev: Option<String>,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.set_outline_status(
+            &id,
+            status,
+            author.as_deref().unwrap_or("Owner"),
+            expect_rev.as_deref(),
+        )
+        .map_err(friendly)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn move_outline_node(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    id: String,
+    new_parent_id: String,
+    before_id: Option<String>,
+    after_id: Option<String>,
+    author: Option<String>,
+    expect_rev: Option<String>,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.move_outline_node(
+            &id,
+            &new_parent_id,
+            before_id.as_deref(),
+            after_id.as_deref(),
+            author.as_deref().unwrap_or("Owner"),
+            expect_rev.as_deref(),
+        )
+        .map_err(friendly)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_outline_node(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    id: String,
+    author: Option<String>,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.delete_outline_node(&id, author.as_deref().unwrap_or("Owner"))
+            .map_err(friendly)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn restore_outline_node(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    id: String,
+    restore_text: Option<String>,
+    author: Option<String>,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        let who = author.as_deref().unwrap_or("Owner");
+        if let Some(ref text) = restore_text {
+            // If deleted, undelete first, then apply the restored text as a new revision.
+            if v.outline_node(&id).map(|n| n.deleted).unwrap_or(false) {
+                let _ = v.restore_outline_node(&id, who).map_err(friendly)?;
+            }
+            v.edit_outline_node(&id, text, who, None).map_err(friendly)
+        } else {
+            v.restore_outline_node(&id, who).map_err(friendly)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn archive_outline_branch(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    node_id: String,
+    page_name: Option<String>,
+    author: Option<String>,
+) -> CmdResult<OutlineArchiveResult> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.archive_outline_branch(
+            &node_id,
+            page_name.as_deref(),
+            author.as_deref().unwrap_or("Owner"),
+        )
+        .map_err(friendly)
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineEntryView {
+    pub rev: OutlineRev,
+    pub node_text: Option<String>,
+    pub diff: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelinePageView {
+    pub entries: Vec<TimelineEntryView>,
+    pub has_more: bool,
+    pub authors: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn get_outline_timeline(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    outline_id: Option<String>,
+    node_id: Option<String>,
+    author: Option<String>,
+    since_ms: Option<i64>,
+    conflicts_only: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> CmdResult<TimelinePageView> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        let page_limit = limit.unwrap_or(50).clamp(1, 200);
+        let page_offset = offset.unwrap_or(0);
+        // Fetch one extra item to determine has_more without scanning twice.
+        let filter = OutlineTimelineFilter {
+            node_id,
+            outline_id: outline_id.clone(),
+            author,
+            since: since_ms,
+            conflicts_only: conflicts_only.unwrap_or(false),
+            limit: Some(page_limit + 1),
+            offset: page_offset,
+        };
+        let mut revs = v.outline_timeline(&filter).map_err(friendly)?;
+        let has_more = revs.len() > page_limit;
+        if has_more {
+            revs.truncate(page_limit);
+        }
+
+        // Collect known authors for this outline so the UI filter dropdown works.
+        let mut authors_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for n in v.outline_nodes() {
+            if outline_id.as_deref().is_none_or(|oid| n.outline_id == oid)
+                && !n.modified_by.is_empty()
+            {
+                authors_set.insert(n.modified_by.clone());
+            }
+        }
+        for r in &revs {
+            if !r.author.is_empty() {
+                authors_set.insert(r.author.clone());
+            }
+        }
+
+        let entries = revs
+            .into_iter()
+            .map(|rev| {
+                let node_text = v.outline_node(&rev.node_id).map(|n| n.text.clone());
+                let diff = match (&rev.prev_text, &rev.new_text) {
+                    (Some(prev), Some(next))
+                        if matches!(rev.op, OutlineOp::Edit | OutlineOp::Conflict) =>
+                    {
+                        Some(word_diff(prev, next))
+                    }
+                    _ => None,
+                };
+                TimelineEntryView {
+                    rev,
+                    node_text,
+                    diff,
+                }
+            })
+            .collect();
+
+        Ok(TimelinePageView {
+            entries,
+            has_more,
+            authors: authors_set.into_iter().collect(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn prune_outline_revisions(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    before_ms: Option<i64>,
+    keep_per_node: Option<usize>,
+    apply: Option<bool>,
+) -> CmdResult<OutlinePruneReport> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.prune_outline_revisions(before_ms, keep_per_node, apply.unwrap_or(false))
+            .map_err(friendly)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn search_outline(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    query: String,
+    limit: Option<usize>,
+) -> CmdResult<Vec<OutlineSearchHit>> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        Ok(v.search_outline(&query, limit.unwrap_or(50).min(200)))
+    })
+    .await
+}
+
+// ------------------------------------------------------------------ sealed secrets
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SealedKeyStatus {
+    pub has_private_key: bool,
+    pub key_id: Option<String>,
+    pub public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SealedSecretItem {
+    #[serde(flatten)]
+    pub summary: SealedSecretSummary,
+    pub vault_id: String,
+    pub vault_name: String,
+    pub node_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnsealedSecretView {
+    pub id: String,
+    pub label: String,
+    pub kind: SecretKind,
+    pub value: String,
+    pub username: Option<String>,
+    pub url: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MoveSealedSecretResult {
+    pub target_page_id: Uuid,
+    pub target_page_name: String,
+    pub secret_id: Uuid,
+    pub already_moved: bool,
+}
+
+#[tauri::command]
+pub async fn sealed_secret_key_status(state: State<'_, AppState>) -> CmdResult<SealedKeyStatus> {
+    state.touch();
+    let guard = state.vault.lock().await;
+    let primary = guard.as_ref().ok_or("Vault is locked")?;
+    match primary.sealed_private_key() {
+        Some(w) => Ok(SealedKeyStatus {
+            has_private_key: true,
+            key_id: Some(w.key_id.clone()),
+            public_key: Some(w.public_key.clone()),
+        }),
+        None => Ok(SealedKeyStatus {
+            has_private_key: false,
+            key_id: None,
+            public_key: None,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn init_sealed_secret_key(
+    state: State<'_, AppState>,
+    passphrase: String,
+    publish_to_vault_id: Option<String>,
+) -> CmdResult<SealedKeyStatus> {
+    state.touch();
+    let passphrase = Zeroizing::new(passphrase);
+    if passphrase.is_empty() {
+        return Err("Enter your passphrase to wrap the sealed secret keypair.".into());
+    }
+
+    // Lock order: primary first, then mounted_vaults.
+    let (pub_meta, status) = {
+        let mut guard = state.vault.lock().await;
+        let primary = guard.as_mut().ok_or("Vault is locked")?;
+        if let Some(existing) = primary.sealed_private_key().cloned() {
+            // Verify the passphrase can unwrap the existing key and cache it.
+            let kp = SealedKeypair::unwrap(&existing, &passphrase).map_err(friendly)?;
+            let pub_meta = kp.to_meta();
+            if let Ok(mut cache) = state.sealed_keypair.lock() {
+                *cache = Some(kp);
+            }
+            (
+                pub_meta,
+                SealedKeyStatus {
+                    has_private_key: true,
+                    key_id: Some(existing.key_id),
+                    public_key: Some(existing.public_key),
+                },
+            )
+        } else {
+            let kp = SealedKeypair::generate();
+            let wrapped = kp
+                .wrap(&passphrase, KdfParams::recommended())
+                .map_err(friendly)?;
+            let pub_meta = kp.to_meta();
+            primary
+                .set_sealed_private_key(Some(wrapped))
+                .map_err(friendly)?;
+            if let Ok(mut cache) = state.sealed_keypair.lock() {
+                *cache = Some(kp);
+            }
+            (
+                pub_meta.clone(),
+                SealedKeyStatus {
+                    has_private_key: true,
+                    key_id: Some(pub_meta.key_id),
+                    public_key: Some(pub_meta.public_key),
+                },
+            )
+        }
+    };
+
+    if let Some(target_vid) = publish_to_vault_id {
+        let mut map = state.mounted_vaults.lock().await;
+        if let Some(st) = map.get_mut(&target_vid) {
+            if let Some(v) = st.vault.as_mut() {
+                v.set_sealed_secret_public_key(pub_meta).map_err(friendly)?;
+            }
+        }
+    }
+
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn publish_sealed_secret_key(
+    state: State<'_, AppState>,
+    target_vault_id: String,
+) -> CmdResult<SealedKeyStatus> {
+    state.touch();
+    let pub_meta = {
+        let guard = state.vault.lock().await;
+        let primary = guard.as_ref().ok_or("Vault is locked")?;
+        let wrapped = primary
+            .sealed_private_key()
+            .ok_or("Initialize your sealed secret keypair first in Settings.")?;
+        rvaultwiki_core::model::SealedSecretKeyMeta {
+            public_key: wrapped.public_key.clone(),
+            key_id: wrapped.key_id.clone(),
+            version: wrapped.version,
+        }
+    };
+    let status = SealedKeyStatus {
+        has_private_key: true,
+        key_id: Some(pub_meta.key_id.clone()),
+        public_key: Some(pub_meta.public_key.clone()),
+    };
+    let mut map = state.mounted_vaults.lock().await;
+    let st = map
+        .get_mut(&target_vault_id)
+        .ok_or("Mounted vault not found")?;
+    let v = st.vault.as_mut().ok_or_else(|| {
+        st.error
+            .clone()
+            .unwrap_or_else(|| "Mounted vault is not open".into())
+    })?;
+    v.set_sealed_secret_public_key(pub_meta).map_err(friendly)?;
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn list_sealed_secrets(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    node_id: Option<String>,
+) -> CmdResult<Vec<SealedSecretItem>> {
+    state.touch();
+    if let Some(vid) = vault_id {
+        return with_target_vault(&state, Some(&vid), |v| {
+            let vname = v.meta().vault_name.clone();
+            let list = v
+                .list_sealed_secrets(node_id.as_deref())
+                .map_err(friendly)?;
+            Ok(list
+                .into_iter()
+                .map(|summary| {
+                    let node_text = v.outline_node(&summary.node_id).map(|n| n.text.clone());
+                    SealedSecretItem {
+                        summary,
+                        vault_id: v.vault_id().to_string(),
+                        vault_name: vname.clone(),
+                        node_text,
+                    }
+                })
+                .collect())
+        })
+        .await;
+    }
+
+    // List across primary + all open mounted vaults (lock order: primary first, then mounted).
+    let mut items = Vec::new();
+    {
+        let guard = state.vault.lock().await;
+        let primary = guard.as_ref().ok_or("Vault is locked")?;
+        let vname = primary.meta().vault_name.clone();
+        if let Ok(list) = primary.list_sealed_secrets(node_id.as_deref()) {
+            for summary in list {
+                let node_text = primary
+                    .outline_node(&summary.node_id)
+                    .map(|n| n.text.clone());
+                items.push(SealedSecretItem {
+                    summary,
+                    vault_id: primary.vault_id().to_string(),
+                    vault_name: vname.clone(),
+                    node_text,
+                });
+            }
+        }
+    }
+    {
+        let map = state.mounted_vaults.lock().await;
+        for st in map.values() {
+            if let Some(v) = st.vault.as_ref() {
+                if let Ok(list) = v.list_sealed_secrets(node_id.as_deref()) {
+                    for summary in list {
+                        let node_text = v.outline_node(&summary.node_id).map(|n| n.text.clone());
+                        items.push(SealedSecretItem {
+                            summary,
+                            vault_id: v.vault_id().to_string(),
+                            vault_name: st.mount.display_name.clone(),
+                            node_text,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    items.sort_by_key(|a| std::cmp::Reverse(a.summary.created_at));
+    Ok(items)
+}
+
+/// Ensure the owner's X25519 keypair is unwrapped in memory (unwrapping with
+/// `passphrase` if provided, or failing with `SEALED_KEY_LOCKED` so the UI
+/// prompts for the passphrase).
+async fn ensure_unwrapped_keypair(state: &AppState, passphrase: Option<&str>) -> CmdResult<()> {
+    if state
+        .sealed_keypair
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let wrapped = {
+        let guard = state.vault.lock().await;
+        let primary = guard.as_ref().ok_or("Vault is locked")?;
+        primary
+            .sealed_private_key()
+            .cloned()
+            .ok_or("No sealed secret private key is stored in your primary vault.")?
+    };
+    let Some(pw) = passphrase.filter(|p| !p.is_empty()) else {
+        return Err("SEALED_KEY_LOCKED".into());
+    };
+    let kp = SealedKeypair::unwrap(&wrapped, pw).map_err(|_| {
+        "Could not unlock your sealed secret key — check the passphrase and try again.".to_string()
+    })?;
+    if let Ok(mut cache) = state.sealed_keypair.lock() {
+        *cache = Some(kp);
+    }
+    Ok(())
+}
+
+fn secret_auth_uuid(secret_id: &str) -> Uuid {
+    // Derive a stable UUID from the ssec_<uuid> string for SecretAuth permits.
+    let stripped = secret_id.strip_prefix("ssec_").unwrap_or(secret_id);
+    Uuid::parse_str(stripped).unwrap_or_else(|_| Uuid::nil())
+}
+
+#[tauri::command]
+pub async fn reveal_sealed_secret(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    secret_id: String,
+    passphrase: Option<String>,
+) -> CmdResult<UnsealedSecretView> {
+    let pw = passphrase.map(Zeroizing::new);
+    if pw.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+        require_secret_access(&app, &state, secret_auth_uuid(&secret_id)).await?;
+    }
+    ensure_unwrapped_keypair(&state, pw.as_deref().map(|s| s.as_str())).await?;
+
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        let kp_guard = state
+            .sealed_keypair
+            .lock()
+            .map_err(|_| "Sealed key lock poisoned".to_string())?;
+        let kp = kp_guard
+            .as_ref()
+            .ok_or_else(|| "SEALED_KEY_LOCKED".to_string())?;
+        let (rec, payload) = v.unseal_sealed_secret(&secret_id, kp).map_err(friendly)?;
+        Ok(UnsealedSecretView {
+            id: rec.id,
+            label: rec.label,
+            kind: payload.kind,
+            value: payload.value.to_string(),
+            username: payload.username.clone(),
+            url: payload.url.clone(),
+            notes: payload.notes.clone(),
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn copy_sealed_secret(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    secret_id: String,
+    passphrase: Option<String>,
+    clear_after_secs: Option<u64>,
+) -> CmdResult<()> {
+    let pw = passphrase.map(Zeroizing::new);
+    if pw.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+        require_secret_access(&app, &state, secret_auth_uuid(&secret_id)).await?;
+    }
+    ensure_unwrapped_keypair(&state, pw.as_deref().map(|s| s.as_str())).await?;
+
+    let value = with_target_vault(&state, vault_id.as_deref(), |v| {
+        let kp_guard = state
+            .sealed_keypair
+            .lock()
+            .map_err(|_| "Sealed key lock poisoned".to_string())?;
+        let kp = kp_guard
+            .as_ref()
+            .ok_or_else(|| "SEALED_KEY_LOCKED".to_string())?;
+        let (_rec, payload) = v.unseal_sealed_secret(&secret_id, kp).map_err(friendly)?;
+        Ok(payload.value.clone())
+    })
+    .await?;
+
+    put_secret_on_clipboard(&app, &state, value, clear_after_secs)
+}
+
+#[tauri::command]
+pub async fn move_sealed_secret_to_primary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    secret_id: String,
+    target_page_name: Option<String>,
+    passphrase: Option<String>,
+    author: Option<String>,
+) -> CmdResult<MoveSealedSecretResult> {
+    let pw = passphrase.map(Zeroizing::new);
+    if pw.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
+        require_secret_access(&app, &state, secret_auth_uuid(&secret_id)).await?;
+    }
+    ensure_unwrapped_keypair(&state, pw.as_deref().map(|s| s.as_str())).await?;
+
+    // 1. Unseal from source vault.
+    let (rec, payload) = with_target_vault(&state, vault_id.as_deref(), |v| {
+        let kp_guard = state
+            .sealed_keypair
+            .lock()
+            .map_err(|_| "Sealed key lock poisoned".to_string())?;
+        let kp = kp_guard
+            .as_ref()
+            .ok_or_else(|| "SEALED_KEY_LOCKED".to_string())?;
+        v.unseal_sealed_secret(&secret_id, kp).map_err(friendly)
+    })
+    .await?;
+
+    let page_name = target_page_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Collected secrets")
+        .to_string();
+    let idempotency_tag = format!("[sealed:{secret_id}]");
+
+    // 2. Save in primary vault (idempotent if already moved in a previous interrupted attempt).
+    let (target_page_id, created_secret_id, already_moved, sync_cfg) = {
+        let mut guard = state.vault.lock().await;
+        let primary = guard.as_mut().ok_or("Vault is locked")?;
+        let page_id = if let Some(p) = primary.page_by_name(&page_name) {
+            p.id
+        } else {
+            primary
+                .create_page(
+                    &page_name,
+                    "# Collected secrets\n\nSecrets collected from shared coordination outlines.\n",
+                )
+                .map_err(friendly)?
+                .id
+        };
+
+        let existing = primary
+            .secrets_for(page_id)
+            .into_iter()
+            .find(|s| s.notes.contains(&idempotency_tag))
+            .map(|s| s.id);
+
+        let (sid, already) = if let Some(eid) = existing {
+            (eid, true)
+        } else {
+            let notes = if payload.notes.trim().is_empty() {
+                format!("Collected from {} {idempotency_tag}", rec.author)
+            } else {
+                format!(
+                    "{}\nCollected from {} {idempotency_tag}",
+                    payload.notes.trim(),
+                    rec.author
+                )
+            };
+            let s = primary
+                .add_secret_full(
+                    page_id,
+                    &rec.label,
+                    payload.kind,
+                    &payload.value,
+                    &notes,
+                    payload.username.as_deref(),
+                    payload.url.as_deref(),
+                )
+                .map_err(friendly)?;
+            (s.id, false)
+        };
+        let cfg = primary.sync_config().ok().flatten();
+        (page_id, sid, already, cfg)
+    };
+
+    // Best-effort sync of primary vault before consuming source sealed secret.
+    if let Some(cfg) = sync_cfg {
+        if let Ok(client) = SyncClient::from_config(&cfg) {
+            let mut guard = state.vault.lock().await;
+            if let Some(primary) = guard.as_mut() {
+                let _ = sync::sync_vault(primary, &client).await;
+            }
+        }
+    }
+
+    // 3. Consume (tombstone) the sealed secret in the source vault.
+    let who = author.as_deref().unwrap_or("Owner");
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.consume_sealed_secret(&secret_id, who).map_err(friendly)
+    })
+    .await?;
+
+    Ok(MoveSealedSecretResult {
+        target_page_id,
+        target_page_name: page_name,
+        secret_id: created_secret_id,
+        already_moved,
+    })
+}

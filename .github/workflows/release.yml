@@ -4,7 +4,7 @@ name: Release
 # workflow by hand. It builds a GitHub Release containing:
 #   * desktop installers for macOS (Apple Silicon + Intel), Windows and Linux
 #   * latest.json + signatures for the in-app auto-updater
-#   * standalone rvaultwiki-import binaries + SHA256SUMS.txt
+#   * standalone rvaultwiki-import and rvaultwiki-cli binaries + SHA256SUMS.txt
 # and, when the APPLE_IOS_CERTIFICATE secrets are set, uploads an iOS build
 # to TestFlight (job ios-testflight).
 # The sync server is released separately from https://github.com/mjoconr/rVaultSync.
@@ -495,7 +495,7 @@ jobs:
         with:
           key: cli-${{ matrix.target }}
       - name: Build
-        run: cargo build --locked --release --target ${{ matrix.target }} -p rvaultwiki-import
+        run: cargo build --locked --release --target ${{ matrix.target }} -p rvaultwiki-import -p rvaultwiki-cli
       - name: Package
         shell: bash
         run: |
@@ -504,13 +504,13 @@ jobs:
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
           # Plain binaries…
-          for bin in rvaultwiki-import; do
+          for bin in rvaultwiki-import rvaultwiki-cli; do
             cp "target/${{ matrix.target }}/release/${bin}${ext}" "dist-cli/${bin}-${{ matrix.label }}${ext}"
           done
           # …and a friendly archive with README + LICENSE.
           out="rvaultwiki-tools-${{ env.RELEASE_TAG }}-${{ matrix.label }}"
           mkdir "$out"
-          for bin in rvaultwiki-import; do
+          for bin in rvaultwiki-import rvaultwiki-cli; do
             cp "target/${{ matrix.target }}/release/${bin}${ext}" "$out/"
           done
           cp LICENSE README.md "$out/"
@@ -575,7 +575,7 @@ jobs:
             echo "| **macOS (Intel)** | [rVaultWiki_${VER}_x64.dmg](${BASE}/rVaultWiki_${VER}_x64.dmg) |"
             echo "| **Linux Desktop (x86_64)** | [AppImage](${BASE}/rVaultWiki_${VER}_amd64.AppImage) · [.deb](${BASE}/rVaultWiki_${VER}_amd64.deb) · [.rpm](${BASE}/rVaultWiki-${VER}-1.x86_64.rpm) |"
             echo "| **Sync Server** | [rVaultSync](https://github.com/mjoconr/rVaultSync) (shared \`rvault-sync-server\` for rContact, rVaultWiki and future apps) |"
-            echo "| **CLI Bundles** | [rvaultwiki-import-linux-x86_64](${BASE}/rvaultwiki-import-linux-x86_64) · see the full **Assets** list below for the macOS/Windows importer tools |"
+            echo "| **CLI Bundles** | [rvaultwiki-import-linux-x86_64](${BASE}/rvaultwiki-import-linux-x86_64) · [rvaultwiki-cli-linux-x86_64](${BASE}/rvaultwiki-cli-linux-x86_64) · see the full **Assets** list below for the macOS/Windows command-line tools |"
             echo
             echo "> **Note:** macOS installers are signed and notarized by Apple. Windows installers are currently unsigned, so Windows SmartScreen will show a first-run warning. In-app auto-updates are cryptographically verified via the release signing key."
             echo

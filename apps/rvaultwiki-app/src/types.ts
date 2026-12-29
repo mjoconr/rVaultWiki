@@ -128,6 +128,13 @@ export interface LinkSpan {
   explicit: boolean;
   /** A CamelCase WikiWord auto-link (`page_id` is null until that page exists). */
   camel_case: boolean;
+  /** Frontend resolution to an outline or a page in a mounted vault. */
+  resolved?: {
+    kind: "outline" | "page";
+    id: string;
+    vaultId?: string;
+    title: string;
+  };
 }
 
 /** Vault-wide auto-link preferences. */
@@ -408,4 +415,202 @@ export interface PlatformInfo {
   kind: "desktop" | "mobile";
   os: string;
   mobile: boolean;
+}
+
+// ------------------------------------------------------------------ Outliner & Mounted Vaults
+
+export type OutlineStatus = "open" | "decided" | "done" | "blocked" | "info";
+
+export type OutlineOp =
+  | "create"
+  | "edit"
+  | "status"
+  | "move"
+  | "delete"
+  | "restore"
+  | "archive"
+  | "conflict"
+  | "secret_add"
+  | "secret_remove";
+
+export interface OutlineLink {
+  label: string;
+  url: string;
+}
+
+export interface OutlineNode {
+  id: string;
+  outline_id: string;
+  parent_id: string | null;
+  order_key: string;
+  text: string;
+  status: OutlineStatus;
+  modified_by: string;
+  created_at: number;
+  modified_at: number;
+  deleted: boolean;
+  head_rev: string;
+  links: OutlineLink[];
+  device_id: string;
+}
+
+export interface OutlineRev {
+  id: string;
+  node_id: string;
+  outline_id: string;
+  timestamp: number;
+  author: string;
+  op: OutlineOp;
+  base_rev?: string | null;
+  prev_text?: string | null;
+  new_text?: string | null;
+  prev_status?: OutlineStatus | null;
+  new_status?: OutlineStatus | null;
+  prev_parent_id?: string | null;
+  new_parent_id?: string | null;
+  prev_order_key?: string | null;
+  new_order_key?: string | null;
+  conflict_of?: string | null;
+  secret_id?: string | null;
+  secret_label?: string | null;
+}
+
+export interface OutlineTreeNode {
+  node: OutlineNode;
+  children: OutlineTreeNode[];
+}
+
+export interface OutlineTree {
+  roots: OutlineTreeNode[];
+  orphans: OutlineTreeNode[];
+}
+
+export interface OutlineSummary {
+  id: string;
+  title: string;
+  node_count: number;
+  modified_at: number;
+  pending_sealed_secrets: number;
+}
+
+export type OutlineMutationOutcome =
+  | { outcome: "saved"; node: OutlineNode; rev: OutlineRev; warnings: string[] }
+  | { outcome: "no_op"; node: OutlineNode }
+  | { outcome: "conflict"; current: OutlineNode; conflict_rev: OutlineRev };
+
+export interface OutlinePruneReport {
+  candidate_count: number;
+  protected_count: number;
+  pruned_ids: string[];
+  applied: boolean;
+}
+
+export interface OutlineArchiveResult {
+  page: Page;
+  archived_node_ids: string[];
+  rev: OutlineRev;
+  uncollected_secret_ids: string[];
+  warnings: string[];
+}
+
+export interface OutlineSearchHit {
+  node_id: string;
+  outline_id: string;
+  text: string;
+  status: OutlineStatus;
+  snippet: string;
+  score: number;
+  modified_at: number;
+}
+
+export interface TimelineEntryView {
+  rev: OutlineRev;
+  node_text: string | null;
+  diff: string | null;
+}
+
+export interface TimelinePageView {
+  entries: TimelineEntryView[];
+  has_more: boolean;
+  authors: string[];
+}
+
+export interface MountedVaultView {
+  id: string;
+  shared_vault_id: string;
+  display_name: string;
+  link_prefix: string;
+  open: boolean;
+  has_sync: boolean;
+  error: string | null;
+  sync_role: "owner" | "member" | null;
+  sealed_key_id: string | null;
+  pending_sealed_secrets: number;
+  pages: PageRef[];
+  outlines: OutlineSummary[];
+}
+
+export interface MountSharedVaultRequest {
+  display_name?: string;
+  link_prefix: string;
+  local_path?: string;
+  invite_code?: string;
+  server_url?: string;
+  token?: string;
+  vault_id?: string;
+  password: string;
+}
+
+export interface MountedVaultUpdateEvent {
+  vault_id: string;
+  applied: number;
+  conflicts: number;
+}
+
+export interface SealedKeyStatus {
+  has_private_key: boolean;
+  key_id: string | null;
+  public_key: string | null;
+}
+
+export interface SealedSecretItem {
+  id: string;
+  outline_id: string;
+  node_id: string;
+  label: string;
+  author: string;
+  created_at: number;
+  key_id: string;
+  vault_id: string;
+  vault_name: string;
+  node_text: string | null;
+}
+
+export interface UnsealedSecretView {
+  id: string;
+  label: string;
+  kind: SecretKind;
+  value: string;
+  username: string | null;
+  url: string | null;
+  notes: string;
+}
+
+export interface MoveSealedSecretResult {
+  target_page_id: Uuid;
+  target_page_name: string;
+  secret_id: Uuid;
+  already_moved: boolean;
+}
+
+/** A tab open in the main workspace (primary or mounted shared vault, page or outline). */
+export interface OpenTab {
+  /** Unique key: `page:<vaultId|primary>:<id>` or `outline:<vaultId|primary>:<id>`. */
+  key: string;
+  kind: "page" | "outline";
+  id: string;
+  /** Undefined when the tab belongs to the primary vault. */
+  vaultId?: string;
+  title: string;
+  mountName?: string;
 }

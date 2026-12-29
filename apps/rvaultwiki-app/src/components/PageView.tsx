@@ -11,6 +11,7 @@ interface Props {
   secretLabels?: Record<string, string>;
   onWiki: (id: string, newTab: boolean) => void;
   onNewPage: (name: string, newTab: boolean) => void;
+  onResolvedLink?: (link: LinkSpan, newTab: boolean) => void;
   onSecret: (id: string) => void;
   onAttachment: (id: string) => void;
   onError: (msg: string) => void;
@@ -54,6 +55,11 @@ export function PageView(props: Props) {
     switch (scheme.toLowerCase()) {
       case "wiki":
         return props.onWiki(value, newTab);
+      case "wikishared": {
+        const l = props.links[Number(value)];
+        if (l) props.onResolvedLink?.(l, newTab);
+        return;
+      }
       case "wikinew":
         return props.onNewPage(decodeURIComponent(value), newTab);
       case "secret":
@@ -70,5 +76,13 @@ export function PageView(props: Props) {
     }
   };
 
-  return <div className="page-view markdown" ref={root} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+  // Start no text selection when pressing a link; clicking it navigates.
+  const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !(e.target instanceof Element) || !e.target.closest("a")) return;
+    e.preventDefault();
+    const selection = window.getSelection();
+    if (selection && root.current?.contains(selection.anchorNode)) selection.removeAllRanges();
+  };
+
+  return <div className="page-view markdown" ref={root} onMouseDown={onMouseDown} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
 }
