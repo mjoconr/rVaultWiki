@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
 import type { MountedVaultView, SealedKeyStatus } from "../types";
@@ -54,6 +55,23 @@ export function MountedVaultsSettings(p: Props) {
 
   useEffect(() => {
     load();
+  }, [load]);
+
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    listen("mounts-reconciled", () => {
+      if (alive) void load();
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
   }, [load]);
 
   if (p.isMemberVault) {

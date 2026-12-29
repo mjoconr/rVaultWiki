@@ -269,9 +269,20 @@ export interface SearchHit {
 /** "daily": lock when the app restarts or a new local calendar day starts; "idle": after `auto_lock_minutes`. */
 export type LockMode = "daily" | "idle";
 
+export interface PersistedExtraTab {
+  key: string;
+  kind: "page" | "outline";
+  id: string;
+  vault_id?: string | null;
+  title: string;
+  mount_name?: string | null;
+}
+
 export interface UiState {
   open_tab_page_ids: Uuid[];
   active_tab_page_id: Uuid | null;
+  open_extra_tabs?: PersistedExtraTab[];
+  active_extra_tab_key?: string | null;
   lock_mode: LockMode;
   /** Idle minutes (1–240), used when `lock_mode` is "idle". */
   auto_lock_minutes: number;
@@ -574,6 +585,12 @@ export interface MountedVaultWipedEvent {
   vault_id: string;
   vault_name: string;
   reason: "token_revoked" | "vault_wiped";
+}
+
+export interface MountsReconciledEvent {
+  opened: string[];
+  closed: string[];
+  updated: string[];
 }
 
 export interface SealedKeyStatus {

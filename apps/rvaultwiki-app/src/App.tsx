@@ -10,6 +10,7 @@ import type {
   MountedVaultUpdateEvent,
   MountedVaultView,
   MountedVaultWipedEvent,
+  MountsReconciledEvent,
   OpenTab,
   OutlineSummary,
   Page,
@@ -62,6 +63,8 @@ interface Draft {
 const DEFAULT_UI: UiState = {
   open_tab_page_ids: [],
   active_tab_page_id: null,
+  open_extra_tabs: [],
+  active_extra_tab_key: null,
   lock_mode: "daily",
   auto_lock_minutes: 10,
   secret_unlock_minutes: 30,
@@ -215,6 +218,9 @@ export default function App() {
   const outlineStateRef = useRef<{ primary: OutlineSummary[]; mounts: MountedVaultView[] }>({ primary: primaryOutlines, mounts: mountedVaults });
   const outlineGeneration = useRef(0);
   const [activeExtraKey, setActiveExtraKey] = useState<string | null>(null);
+  const pendingActiveExtraKeyRef = useRef<string | null>(null);
+  const extraTabsHydratedRef = useRef(false);
+  const loadPageRef = useRef<((id: string, vaultId?: string) => Promise<void>) | null>(null);
   const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
   const [recent, setRecent] = useState<PageRef[]>([]);
@@ -357,24 +363,58 @@ export default function App() {
       outlineStateRef.current = { primary: outs, mounts };
       setMountedVaults(mounts);
       setPrimaryOutlines(outs);
-      setExtraTabs((prev) =>
-        prev.map((t) => {
+      let restoredActive: OpenTab | null = null;
+      const pendingKey = pendingActiveExtraKeyRef.current;
+      setExtraTabs((prev) => {
+        const next: OpenTab[] = [];
+        for (const t of prev) {
+          if (!t.vaultId) {
+            if (t.kind === "outline") {
+              const found = outs.find((o) => o.id === t.id);
+              if (!found) continue;
+              const updated = { ...t, title: found.title };
+              if (pendingKey === updated.key) restoredActive = updated;
+              next.push(updated);
+            } else {
+              next.push(t);
+            }
+            continue;
+          }
+          const mv = mounts.find((m) => m.shared_vault_id === t.vaultId);
+          if (!mv) {
+            // Mount record is gone from the primary vault: drop the tab.
+            continue;
+          }
+          if (!mv.open) {
+            // Mount exists in the primary vault but hasn't opened yet (e.g. still
+            // downloading or temporarily offline): keep the tab pending.
+            next.push({ ...t, mountName: mv.display_name });
+            continue;
+          }
           if (t.kind === "outline") {
-            const list = t.vaultId
-              ? mounts.find((m) => m.shared_vault_id === t.vaultId)?.outlines ?? []
-              : outs;
-            const found = list.find((o) => o.id === t.id);
-            return found ? { ...t, title: found.title } : t;
+            const found = mv.outlines.find((o) => o.id === t.id);
+            if (!found) continue;
+            const updated = { ...t, title: found.title, mountName: mv.display_name };
+            if (pendingKey === updated.key) restoredActive = updated;
+            next.push(updated);
+          } else {
+            const pg = mv.pages.find((p) => p.id === t.id);
+            if (!pg) continue;
+            const updated = { ...t, title: pg.display_name, mountName: mv.display_name };
+            if (pendingKey === updated.key) restoredActive = updated;
+            next.push(updated);
           }
-          if (t.vaultId) {
-            const pg = mounts
-              .find((m) => m.shared_vault_id === t.vaultId)
-              ?.pages.find((p) => p.id === t.id);
-            return pg ? { ...t, title: pg.display_name } : t;
-          }
-          return t;
-        })
-      );
+        }
+        return next;
+      });
+      if (restoredActive) {
+        const target: OpenTab = restoredActive;
+        pendingActiveExtraKeyRef.current = null;
+        setActiveExtraKey(target.key);
+        if (target.kind === "page" && target.vaultId) {
+          void loadPageRef.current?.(target.id, target.vaultId);
+        }
+      }
     } catch {
       // ignore when locked
     }
@@ -498,6 +538,9 @@ export default function App() {
     setScan(scanFrom(b));
     return b;
   }, []);
+  loadPageRef.current = async (id, vaultId) => {
+    await loadPage(id, vaultId).catch(() => {});
+  };
 
   const openOutline = useCallback(
     async (outlineId: string, vaultId?: string, initialTitle?: string) => {
@@ -719,7 +762,19 @@ export default function App() {
       }
       const p = await backend.listPages();
       setPages(p);
-      void refreshMountsAndOutlines();
+      const savedExtras: OpenTab[] = (u.open_extra_tabs ?? [])
+        .filter((t) => t && t.key && t.id && (t.kind === "page" || t.kind === "outline"))
+        .map((t) => ({
+          key: t.key,
+          kind: t.kind,
+          id: t.id,
+          vaultId: t.vault_id ?? undefined,
+          title: t.title || t.id,
+          mountName: t.mount_name ?? undefined,
+        }));
+      setExtraTabs(savedExtras);
+      pendingActiveExtraKeyRef.current = u.active_extra_tab_key ?? null;
+      extraTabsHydratedRef.current = true;
       backend.recentPages(20).then(setRecent).catch(() => {});
       p.forEach((x) => (titleCache.current[x.id] = x.display_name));
       const exists = new Set(p.map((x) => x.id));
@@ -727,8 +782,15 @@ export default function App() {
       let active = u.active_tab_page_id && exists.has(u.active_tab_page_id) ? u.active_tab_page_id : (tabs[0] ?? v.default_page_id);
       if (!active && p[0]) active = p[0].id;
       if (active && !tabs.includes(active)) tabs.push(active);
-      setUi({ ...u, open_tab_page_ids: tabs, active_tab_page_id: active });
+      setUi({
+        ...u,
+        open_tab_page_ids: tabs,
+        active_tab_page_id: active,
+        open_extra_tabs: u.open_extra_tabs ?? [],
+        active_extra_tab_key: u.active_extra_tab_key ?? null,
+      });
       if (active) await loadPage(active).catch((e) => toast(errorText(e)));
+      await refreshMountsAndOutlines();
       if (v.unreadable_records > 0 || v.newer_records > 0) toast(unreadableText(v.unreadable_records, v.newer_records));
       if (imported) toast(<ImportSummaryText s={imported} />);
     },
@@ -745,6 +807,8 @@ export default function App() {
     setPages([]);
     setPrimaryOutlines([]);
     setMountedVaults([]);
+    extraTabsHydratedRef.current = false;
+    pendingActiveExtraKeyRef.current = null;
     setExtraTabs([]);
     setActiveExtraKey(null);
     setRecent([]);
@@ -911,6 +975,34 @@ export default function App() {
   });
 
   // ---------------------------------------------------------------- persistence
+
+  // Keep persisted extra tabs (mounted pages + outlines) synced into UiState.
+  useEffect(() => {
+    if (!vault || !extraTabsHydratedRef.current) return;
+    const persisted = extraTabs.map((t) => ({
+      key: t.key,
+      kind: t.kind,
+      id: t.id,
+      vault_id: t.vaultId ?? null,
+      title: t.title,
+      mount_name: t.mountName ?? null,
+    }));
+    const nextActiveKey = activeExtraKey ?? pendingActiveExtraKeyRef.current ?? null;
+    setUi((u) => {
+      const sameKey = (u.active_extra_tab_key ?? null) === nextActiveKey;
+      const prev = u.open_extra_tabs ?? [];
+      const sameTabs =
+        prev.length === persisted.length &&
+        prev.every(
+          (p, i) =>
+            p.key === persisted[i].key &&
+            p.title === persisted[i].title &&
+            (p.mount_name ?? null) === persisted[i].mount_name,
+        );
+      if (sameKey && sameTabs) return u;
+      return { ...u, open_extra_tabs: persisted, active_extra_tab_key: nextActiveKey };
+    });
+  }, [vault, extraTabs, activeExtraKey]);
 
   // Remember open tabs (debounced) in the encrypted vault.
   const dUi = useDebounced(ui, 400);
@@ -1948,6 +2040,7 @@ export default function App() {
     let alive = true;
     let unlistenUpdate: (() => void) | undefined;
     let unlistenWiped: (() => void) | undefined;
+    let unlistenReconciled: (() => void) | undefined;
     listen<MountedVaultUpdateEvent>("mounted-vault-updated", (ev) => {
       if (!alive) return;
       void refreshMountsAndOutlines();
@@ -1997,10 +2090,38 @@ export default function App() {
       })
       .catch(() => {});
 
+    listen<MountsReconciledEvent>("mounts-reconciled", (ev) => {
+      if (!alive) return;
+      const closedIds = ev.payload.closed;
+      if (closedIds.length > 0) {
+        const closedSet = new Set(closedIds);
+        setExtraTabs((prev) => prev.filter((t) => !t.vaultId || !closedSet.has(t.vaultId)));
+        setActiveExtraKey((prev) => {
+          if (!prev) return prev;
+          for (const cid of closedIds) {
+            if (prev.includes(`:${cid}:`)) return null;
+          }
+          return prev;
+        });
+        if (draftRef.current?.vaultId && closedSet.has(draftRef.current.vaultId)) {
+          const fallback = ui.active_tab_page_id ?? vault.default_page_id;
+          if (fallback) void loadPage(fallback).catch(() => {});
+        }
+      }
+      void refreshMountsAndOutlines();
+      setOutlineRefreshTick((n) => n + 1);
+    })
+      .then((fn) => {
+        if (alive) unlistenReconciled = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     return () => {
       alive = false;
       unlistenUpdate?.();
       unlistenWiped?.();
+      unlistenReconciled?.();
     };
   }, [vault, ui.active_tab_page_id, loadPage, refreshMountsAndOutlines, toast]);
 
