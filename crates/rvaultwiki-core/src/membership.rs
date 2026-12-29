@@ -271,3 +271,99 @@ impl SyncClient {
         }))
     }
 }
+
+/// Update `v`'s stored membership from an active `GET /status` response.
+/// Returns `Ok(true)` if the stored `role` changed.
+pub fn apply_vault_status(v: &mut Vault, status: &VaultStatus) -> Result<bool> {
+    let mut m = v.membership()?;
+    let before = m.clone();
+    if let Some(role) = SyncRole::parse(&status.role) {
+        m.role = Some(role);
+    }
+    if !status.token_id.is_empty() {
+        m.token_id = Some(status.token_id.clone());
+    }
+    if m != before {
+        v.set_membership(&m)?;
+    }
+    Ok(before.role != m.role)
+}
+
+/// Apply the revocation/wipe rule to `v`: if (and only if) `v` is confirmed as
+/// a shared-vault member, close it and delete its `.vault` file (and SQLite
+/// WAL/SHM sidecars) from disk, returning `Ok(None)`.
+///
+/// Owners and vaults whose role is unknown are kept untouched and returned as
+/// `Ok(Some(v))`.
+pub fn wipe_vault_if_member(v: Vault, end: AccessEnd) -> Result<Option<Vault>> {
+    let m = v.membership().unwrap_or_default();
+    if !should_wipe_local(&m, Some(end)) {
+        return Ok(Some(v));
+    }
+    let path = v.path().to_path_buf();
+    // Close SQLite before deleting the file.
+    drop(v);
+    Vault::delete_closed_vault_file(&path)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn wipe_vault_if_member_deletes_member_and_keeps_owner_or_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Unknown role: kept on revoke and wipe.
+        let p_unknown = dir.path().join("unknown.vault");
+        let v = Vault::create(&p_unknown, "Unknown", "pw-12345678").unwrap();
+        let kept = wipe_vault_if_member(v, AccessEnd::TokenRevoked).unwrap();
+        assert!(kept.is_some());
+        assert!(p_unknown.exists());
+
+        // Owner role: kept on wipe.
+        let p_owner = dir.path().join("owner.vault");
+        let mut v = Vault::create(&p_owner, "Owner", "pw-12345678").unwrap();
+        v.set_membership(&Membership {
+            role: Some(SyncRole::Owner),
+            ..Default::default()
+        })
+        .unwrap();
+        let kept = wipe_vault_if_member(v, AccessEnd::VaultWiped).unwrap();
+        assert!(kept.is_some());
+        assert!(p_owner.exists());
+
+        // Member role: deleted on revoke.
+        let p_member = dir.path().join("member.vault");
+        let mut v = Vault::create(&p_member, "Member", "pw-12345678").unwrap();
+        v.set_membership(&Membership {
+            role: Some(SyncRole::Member),
+            joined_by_invite: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let wiped = wipe_vault_if_member(v, AccessEnd::TokenRevoked).unwrap();
+        assert!(wiped.is_none());
+        assert!(!p_member.exists());
+    }
+
+    #[test]
+    fn apply_vault_status_updates_role_and_token_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(dir.path().join("s.vault"), "S", "pw-12345678").unwrap();
+        let status = VaultStatus {
+            vault_id: v.vault_id().to_string(),
+            status: "active".into(),
+            role: "member".into(),
+            token_id: "tok_123".into(),
+            label: "Agent".into(),
+        };
+        assert!(apply_vault_status(&mut v, &status).unwrap());
+        let m = v.membership().unwrap();
+        assert_eq!(m.role, Some(SyncRole::Member));
+        assert_eq!(m.token_id.as_deref(), Some("tok_123"));
+        // Applying again is a no-op for role change.
+        assert!(!apply_vault_status(&mut v, &status).unwrap());
+    }
+}

@@ -11,6 +11,8 @@
 |---|---|---|
 | `--vault <VAULT>` | `RVAULTWIKI_VAULT` | Path to the local encrypted `.vault` file |
 | `--key-file <KEY_FILE>` | `RVAULTWIKI_KEY_FILE` | Path to a 32-byte data key file (raw 32 bytes, 64-character hex, or base64). Keys are never passed as command-line values |
+| `--mount <MOUNT>` | `RVAULTWIKI_MOUNT` | Follow a mounted shared vault stored in `--vault` (match by link prefix, shared vault ID, mount ID, or display name) |
+| `--mounts-dir <DIR>` | `RVAULTWIKI_MOUNTS_DIR` | Directory containing mounted `<vault_id>.vault` files (defaults to `<vault_dir>/mounts` or `<vault_dir>/../mounts`) |
 | `--json` | | Print structured JSON on stdout: `{"ok": ..., "data": ..., "warnings": [...], "error": ...}` |
 | `-h`, `--help` | | Print help, including examples for each command |
 | `-V`, `--version` | | Print the version |
@@ -23,7 +25,7 @@ Without `--key-file`, the CLI asks for the vault password when run in a terminal
 
 - `init --write-key-file <path>` (or `init` with `--key-file`) writes the vault's data key as hex with `0600` permissions on Unix. `join` writes the key to `--key-file` as well.
 - A key file opens the vault without the master password, so protect it like the password: keep it readable only by the account that runs the agent, and never commit it.
-- `init` and `join` write over a key file if the given path already exists, so use a new path for each vault. There is no command to create a key file later for an existing vault; keep the one created by `init` or `join`.
+- `init` and `join` write over a key file if the given path already exists, so use a new path for each vault. For an existing owner vault, [`export-key`](#export-key) writes a `0600` key file without printing key material to stdout (and refuses to overwrite an existing file unless `--force` is given).
 - Every command takes an exclusive operating-system lock on `<vault>.lock` while it runs, so two CLI processes cannot write the same vault at the same time.
 
 ## Exit codes
@@ -43,7 +45,7 @@ In JSON output, `data` is omitted when there is no data, and `error` is omitted 
 | `node_` | An outline page or an item in it | `list`, `read`, and `data.node.id` after `add`. A root outline's `outline_id` is its own node ID; pass it to `--outline`. |
 | `rev_` | One revision of an outline item | An item's `head_rev`, or `timeline`. Pass the current `head_rev` to `--expect-rev`. |
 | `ssec_` | A [sealed secret](sealed-secrets.md) | `secret_id` after depositing, or `secret list` |
-| `mount_` | A [mount](shared-vaults.md#mounted-shared-vaults) stored in a primary vault | Used internally by the app. The CLI has no mount commands. |
+| `mount_` | A [mount](shared-vaults.md#mounted-shared-vaults) stored in a primary vault | Listed by `mounts` and accepted by `--mount`. |
 
 Use the full IDs printed by the CLI. The shortened IDs in the examples on this page, such as `node_123`, are placeholders.
 
@@ -60,9 +62,40 @@ rvaultwiki-cli --vault team.vault --key-file team.key init --name "Team Hub"
 rvaultwiki-cli --vault team.vault init --name "Team Hub" --write-key-file team.key
 ```
 
-With a key file, `init` sets a random vault password, which is not shown, and stores the data key in the key file. Without one, in a terminal, it asks for a new vault password.
+With a key file, `init` sets a random vault password, which is not shown, and stores the data key in the key file. Pass `--password-stdin` to supply your own master password non-interactively (useful if you plan to adopt an admin `rvault-invite:v1:` code with `connect --invite` later). Without a key file, in a terminal, it asks for a new vault password.
 
-`init` creates a local vault. The CLI has no command to connect a vault to a sync server afterwards. To share an outline between the app and an agent, create the vault in the app and have the agent use `join`; see [sharing a to-do outline with an agent](agent-workflow.md).
+To connect a vault created with `init` to a sync server, use [`connect`](#connect).
+
+### connect
+
+Connect an existing vault to an rVaultSync server, either with a server URL and bearer token on stdin or by adopting an admin `rvault-invite:v1:` invite:
+
+```bash
+printf '%s\n' "$TOKEN" | rvaultwiki-cli --vault team.vault --key-file team.key connect --server https://sync.example.com
+printf '%s\n%s\n' "$ADMIN_INVITE" "$PASS" | rvaultwiki-cli --vault team.vault --key-file team.key connect --invite
+```
+
+Pass `--no-sync` to save the sync settings without running an initial sync.
+
+### export-key
+
+Export an existing owner vault's 32-byte data key to a `0600` key file. Key material is never printed to stdout. Member vaults cannot export key files.
+
+```bash
+rvaultwiki-cli --vault team.vault export-key --out team.key
+printf '%s\n' "$PASS" | rvaultwiki-cli --vault team.vault export-key --out team.key --yes --password-stdin
+```
+
+In non-interactive mode, `--yes` is required to confirm exporting raw key material. By default `export-key` refuses to overwrite an existing file; pass `--force` to overwrite.
+
+### mounts
+
+List mounted shared vaults stored inside a primary vault (never prints keys or sync tokens):
+
+```bash
+rvaultwiki-cli --vault personal.vault --key-file personal.key mounts --json
+rvaultwiki-cli --vault personal.vault --key-file personal.key --mount Ops read
+```
 
 ### join
 
@@ -82,7 +115,7 @@ Pull, merge and push encrypted records with the configured sync server.
 rvaultwiki-cli --vault team.vault --key-file team.key sync --json
 ```
 
-It prints how many records were pushed, pulled and applied, and how many conflicts occurred. Local vaults created with `init` have no sync settings, so `sync` returns an error for them.
+It prints how many records were pushed, pulled and applied, and how many conflicts occurred. Local vaults created with `init` have no sync settings until you run [`connect`](#connect). If the server reports `token_revoked` or `vault_wiped`, a confirmed member vault's local copy is deleted (and unmounted if opened via `--mount`), while an owner copy or a copy with an unknown role is kept.
 
 Most commands only change the local vault. For example, `list`, `read` and `timeline` show only local data. Run `sync` after making changes so other devices see them. `changes-since` pulls first (unless `--no-sync`), and `secret drop` syncs afterwards (unless `--no-sync`).
 

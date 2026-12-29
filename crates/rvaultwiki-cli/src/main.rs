@@ -12,8 +12,10 @@ use rand::RngCore;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use rvaultwiki_core::crypto::KdfParams;
-use rvaultwiki_core::membership::{self, Membership, SyncRole};
+use rvaultwiki_core::crypto::{self, KdfParams};
+use rvaultwiki_core::invite::parse_sync_invite;
+use rvaultwiki_core::membership::{self, AccessEnd, Membership, StatusCheck, SyncRole};
+use rvaultwiki_core::model::VaultMount;
 use rvaultwiki_core::outline::{
     word_diff, OutlineMutationOutcome, OutlineTimelineFilter, OutlineTreeNode,
 };
@@ -46,6 +48,14 @@ struct Cli {
     #[arg(long, global = true, env = "RVAULTWIKI_KEY_FILE")]
     key_file: Option<PathBuf>,
 
+    /// Follow a mounted shared vault stored in --vault (match by link prefix, vault ID, mount ID, or display name).
+    #[arg(long, global = true, env = "RVAULTWIKI_MOUNT")]
+    mount: Option<String>,
+
+    /// Directory containing mounted shared vault files (<vault_id>.vault). Defaults to <vault_dir>/mounts or <vault_dir>/../mounts.
+    #[arg(long, global = true, env = "RVAULTWIKI_MOUNTS_DIR")]
+    mounts_dir: Option<PathBuf>,
+
     /// Emit structured JSON (`{"ok": ..., "data": ..., "warnings": [...], "error": ...}`) on stdout.
     #[arg(long, global = true)]
     json: bool,
@@ -58,7 +68,7 @@ struct Cli {
 enum Command {
     /// Create a new outline-enabled encrypted vault.
     #[command(
-        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key init --name \"Team Hub\"\n  rvaultwiki-cli --vault team.vault init --name \"Team Hub\" --write-key-file team.key"
+        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key init --name \"Team Hub\"\n  rvaultwiki-cli --vault team.vault init --name \"Team Hub\" --write-key-file team.key\n  printf '%s\\n' \"$PASS\" | rvaultwiki-cli --vault team.vault --key-file team.key init --name \"Team Hub\" --password-stdin"
     )]
     Init {
         /// Display name for the new vault.
@@ -67,7 +77,51 @@ enum Command {
         /// Write the 32-byte data key to this file (0600 permissions). Defaults to --key-file.
         #[arg(long)]
         write_key_file: Option<PathBuf>,
+        /// Read the new vault's master password from stdin (useful if you plan to connect with --invite later).
+        #[arg(long)]
+        password_stdin: bool,
     },
+
+    /// Connect an existing vault to an rVaultSync server (direct --server + token, or --invite with rvault-invite:v1:).
+    #[command(
+        after_help = "Examples:\n  printf '%s\\n' \"$TOKEN\" | rvaultwiki-cli --vault team.vault --key-file team.key connect --server https://sync.example.com\n  printf '%s\\n%s\\n' \"$ADMIN_INVITE\" \"$PASS\" | rvaultwiki-cli --vault team.vault --key-file team.key connect --invite\n  printf '%s\\n' \"$TOKEN\" | rvaultwiki-cli --vault team.vault --key-file team.key connect --server https://sync.example.com --no-sync"
+    )]
+    Connect {
+        /// rVaultSync server URL (reads bearer token from stdin or prompts in a terminal).
+        #[arg(long, conflicts_with = "invite")]
+        server: Option<String>,
+        /// Adopt an admin `rvault-invite:v1:...` invite (reads invite on line 1 and vault password on line 2 of stdin, or prompts in a terminal).
+        #[arg(long, conflicts_with = "server")]
+        invite: bool,
+        /// Save sync configuration without running an initial sync.
+        #[arg(long)]
+        no_sync: bool,
+    },
+
+    /// Export a vault's 32-byte data key to a 0600 key file (never prints key material to stdout).
+    #[command(
+        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault export-key --out team.key\n  printf '%s\\n' \"$PASS\" | rvaultwiki-cli --vault team.vault export-key --out team.key --yes --password-stdin\n  rvaultwiki-cli --vault team.vault --key-file old.key export-key --out new.key --yes"
+    )]
+    ExportKey {
+        /// Destination path for the key file (created with 0600 permissions).
+        #[arg(long)]
+        out: PathBuf,
+        /// Confirm exporting raw key material (required in non-interactive mode).
+        #[arg(long)]
+        yes: bool,
+        /// Overwrite --out if it already exists.
+        #[arg(long)]
+        force: bool,
+        /// Read the vault's master password from stdin when unlocking without --key-file.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+
+    /// List mounted shared vaults stored in the primary vault.
+    #[command(
+        after_help = "Examples:\n  rvaultwiki-cli --vault personal.vault --key-file personal.key mounts\n  rvaultwiki-cli --vault personal.vault --key-file personal.key mounts --json\n  rvaultwiki-cli --vault personal.vault --key-file personal.key --mount Ops read"
+    )]
+    Mounts,
 
     /// Join a shared vault by redeeming a `rvault-join:v1:` invite read from stdin.
     #[command(
@@ -516,6 +570,260 @@ fn open_vault(vault_path: &Path, key_file: Option<&Path>) -> Result<Vault, CliEr
     }
 }
 
+struct MountContext {
+    primary_path: PathBuf,
+    primary_key_file: Option<PathBuf>,
+    mount_id: String,
+}
+
+struct TargetVault {
+    vault: Vault,
+    _mount_lock: Option<keyfile::VaultLock>,
+    mount_ctx: Option<MountContext>,
+}
+
+fn resolve_mount_record<'a>(
+    mounts: &'a [VaultMount],
+    selector: &str,
+) -> Result<&'a VaultMount, CliError> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return Err(CliError::with_hint(
+            "Empty --mount selector.",
+            "Pass a mount link prefix, shared vault ID, mount ID, or display name. List mounts with: rvaultwiki-cli --vault <primary.vault> mounts",
+        ));
+    }
+    let found = mounts
+        .iter()
+        .find(|m| m.link_prefix.eq_ignore_ascii_case(sel))
+        .or_else(|| mounts.iter().find(|m| m.shared_vault_id == sel))
+        .or_else(|| mounts.iter().find(|m| m.id == sel))
+        .or_else(|| {
+            mounts
+                .iter()
+                .find(|m| m.display_name.eq_ignore_ascii_case(sel))
+        });
+    found.ok_or_else(|| {
+        let available: Vec<String> = mounts
+            .iter()
+            .map(|m| format!("{} ({})", m.link_prefix, m.display_name))
+            .collect();
+        let hint = if available.is_empty() {
+            "This vault has no mounted shared vaults.".to_string()
+        } else {
+            format!(
+                "Available mounts: {}. Run `rvaultwiki-cli --vault <primary.vault> mounts` for details.",
+                available.join(", ")
+            )
+        };
+        CliError::with_hint(format!("No mounted shared vault matches \"{sel}\"."), hint)
+    })
+}
+
+fn resolve_mount_file_path(
+    primary_path: &Path,
+    mounts_dir_override: Option<&Path>,
+    shared_vault_id: &str,
+) -> (PathBuf, Vec<PathBuf>) {
+    let filename = format!("{shared_vault_id}.vault");
+    if let Some(dir) = mounts_dir_override {
+        let p = dir.join(&filename);
+        return (p.clone(), vec![p]);
+    }
+    let base_dir = primary_path.parent().unwrap_or_else(|| Path::new("."));
+    let sibling_mounts = base_dir.join("mounts").join(&filename);
+    if sibling_mounts.exists() {
+        return (sibling_mounts.clone(), vec![sibling_mounts]);
+    }
+    if let Some(parent) = base_dir.parent() {
+        let app_mounts = parent.join("mounts").join(&filename);
+        if app_mounts.exists() {
+            return (app_mounts.clone(), vec![sibling_mounts, app_mounts]);
+        }
+        return (sibling_mounts.clone(), vec![sibling_mounts, app_mounts]);
+    }
+    (sibling_mounts.clone(), vec![sibling_mounts])
+}
+
+struct VaultArgs {
+    key_file: Option<PathBuf>,
+    mount: Option<String>,
+    mounts_dir: Option<PathBuf>,
+}
+
+async fn open_target_vault(args: &VaultArgs, primary_path: &Path) -> Result<TargetVault, CliError> {
+    let Some(ref selector) = args.mount else {
+        let vault = open_vault(primary_path, args.key_file.as_deref())?;
+        return Ok(TargetVault {
+            vault,
+            _mount_lock: None,
+            mount_ctx: None,
+        });
+    };
+
+    let primary = open_vault(primary_path, args.key_file.as_deref())?;
+    let mounts = primary.list_mounts();
+    let mount = resolve_mount_record(&mounts, selector)?.clone();
+    drop(primary);
+
+    let raw_key = crypto::unb64(&mount.data_key_b64)
+        .ok()
+        .filter(|k| k.len() == 32)
+        .map(Zeroizing::new)
+        .ok_or_else(|| CliError::msg("Stored mount key in primary vault is invalid."))?;
+
+    let (mount_path, searched) = resolve_mount_file_path(
+        primary_path,
+        args.mounts_dir.as_deref(),
+        &mount.shared_vault_id,
+    );
+    let mount_lock = keyfile::VaultLock::acquire(&mount_path).map_err(CliError::msg)?;
+
+    let sync_cfg = match (
+        mount.sync_server_url.as_deref(),
+        mount.sync_token.as_deref(),
+    ) {
+        (Some(url), Some(tok)) if !url.trim().is_empty() && !tok.trim().is_empty() => {
+            Some(SyncConfig {
+                server_url: url.trim().trim_end_matches('/').to_string(),
+                token: tok.trim().to_string(),
+            })
+        }
+        _ => None,
+    };
+
+    let vault = if mount_path.exists() {
+        let mut v = Vault::open_with_key(&mount_path, &raw_key)
+            .map_err(|e| CliError::msg(e.to_string()))?;
+        if let Some(cfg) = sync_cfg {
+            let _ = v.set_sync_config(&cfg);
+        }
+        v
+    } else if let Some(cfg) = sync_cfg {
+        if let Some(parent) = mount_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CliError::msg(format!("failed to create mounts dir: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let (v, _report) =
+            sync::join_vault_with_key(&mount_path, &mount.shared_vault_id, &raw_key, &cfg)
+                .await
+                .map_err(|e| CliError::msg(e.to_string()))?;
+        v
+    } else {
+        let paths: Vec<String> = searched.iter().map(|p| p.display().to_string()).collect();
+        return Err(CliError::with_hint(
+            format!(
+                "Mounted vault file for \"{}\" was not found (checked: {}).",
+                mount.display_name,
+                paths.join(", ")
+            ),
+            "Pass --mounts-dir <dir> (or RVAULTWIKI_MOUNTS_DIR) pointing to the folder containing <vault_id>.vault.",
+        ));
+    };
+
+    Ok(TargetVault {
+        vault,
+        _mount_lock: Some(mount_lock),
+        mount_ctx: Some(MountContext {
+            primary_path: primary_path.to_path_buf(),
+            primary_key_file: args.key_file.clone(),
+            mount_id: mount.id,
+        }),
+    })
+}
+
+fn handle_cli_access_end(target: TargetVault, end: AccessEnd) -> CliError {
+    let path_str = target.vault.path().display().to_string();
+    let mount_ctx = target.mount_ctx;
+    match membership::wipe_vault_if_member(target.vault, end) {
+        Ok(None) => {
+            if let Some(ctx) = mount_ctx {
+                if let Ok(mut primary) =
+                    open_vault(&ctx.primary_path, ctx.primary_key_file.as_deref())
+                {
+                    let _ = primary.delete_mount(&ctx.mount_id);
+                }
+            }
+            let data = serde_json::json!({
+                "wiped": true,
+                "reason": end.as_str(),
+                "path": path_str,
+            });
+            CliError {
+                message: format!(
+                    "Access ended ({}): local member vault copy at {} was removed from this device.",
+                    end.as_str(),
+                    path_str
+                ),
+                hint: None,
+                exit_code: 1,
+                conflict_data: Some(Box::new(data)),
+            }
+        }
+        Ok(Some(_kept)) => {
+            let data = serde_json::json!({
+                "wiped": false,
+                "reason": end.as_str(),
+                "path": path_str,
+            });
+            CliError {
+                message: format!(
+                    "Access ended ({}): local copy at {} was kept because this device is the owner or its role is unknown.",
+                    end.as_str(),
+                    path_str
+                ),
+                hint: None,
+                exit_code: 1,
+                conflict_data: Some(Box::new(data)),
+            }
+        }
+        Err(e) => CliError::msg(format!(
+            "Access ended ({}), but could not remove local member copy: {e}",
+            end.as_str()
+        )),
+    }
+}
+
+/// Sync `target.vault` with `client`, learning role from `GET /status` when
+/// unknown and applying the member-only wipe rule on `token_revoked` / `vault_wiped`.
+async fn sync_with_revocation(
+    mut target: TargetVault,
+    client: &SyncClient,
+) -> Result<(TargetVault, sync::SyncReport), CliError> {
+    let vid = target.vault.vault_id().to_string();
+    if target
+        .vault
+        .membership()
+        .ok()
+        .and_then(|m| m.role)
+        .is_none()
+    {
+        match client.vault_status(&vid).await {
+            Ok(StatusCheck::Active(s)) => {
+                let _ = membership::apply_vault_status(&mut target.vault, &s);
+            }
+            Ok(StatusCheck::Ended(end)) => {
+                return Err(handle_cli_access_end(target, end));
+            }
+            Ok(StatusCheck::Unsupported) | Err(_) => {}
+        }
+    }
+    match sync::sync_vault(&mut target.vault, client).await {
+        Ok(report) => Ok((target, report)),
+        Err(e) => {
+            if let Some(end) = membership::access_end_of(&e) {
+                return Err(handle_cli_access_end(target, end));
+            }
+            Err(CliError::msg(e.to_string()))
+        }
+    }
+}
+
 fn parse_secret_kind(s: &str) -> Result<SecretKind, CliError> {
     match s.trim().to_ascii_lowercase().as_str() {
         "password" | "pass" => Ok(SecretKind::Password),
@@ -787,14 +1095,29 @@ fn random_password() -> Zeroizing<String> {
 async fn run(cli: Cli) -> Result<(), CliError> {
     let vault_path = require_vault_path(&cli)?.to_path_buf();
     let _lock = keyfile::VaultLock::acquire(&vault_path).map_err(CliError::msg)?;
+    let vargs = VaultArgs {
+        key_file: cli.key_file,
+        mount: cli.mount,
+        mounts_dir: cli.mounts_dir,
+    };
+    let json = cli.json;
 
     match cli.command {
         Command::Init {
             name,
             write_key_file,
+            password_stdin,
         } => {
-            let target_key_file = write_key_file.as_deref().or(cli.key_file.as_deref());
-            let password = if io::stdin().is_terminal() && target_key_file.is_none() {
+            if vargs.mount.is_some() {
+                return Err(CliError::msg("`init` cannot be used with --mount."));
+            }
+            let target_key_file = write_key_file.as_deref().or(vargs.key_file.as_deref());
+            let password = if password_stdin {
+                read_secret_from_stdin_or_tty(
+                    "New vault password: ",
+                    "Pipe the vault password on stdin, e.g.: printf '%s\\n' \"$PASS\" | rvaultwiki-cli --vault team.vault --key-file team.key init --name \"Team Hub\" --password-stdin",
+                )?
+            } else if io::stdin().is_terminal() && target_key_file.is_none() {
                 Zeroizing::new(
                     rpassword::prompt_password("New vault password: ")
                         .map_err(|e| CliError::msg(format!("failed to read password: {e}")))?,
@@ -803,7 +1126,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 random_password()
             } else {
                 return Err(CliError::with_hint(
-                    "Non-interactive `init` requires --key-file or --write-key-file.",
+                    "Non-interactive `init` requires --key-file, --write-key-file, or --password-stdin.",
                     "Example: rvaultwiki-cli --vault team.vault --key-file team.key init --name \"Team Hub\"",
                 ));
             };
@@ -829,11 +1152,275 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 vault.vault_id(),
                 vault_path.display()
             );
-            emit_ok(cli.json, &data, &[], &human);
+            emit_ok(json, &data, &[], &human);
+            Ok(())
+        }
+
+        Command::Connect {
+            server,
+            invite,
+            no_sync,
+        } => {
+            if !invite && server.is_none() {
+                return Err(CliError::with_hint(
+                    "Specify either --server <url> or --invite.",
+                    "Examples:\n  printf '%s\\n' \"$TOKEN\" | rvaultwiki-cli --vault team.vault --key-file team.key connect --server https://sync.example.com\n  printf '%s\\n%s\\n' \"$INVITE\" \"$PASS\" | rvaultwiki-cli --vault team.vault connect --invite",
+                ));
+            }
+            let mut target = if invite {
+                let (invite_code, password) = if io::stdin().is_terminal() {
+                    let code = Zeroizing::new(
+                        rpassword::prompt_password("Sync invite code (rvault-invite:v1:...): ")
+                            .map_err(|e| CliError::msg(format!("failed to read invite: {e}")))?,
+                    );
+                    let pw = Zeroizing::new(
+                        rpassword::prompt_password("Vault master password: ")
+                            .map_err(|e| CliError::msg(format!("failed to read password: {e}")))?,
+                    );
+                    (code, pw)
+                } else {
+                    let mut stdin_buf = Zeroizing::new(String::new());
+                    io::stdin()
+                        .read_to_string(&mut stdin_buf)
+                        .map_err(|e| CliError::msg(format!("failed to read stdin: {e}")))?;
+                    let mut lines = stdin_buf.lines().map(str::trim).filter(|l| !l.is_empty());
+                    let code = lines.next().ok_or_else(|| {
+                        CliError::with_hint(
+                            "No invite code received on stdin.",
+                            "Pipe rvault-invite:v1:... on line 1 and the vault password on line 2.",
+                        )
+                    })?;
+                    let pw = lines.next().ok_or_else(|| {
+                        CliError::with_hint(
+                            "No vault password provided on line 2 of stdin.",
+                            "Example: printf '%s\\n%s\\n' \"$ADMIN_INVITE\" \"$PASS\" | rvaultwiki-cli --vault team.vault connect --invite",
+                        )
+                    })?;
+                    (
+                        Zeroizing::new(code.to_string()),
+                        Zeroizing::new(pw.to_string()),
+                    )
+                };
+                let parsed =
+                    parse_sync_invite(&invite_code).map_err(|e| CliError::msg(e.to_string()))?;
+                let mut t = if vargs.mount.is_some() {
+                    open_target_vault(&vargs, &vault_path).await?
+                } else if let Some(kf) = vargs.key_file.as_deref() {
+                    let key = keyfile::read_key_file(kf).map_err(CliError::msg)?;
+                    let v = Vault::open_with_key(&vault_path, &key)
+                        .map_err(|e| CliError::msg(e.to_string()))?;
+                    TargetVault {
+                        vault: v,
+                        _mount_lock: None,
+                        mount_ctx: None,
+                    }
+                } else {
+                    let v = Vault::open(&vault_path, &password)
+                        .map_err(|e| CliError::msg(e.to_string()))?;
+                    TargetVault {
+                        vault: v,
+                        _mount_lock: None,
+                        mount_ctx: None,
+                    }
+                };
+                t.vault
+                    .adopt_sync_invite(&parsed, &password)
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                t
+            } else {
+                let server_url = server
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+                sync::validate_server_url(&server_url).map_err(|e| CliError::msg(e.to_string()))?;
+                let token = read_secret_from_stdin_or_tty(
+                    "Sync bearer token: ",
+                    "Pipe the sync token on stdin, e.g.: printf '%s\\n' \"$TOKEN\" | rvaultwiki-cli --vault team.vault --key-file team.key connect --server https://sync.example.com",
+                )?;
+                let mut t = open_target_vault(&vargs, &vault_path).await?;
+                t.vault
+                    .set_sync_config(&SyncConfig {
+                        server_url,
+                        token: token.to_string(),
+                    })
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                t
+            };
+
+            let cfg = target
+                .vault
+                .sync_config()
+                .map_err(|e| CliError::msg(e.to_string()))?
+                .ok_or_else(|| CliError::msg("sync configuration was not saved"))?;
+            let vault_id = target.vault.vault_id().to_string();
+            let mut report_out: Option<sync::SyncReport> = None;
+            if !no_sync {
+                let client =
+                    SyncClient::from_config(&cfg).map_err(|e| CliError::msg(e.to_string()))?;
+                let (t_after, r) = sync_with_revocation(target, &client).await?;
+                target = t_after;
+                report_out = Some(r);
+            }
+            let _ = target;
+            let data = serde_json::json!({
+                "vault_id": vault_id,
+                "server_url": cfg.server_url,
+                "synced": report_out.is_some(),
+                "report": report_out,
+            });
+            let human = match &report_out {
+                Some(r) => format!(
+                    "connected vault {} to {}\nsynced (pushed: {}, pulled: {}, applied: {}, conflicts: {})",
+                    vault_id, cfg.server_url, r.pushed, r.pulled, r.applied, r.conflicts
+                ),
+                None => format!(
+                    "connected vault {} to {} (initial sync skipped)",
+                    vault_id, cfg.server_url
+                ),
+            };
+            emit_ok(json, &data, &[], &human);
+            Ok(())
+        }
+
+        Command::ExportKey {
+            out,
+            yes,
+            force,
+            password_stdin,
+        } => {
+            if !yes {
+                if io::stdin().is_terminal() {
+                    eprint!(
+                        "Export raw 32-byte vault key to {}? Type 'yes' to confirm: ",
+                        out.display()
+                    );
+                    let mut answer = String::new();
+                    io::stdin()
+                        .read_line(&mut answer)
+                        .map_err(|e| CliError::msg(format!("failed to read confirmation: {e}")))?;
+                    if answer.trim() != "yes" {
+                        return Err(CliError::msg("Aborted: key export was not confirmed."));
+                    }
+                } else {
+                    return Err(CliError::with_hint(
+                        "Refusing to export raw key material without --yes in non-interactive mode.",
+                        "Example: printf '%s\\n' \"$PASS\" | rvaultwiki-cli --vault team.vault export-key --out team.key --yes --password-stdin",
+                    ));
+                }
+            }
+            let target = if vargs.mount.is_some() {
+                open_target_vault(&vargs, &vault_path).await?
+            } else if password_stdin {
+                let pw = read_secret_from_stdin_or_tty(
+                    "Vault password: ",
+                    "Pipe the vault password on stdin with --password-stdin.",
+                )?;
+                let v = Vault::open(&vault_path, &pw).map_err(|e| CliError::msg(e.to_string()))?;
+                TargetVault {
+                    vault: v,
+                    _mount_lock: None,
+                    mount_ctx: None,
+                }
+            } else {
+                open_target_vault(&vargs, &vault_path).await?
+            };
+            if target.vault.is_member_vault() {
+                return Err(CliError::msg(
+                    "This is a shared vault you joined as a member. Exporting its key file is not allowed.",
+                ));
+            }
+            let key = target.vault.export_data_key();
+            keyfile::write_key_file_checked(&out, &key, force).map_err(CliError::msg)?;
+            let data = serde_json::json!({
+                "vault_id": target.vault.vault_id(),
+                "path": out.display().to_string(),
+                "mode": "0600",
+            });
+            let human = format!(
+                "exported vault key (mode 0600)\nvault_id: {}\npath: {}",
+                target.vault.vault_id(),
+                out.display()
+            );
+            emit_ok(json, &data, &[], &human);
+            Ok(())
+        }
+
+        Command::Mounts => {
+            if vargs.mount.is_some() {
+                return Err(CliError::msg("`mounts` cannot be used with --mount."));
+            }
+            let primary = open_vault(&vault_path, vargs.key_file.as_deref())?;
+            let mounts = primary.list_mounts();
+            let items: Vec<serde_json::Value> = mounts
+                .iter()
+                .map(|m| {
+                    let (local_path, _) = resolve_mount_file_path(
+                        &vault_path,
+                        vargs.mounts_dir.as_deref(),
+                        &m.shared_vault_id,
+                    );
+                    let has_sync = m
+                        .sync_server_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty())
+                        && m.sync_token
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty());
+                    serde_json::json!({
+                        "id": m.id,
+                        "shared_vault_id": m.shared_vault_id,
+                        "display_name": m.display_name,
+                        "link_prefix": m.link_prefix,
+                        "has_sync": has_sync,
+                        "local_path": local_path.display().to_string(),
+                        "exists": local_path.exists(),
+                    })
+                })
+                .collect();
+            let human = if items.is_empty() {
+                "no mounted shared vaults".to_string()
+            } else {
+                mounts
+                    .iter()
+                    .map(|m| {
+                        let (local_path, _) = resolve_mount_file_path(
+                            &vault_path,
+                            vargs.mounts_dir.as_deref(),
+                            &m.shared_vault_id,
+                        );
+                        let state = if local_path.exists() {
+                            "ready"
+                        } else if m
+                            .sync_server_url
+                            .as_deref()
+                            .is_some_and(|u| !u.trim().is_empty())
+                        {
+                            "remote"
+                        } else {
+                            "missing"
+                        };
+                        format!(
+                            "{}  [[{}:...]]  {}  ({})  {}",
+                            m.display_name,
+                            m.link_prefix,
+                            m.shared_vault_id,
+                            state,
+                            local_path.display()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            emit_ok(json, &items, &[], &human);
             Ok(())
         }
 
         Command::Join { server, label } => {
+            if vargs.mount.is_some() {
+                return Err(CliError::msg("`join` cannot be used with --mount."));
+            }
             let mut stdin_buf = Zeroizing::new(String::new());
             if io::stdin().is_terminal() {
                 return Err(CliError::with_hint(
@@ -882,7 +1469,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     joined_by_invite: true,
                 })
                 .map_err(|e| CliError::msg(e.to_string()))?;
-            if let Some(kf) = cli.key_file.as_deref() {
+            if let Some(kf) = vargs.key_file.as_deref() {
                 let key = vault.export_data_key();
                 keyfile::write_key_file(kf, &key).map_err(CliError::msg)?;
             }
@@ -898,25 +1485,29 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 report.pulled,
                 report.applied
             );
-            emit_ok(cli.json, &data, &[], &human);
+            emit_ok(json, &data, &[], &human);
             Ok(())
         }
 
         Command::Sync => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
-            let cfg = vault
+            let target = open_target_vault(&vargs, &vault_path).await?;
+            let cfg = target
+                .vault
                 .sync_config()
                 .map_err(|e| CliError::msg(e.to_string()))?
-                .ok_or_else(|| CliError::msg("sync is not configured for this vault"))?;
+                .ok_or_else(|| {
+                    CliError::with_hint(
+                        "Sync is not configured for this vault.",
+                        "Connect it first with: printf '%s\\n' \"$TOKEN\" | rvaultwiki-cli --vault <path> --key-file <key> connect --server <url>",
+                    )
+                })?;
             let client = SyncClient::from_config(&cfg).map_err(|e| CliError::msg(e.to_string()))?;
-            let report = sync::sync_vault(&mut vault, &client)
-                .await
-                .map_err(|e| CliError::msg(e.to_string()))?;
+            let (_target, report) = sync_with_revocation(target, &client).await?;
             let human = format!(
                 "synced (pushed: {}, pulled: {}, applied: {}, conflicts: {})",
                 report.pushed, report.pulled, report.applied, report.conflicts
             );
-            emit_ok(cli.json, &report, &[], &human);
+            emit_ok(json, &report, &[], &human);
             Ok(())
         }
 
@@ -925,7 +1516,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             status,
             include_deleted,
         } => {
-            let vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &target.vault;
             let status_filter = match status.as_deref() {
                 Some(s) => Some(parse_status(s)?),
                 None => None,
@@ -957,12 +1549,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            emit_ok(cli.json, &nodes, &[], &human);
+            emit_ok(json, &nodes, &[], &human);
             Ok(())
         }
 
         Command::Read { node, depth } => {
-            let vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &target.vault;
             let mut tree = vault.outline_tree(None, false);
             if let Some(target) = node.as_deref() {
                 let found = find_subtree(&tree.roots, target)
@@ -983,7 +1576,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if human.is_empty() {
                 human.push_str("(empty)");
             }
-            emit_ok(cli.json, &tree, &[], human.trim_end());
+            emit_ok(json, &tree, &[], human.trim_end());
             Ok(())
         }
 
@@ -1003,7 +1596,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             secret_url,
             secret_notes,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let st = parse_status(&status)?;
             let parsed_links = parse_links(&links)?;
             if attach_secret {
@@ -1062,7 +1656,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "secret_id": dep.secret_id,
                     "reference": dep.reference,
                 });
-                emit_ok(cli.json, &data, &warnings, &human);
+                emit_ok(json, &data, &warnings, &human);
                 Ok(())
             } else {
                 let outcome = vault
@@ -1076,7 +1670,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         after.as_deref(),
                     )
                     .map_err(|e| CliError::msg(e.to_string()))?;
-                handle_mutation_outcome(cli.json, outcome)
+                handle_mutation_outcome(json, outcome)
             }
         }
 
@@ -1093,7 +1687,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             secret_url,
             secret_notes,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             if attach_secret {
                 let label = secret_label
                     .as_deref()
@@ -1145,16 +1740,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                             "secret_id": dep.secret_id,
                             "reference": dep.reference,
                         });
-                        emit_ok(cli.json, &data, &warnings, &human);
+                        emit_ok(json, &data, &warnings, &human);
                         Ok(())
                     }
-                    (other, _) => handle_mutation_outcome(cli.json, other),
+                    (other, _) => handle_mutation_outcome(json, other),
                 }
             } else {
                 let outcome = vault
                     .edit_outline_node(&id, &text, &author, Some(&expect_rev))
                     .map_err(|e| CliError::msg(e.to_string()))?;
-                handle_mutation_outcome(cli.json, outcome)
+                handle_mutation_outcome(json, outcome)
             }
         }
 
@@ -1166,7 +1761,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             expect_rev,
             author,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let outcome = vault
                 .move_outline_node(
                     &id,
@@ -1177,7 +1773,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     Some(&expect_rev),
                 )
                 .map_err(|e| CliError::msg(e.to_string()))?;
-            handle_mutation_outcome(cli.json, outcome)
+            handle_mutation_outcome(json, outcome)
         }
 
         Command::Status {
@@ -1186,12 +1782,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             expect_rev,
             author,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let st = parse_status(&status)?;
             let outcome = vault
                 .set_outline_status(&id, st, &author, Some(&expect_rev))
                 .map_err(|e| CliError::msg(e.to_string()))?;
-            handle_mutation_outcome(cli.json, outcome)
+            handle_mutation_outcome(json, outcome)
         }
 
         Command::ChangesSince {
@@ -1199,29 +1796,30 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             cursor,
             no_sync,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
             if !no_sync {
-                if let Some(cfg) = vault
+                if let Some(cfg) = target
+                    .vault
                     .sync_config()
                     .map_err(|e| CliError::msg(e.to_string()))?
                 {
                     let client =
                         SyncClient::from_config(&cfg).map_err(|e| CliError::msg(e.to_string()))?;
-                    let _ = sync::sync_vault(&mut vault, &client)
-                        .await
-                        .map_err(|e| CliError::msg(e.to_string()))?;
+                    let (t_after, _) = sync_with_revocation(target, &client).await?;
+                    target = t_after;
                 }
             }
             let since_ms = match since.as_deref() {
                 Some(s) => Some(time::parse_timestamp_ms(s).map_err(CliError::msg)?),
                 None => None,
             };
-            let res = vault
+            let res = target
+                .vault
                 .outline_changes_since(since_ms, cursor)
                 .map_err(|e| CliError::msg(e.to_string()))?;
             let mut lines: Vec<String> = res.changes.iter().map(format_rev_line).collect();
             lines.push(format!("cursor: {}", res.cursor));
-            emit_ok(cli.json, &res, &[], &lines.join("\n"));
+            emit_ok(json, &res, &[], &lines.join("\n"));
             Ok(())
         }
 
@@ -1234,7 +1832,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             limit,
             offset,
         } => {
-            let vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &target.vault;
             let since_ms = match since.as_deref() {
                 Some(s) => Some(time::parse_timestamp_ms(s).map_err(CliError::msg)?),
                 None => None,
@@ -1259,7 +1858,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     .collect::<Vec<_>>()
                     .join("\n")
             };
-            emit_ok(cli.json, &revs, &[], &human);
+            emit_ok(json, &revs, &[], &human);
             Ok(())
         }
 
@@ -1268,7 +1867,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             keep_per_node,
             apply,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let before_ts = match before.as_deref() {
                 Some(s) => Some(time::parse_timestamp_ms(s).map_err(CliError::msg)?),
                 None => None,
@@ -1287,24 +1887,26 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 "{mode}: {} candidate(s), {} protected",
                 report.candidate_count, report.protected_count
             );
-            emit_ok(cli.json, &report, &[], &human);
+            emit_ok(json, &report, &[], &human);
             Ok(())
         }
 
         Command::Delete { id, author } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let outcome = vault
                 .delete_outline_node(&id, &author)
                 .map_err(|e| CliError::msg(e.to_string()))?;
-            handle_mutation_outcome(cli.json, outcome)
+            handle_mutation_outcome(json, outcome)
         }
 
         Command::Restore { id, author } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let outcome = vault
                 .restore_outline_node(&id, &author)
                 .map_err(|e| CliError::msg(e.to_string()))?;
-            handle_mutation_outcome(cli.json, outcome)
+            handle_mutation_outcome(json, outcome)
         }
 
         Command::Archive {
@@ -1312,7 +1914,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             page_name,
             author,
         } => {
-            let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            let vault = &mut target.vault;
             let res = vault
                 .archive_outline_branch(&id, page_name.as_deref(), &author)
                 .map_err(|e| CliError::msg(e.to_string()))?;
@@ -1323,14 +1926,15 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 res.page.id,
                 res.rev.id
             );
-            emit_ok(cli.json, &res, &res.warnings, &human);
+            emit_ok(json, &res, &res.warnings, &human);
             Ok(())
         }
 
         Command::Secret { cmd } => {
             match cmd {
                 SecretCommand::InitKey { out_private_key } => {
-                    let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+                    let mut target = open_target_vault(&vargs, &vault_path).await?;
+                    let vault = &mut target.vault;
                     if out_private_key.exists() {
                         return Err(CliError::with_hint(
                         format!("Refusing to overwrite existing private key file: {}", out_private_key.display()),
@@ -1365,7 +1969,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     meta.key_id,
                     out_private_key.display()
                 );
-                    emit_ok(cli.json, &data, &[], &human);
+                    emit_ok(json, &data, &[], &human);
                     Ok(())
                 }
 
@@ -1385,7 +1989,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"VM root\" --pin-key-id <sha256-hex>",
                 )?;
                     let secret_kind = parse_secret_kind(&kind)?;
-                    let mut vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+                    let mut target = open_target_vault(&vargs, &vault_path).await?;
                     let value = read_secret_from_stdin_or_tty(
                     "Secret value: ",
                     "Pipe the secret value on stdin, e.g.: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"VM root\" --pin-key-id <sha256-hex>",
@@ -1397,20 +2001,20 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         url,
                         notes: notes.unwrap_or_default(),
                     };
-                    let dep = vault
+                    let dep = target
+                        .vault
                         .deposit_sealed_secret(&node, &label, &author, &pinned, &payload)
                         .map_err(|e| CliError::msg(e.to_string()))?;
                     let mut synced = false;
                     if !no_sync {
-                        if let Some(cfg) = vault
+                        if let Some(cfg) = target
+                            .vault
                             .sync_config()
                             .map_err(|e| CliError::msg(e.to_string()))?
                         {
                             let client = SyncClient::from_config(&cfg)
                                 .map_err(|e| CliError::msg(e.to_string()))?;
-                            let _ = sync::sync_vault(&mut vault, &client)
-                                .await
-                                .map_err(|e| CliError::msg(e.to_string()))?;
+                            let _ = sync_with_revocation(target, &client).await?;
                             synced = true;
                         }
                     }
@@ -1425,12 +2029,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     "deposited sealed secret {}\nreference: {}\nnode_id: {}\nrev_id: {}\nsynced: {}",
                     dep.secret_id, dep.reference, dep.node.id, dep.rev.id, synced
                 );
-                    emit_ok(cli.json, &data, &[], &human);
+                    emit_ok(json, &data, &[], &human);
                     Ok(())
                 }
 
                 SecretCommand::List { node } => {
-                    let vault = open_vault(&vault_path, cli.key_file.as_deref())?;
+                    let target = open_target_vault(&vargs, &vault_path).await?;
+                    let vault = &target.vault;
                     let items = vault
                         .list_sealed_secrets(node.as_deref())
                         .map_err(|e| CliError::msg(e.to_string()))?;
@@ -1453,7 +2058,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                             .collect::<Vec<_>>()
                             .join("\n")
                     };
-                    emit_ok(cli.json, &items, &[], &human);
+                    emit_ok(json, &items, &[], &human);
                     Ok(())
                 }
             }

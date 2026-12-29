@@ -305,7 +305,6 @@ fn run_json_stdin(
     stdin_data: &str,
 ) -> (i32, Value, String, String) {
     use std::io::Write as _;
-    use std::process::Stdio;
     let mut child = cli()
         .arg("--vault")
         .arg(vault)
@@ -313,9 +312,9 @@ fn run_json_stdin(
         .arg(key)
         .arg("--json")
         .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn rvaultwiki-cli");
     if let Some(mut stdin) = child.stdin.take() {
@@ -562,4 +561,405 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
             .as_str(),
         s3
     );
+}
+
+/// Minimal repeating HTTP responder on 127.0.0.1 for CLI revocation tests.
+fn spawn_mock_http_server(status_line: &'static str, body: &'static str) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(8) {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn cli_connect_and_export_key_protections() {
+    use base64::Engine as _;
+    use std::io::Write as _;
+    let dir = tempdir().unwrap();
+    let vault_path = dir.path().join("owner.vault");
+    let key_path = dir.path().join("owner.key");
+    let exported_path = dir.path().join("exported.key");
+    let pw = "test-master-password-99";
+
+    // 1. Init with --password-stdin and --key-file
+    let (code, v, _, stderr) = run_json_stdin(
+        &vault_path,
+        &key_path,
+        &["init", "--name", "Owner Hub", "--password-stdin"],
+        &format!("{pw}\n"),
+    );
+    assert_eq!(code, 0, "{v} {stderr}");
+    let orig_vid = v["data"]["vault_id"].as_str().unwrap().to_string();
+
+    // 2. export-key without --yes fails fast in non-interactive mode
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvaultwiki-cli"));
+    cmd.args([
+        "--vault",
+        vault_path.to_str().unwrap(),
+        "--json",
+        "export-key",
+        "--out",
+        exported_path.to_str().unwrap(),
+        "--password-stdin",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{pw}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(!exported_path.exists());
+
+    // 3. export-key with --yes --password-stdin succeeds, creates 0600 file, never leaks key
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rvaultwiki-cli"));
+    cmd.args([
+        "--vault",
+        vault_path.to_str().unwrap(),
+        "--json",
+        "export-key",
+        "--out",
+        exported_path.to_str().unwrap(),
+        "--yes",
+        "--password-stdin",
+    ])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(format!("{pw}\n").as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    let exported_hex = std::fs::read_to_string(&exported_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(exported_hex.len(), 64);
+    assert!(!stdout.contains(&exported_hex) && !stderr.contains(&exported_hex));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&exported_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 4. Refuses to overwrite existing key file without --force
+    let (code, v) = run_json(
+        &vault_path,
+        &key_path,
+        &[
+            "export-key",
+            "--out",
+            exported_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(v["error"].as_str().unwrap().contains("--force"));
+
+    // 5. Exported key file unlocks the vault
+    let (code, v) = run_json(&vault_path, &exported_path, &["list"]);
+    assert_eq!(code, 0, "{v}");
+
+    // 6. Connect with --server --no-sync saves sync config
+    let (code, v, _, stderr) = run_json_stdin(
+        &vault_path,
+        &key_path,
+        &["connect", "--server", "http://127.0.0.1:9999", "--no-sync"],
+        "tok-secret-123\n",
+    );
+    assert_eq!(code, 0, "{v} {stderr}");
+    assert_eq!(v["data"]["vault_id"], orig_vid);
+    assert_eq!(v["data"]["server_url"], "http://127.0.0.1:9999");
+    assert_eq!(v["data"]["synced"], false);
+
+    // 7. Connect with --invite --no-sync adopts a new vault_id from rvault-invite:v1:
+    let invite_vault_path = dir.path().join("invite.vault");
+    let invite_key_path = dir.path().join("invite.key");
+    let (code, _, _, _) = run_json_stdin(
+        &invite_vault_path,
+        &invite_key_path,
+        &["init", "--name", "Invite Hub", "--password-stdin"],
+        &format!("{pw}\n"),
+    );
+    assert_eq!(code, 0);
+    let target_vid = "11111111-2222-4333-8444-555555555555";
+    let inv_payload = serde_json::json!({
+        "v": 1,
+        "url": "http://127.0.0.1:9998",
+        "vault_id": target_vid,
+        "token": "tok-admin-456",
+        "label": "Test Invite"
+    });
+    let inv_code = format!(
+        "rvault-invite:v1:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&inv_payload).unwrap())
+    );
+    let (code, v, _, stderr) = run_json_stdin(
+        &invite_vault_path,
+        &invite_key_path,
+        &["connect", "--invite", "--no-sync"],
+        &format!("{inv_code}\n{pw}\n"),
+    );
+    assert_eq!(code, 0, "{v} {stderr}");
+    assert_eq!(v["data"]["vault_id"], target_vid);
+    assert_eq!(v["data"]["server_url"], "http://127.0.0.1:9998");
+    let (code, v) = run_json(&invite_vault_path, &invite_key_path, &["list"]);
+    assert_eq!(code, 0, "{v}");
+
+    // 8. export-key is blocked on a member vault
+    let mut mem_v = rvaultwiki_core::Vault::open(&vault_path, pw).unwrap();
+    mem_v
+        .set_membership(&rvaultwiki_core::membership::Membership {
+            role: Some(rvaultwiki_core::membership::SyncRole::Member),
+            token_id: Some("tok_m".into()),
+            joined_by_invite: true,
+        })
+        .unwrap();
+    drop(mem_v);
+    let blocked_path = dir.path().join("blocked.key");
+    let (code, v) = run_json(
+        &vault_path,
+        &key_path,
+        &[
+            "export-key",
+            "--out",
+            blocked_path.to_str().unwrap(),
+            "--yes",
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(v["error"].as_str().unwrap().contains("member"));
+    assert!(!blocked_path.exists());
+}
+
+#[test]
+fn cli_mounts_follow_and_revocation_rules() {
+    use rvaultwiki_core::membership::{Membership, SyncRole};
+    use rvaultwiki_core::model::VaultMount;
+    use rvaultwiki_core::vault::SyncConfig;
+    use rvaultwiki_core::Vault;
+
+    let dir = tempdir().unwrap();
+    let primary_path = dir.path().join("primary.vault");
+    let primary_key = dir.path().join("primary.key");
+    let mounts_dir = dir.path().join("mounts");
+    std::fs::create_dir_all(&mounts_dir).unwrap();
+
+    let (code, v) = run_json(&primary_path, &primary_key, &["init", "--name", "Primary"]);
+    assert_eq!(code, 0, "{v}");
+
+    let tmp_shared = dir.path().join("tmp.vault");
+    let mut sv = Vault::create(&tmp_shared, "Ops Shared", "shared-pw-12345").unwrap();
+    sv.enable_outlines().unwrap();
+    let sv_id = sv.vault_id().to_string();
+    let sv_key_b64 = rvaultwiki_core::crypto::b64(&sv.export_data_key());
+    let _ = sv
+        .add_outline_node(
+            None,
+            "Ops Todo",
+            rvaultwiki_core::OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+    drop(sv);
+    let mounted_file = mounts_dir.join(format!("{sv_id}.vault"));
+    std::fs::rename(&tmp_shared, &mounted_file).unwrap();
+
+    let mut pv = Vault::open_with_key(
+        &primary_path,
+        &hex_to_bytes(&std::fs::read_to_string(&primary_key).unwrap()),
+    )
+    .unwrap();
+    pv.save_mount(VaultMount {
+        id: VaultMount::new_id(),
+        shared_vault_id: sv_id.clone(),
+        display_name: "Ops Shared".into(),
+        link_prefix: "Ops".into(),
+        data_key_b64: sv_key_b64.clone(),
+        sync_server_url: None,
+        sync_token: None,
+        created_at: 0,
+        modified_at: 0,
+        device_id: String::new(),
+    })
+    .unwrap();
+    drop(pv);
+
+    // 1. mounts lists the mount without exposing data_key_b64
+    let (code, v) = run_json(&primary_path, &primary_key, &["mounts"]);
+    assert_eq!(code, 0, "{v}");
+    let mounts_arr = v["data"].as_array().unwrap();
+    assert_eq!(mounts_arr.len(), 1);
+    assert_eq!(mounts_arr[0]["link_prefix"], "Ops");
+    assert_eq!(mounts_arr[0]["exists"], true);
+    assert!(!v.to_string().contains(&sv_key_b64));
+
+    // 2. --mount Ops read reads the mounted vault outline
+    let (code, v) = run_json(&primary_path, &primary_key, &["--mount", "Ops", "read"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(v.to_string().contains("Ops Todo"));
+
+    // 3. --mount Ops add writes to the mounted vault, not the primary vault
+    let (code, v) = run_json(
+        &primary_path,
+        &primary_key,
+        &[
+            "--mount",
+            "Ops",
+            "add",
+            "--text",
+            "Mounted Task",
+            "--status",
+            "open",
+        ],
+    );
+    assert_eq!(code, 0, "{v}");
+    let (code, pv_list) = run_json(&primary_path, &primary_key, &["list"]);
+    assert_eq!(code, 0);
+    assert!(!pv_list.to_string().contains("Mounted Task"));
+
+    // 4a. Unknown-role standalone vault is KEPT on 403 token_revoked
+    let revoked_url = spawn_mock_http_server("403 Forbidden", r#"{"error":"token_revoked"}"#);
+    let unk_vault = dir.path().join("unknown.vault");
+    let unk_key = dir.path().join("unknown.key");
+    let (code, _) = run_json(&unk_vault, &unk_key, &["init", "--name", "Unknown Role"]);
+    assert_eq!(code, 0);
+    let (code, _, _, _) = run_json_stdin(
+        &unk_vault,
+        &unk_key,
+        &["connect", "--server", &revoked_url, "--no-sync"],
+        "tok-unk\n",
+    );
+    assert_eq!(code, 0);
+    let (code, v) = run_json(&unk_vault, &unk_key, &["sync"]);
+    assert_ne!(code, 0);
+    assert_eq!(v["data"]["wiped"], false);
+    assert!(unk_vault.exists());
+
+    // 4b. Owner standalone vault is KEPT on 410 vault_wiped
+    let wiped_url = spawn_mock_http_server("410 Gone", r#"{"error":"vault_wiped"}"#);
+    let own_vault = dir.path().join("own.vault");
+    let own_key = dir.path().join("own.key");
+    let (code, _) = run_json(&own_vault, &own_key, &["init", "--name", "Owner Copy"]);
+    assert_eq!(code, 0);
+    let mut ov = Vault::open_with_key(
+        &own_vault,
+        &hex_to_bytes(&std::fs::read_to_string(&own_key).unwrap()),
+    )
+    .unwrap();
+    ov.set_membership(&Membership {
+        role: Some(SyncRole::Owner),
+        ..Default::default()
+    })
+    .unwrap();
+    ov.set_sync_config(&SyncConfig {
+        server_url: wiped_url,
+        token: "tok-own".into(),
+    })
+    .unwrap();
+    drop(ov);
+    let (code, v) = run_json(&own_vault, &own_key, &["sync"]);
+    assert_ne!(code, 0);
+    assert_eq!(v["data"]["wiped"], false);
+    assert!(own_vault.exists());
+
+    // 4c. Confirmed member standalone vault IS DELETED on 403 token_revoked
+    let revoked_url2 = spawn_mock_http_server("403 Forbidden", r#"{"error":"token_revoked"}"#);
+    let mem_vault = dir.path().join("member.vault");
+    let mem_key = dir.path().join("member.key");
+    let (code, _) = run_json(&mem_vault, &mem_key, &["init", "--name", "Member Copy"]);
+    assert_eq!(code, 0);
+    let mut mv = Vault::open_with_key(
+        &mem_vault,
+        &hex_to_bytes(&std::fs::read_to_string(&mem_key).unwrap()),
+    )
+    .unwrap();
+    mv.set_membership(&Membership {
+        role: Some(SyncRole::Member),
+        joined_by_invite: true,
+        ..Default::default()
+    })
+    .unwrap();
+    mv.set_sync_config(&SyncConfig {
+        server_url: revoked_url2,
+        token: "tok-mem".into(),
+    })
+    .unwrap();
+    drop(mv);
+    let (code, v) = run_json(&mem_vault, &mem_key, &["sync"]);
+    assert_ne!(code, 0);
+    assert_eq!(v["data"]["wiped"], true);
+    assert_eq!(v["data"]["reason"], "token_revoked");
+    assert!(!mem_vault.exists());
+
+    // 4d. Confirmed member MOUNTED vault IS DELETED + unmounted from primary on 403 token_revoked
+    let revoked_url3 = spawn_mock_http_server("403 Forbidden", r#"{"error":"token_revoked"}"#);
+    let mut msv = Vault::open_with_key(
+        &mounted_file,
+        &rvaultwiki_core::crypto::unb64(&sv_key_b64).unwrap(),
+    )
+    .unwrap();
+    msv.set_membership(&Membership {
+        role: Some(SyncRole::Member),
+        joined_by_invite: true,
+        ..Default::default()
+    })
+    .unwrap();
+    msv.set_sync_config(&SyncConfig {
+        server_url: revoked_url3,
+        token: "tok-mounted-mem".into(),
+    })
+    .unwrap();
+    drop(msv);
+    let (code, v) = run_json(&primary_path, &primary_key, &["--mount", "Ops", "sync"]);
+    assert_ne!(code, 0);
+    assert_eq!(v["data"]["wiped"], true);
+    assert!(!mounted_file.exists());
+    let (code, v) = run_json(&primary_path, &primary_key, &["mounts"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["data"].as_array().unwrap().len(), 0);
+}
+
+fn hex_to_bytes(s: &str) -> Vec<u8> {
+    let t = s.trim();
+    (0..t.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&t[i..i + 2], 16).unwrap())
+        .collect()
 }

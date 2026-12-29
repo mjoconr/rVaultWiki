@@ -65,17 +65,21 @@ export function errorText(e: unknown): string {
 // Every command that writes to the vault goes through `mutates`, so the app can
 // schedule a background sync after any local change (pages, secrets,
 // attachments, links, settings) without each call site remembering to.
-const mutationListeners = new Set<() => void>();
+const mutationListeners = new Set<(vaultId?: string) => void>();
 
-/** Run `cb` after every local vault write. Returns an unsubscribe function. */
-export function onVaultMutated(cb: () => void): () => void {
+/** Run `cb` after every local vault write (with `vaultId` when a mounted vault changed). */
+export function onVaultMutated(cb: (vaultId?: string) => void): () => void {
   mutationListeners.add(cb);
   return () => mutationListeners.delete(cb);
 }
 
-async function mutates<T>(p: Promise<T>): Promise<T> {
+function notifyMutated(vaultId?: string) {
+  mutationListeners.forEach((cb) => cb(vaultId));
+}
+
+async function mutates<T>(p: Promise<T>, vaultId?: string): Promise<T> {
   const r = await p;
-  mutationListeners.forEach((cb) => cb());
+  notifyMutated(vaultId);
   return r;
 }
 
@@ -111,15 +115,15 @@ export const backend = {
   getPage: (id: Uuid, vaultId?: string) => invoke<PageBundle>("get_page", { id, vaultId: vaultId ?? null }),
   openPageByName: async (name: string, create: boolean, vaultId?: string) => {
     const id = await invoke<Uuid | null>("open_page_by_name", { name, create, vaultId: vaultId ?? null });
-    if (create && id) mutationListeners.forEach((cb) => cb()); // may have created the page
+    if (create && id) notifyMutated(vaultId); // may have created the page
     return id;
   },
   createPage: (name: string, bodyMd?: string, vaultId?: string) =>
-    mutates(invoke<Page>("create_page", { name, bodyMd, vaultId: vaultId ?? null })),
+    mutates(invoke<Page>("create_page", { name, bodyMd, vaultId: vaultId ?? null }), vaultId),
   savePage: (update: PageUpdate, vaultId?: string) =>
-    mutates(invoke<PageBundle>("save_page", { update, vaultId: vaultId ?? null })),
+    mutates(invoke<PageBundle>("save_page", { update, vaultId: vaultId ?? null }), vaultId),
   deletePage: (id: Uuid, vaultId?: string) =>
-    mutates(invoke<VaultInfo>("delete_page", { id, vaultId: vaultId ?? null })),
+    mutates(invoke<VaultInfo>("delete_page", { id, vaultId: vaultId ?? null }), vaultId),
   setDefaultPage: (id: Uuid) => mutates(invoke<VaultInfo>("set_default_page", { id })),
   findLinks: (text: string, pageId: Uuid | null) => invoke<LinkSpan[]>("find_links", { text, pageId }),
   detectSecretsInText: (text: string, pageId: Uuid | null) =>
@@ -268,7 +272,8 @@ export const backend = {
         links: params.links ?? [],
         beforeId: params.beforeId ?? null,
         afterId: params.afterId ?? null,
-      })
+      }),
+      params.vaultId
     ),
   editOutlineNode: (params: {
     vaultId?: string;
@@ -284,7 +289,8 @@ export const backend = {
         text: params.text,
         author: params.author ?? "Owner",
         expectRev: params.expectRev ?? null,
-      })
+      }),
+      params.vaultId
     ),
   setOutlineStatus: (params: {
     vaultId?: string;
@@ -300,7 +306,8 @@ export const backend = {
         status: params.status,
         author: params.author ?? "Owner",
         expectRev: params.expectRev ?? null,
-      })
+      }),
+      params.vaultId
     ),
   moveOutlineNode: (params: {
     vaultId?: string;
@@ -320,7 +327,8 @@ export const backend = {
         afterId: params.afterId ?? null,
         author: params.author ?? "Owner",
         expectRev: params.expectRev ?? null,
-      })
+      }),
+      params.vaultId
     ),
   deleteOutlineNode: (id: string, vaultId?: string, author = "Owner") =>
     mutates(
@@ -328,7 +336,8 @@ export const backend = {
         vaultId: vaultId ?? null,
         id,
         author,
-      })
+      }),
+      vaultId
     ),
   restoreOutlineNode: (params: {
     id: string;
@@ -342,7 +351,8 @@ export const backend = {
         id: params.id,
         restoreText: params.restoreText ?? null,
         author: params.author ?? "Owner",
-      })
+      }),
+      params.vaultId
     ),
   archiveOutlineBranch: (params: {
     nodeId: string;
@@ -356,7 +366,8 @@ export const backend = {
         nodeId: params.nodeId,
         pageName: params.pageName ?? null,
         author: params.author ?? "Owner",
-      })
+      }),
+      params.vaultId
     ),
   getOutlineTimeline: (params: {
     vaultId?: string;
@@ -378,18 +389,21 @@ export const backend = {
       limit: params.limit ?? 50,
       offset: params.offset ?? 0,
     }),
-  pruneOutlineRevisions: (params: {
+  pruneOutlineRevisions: async (params: {
     vaultId?: string;
     beforeMs?: number | null;
     keepPerNode?: number | null;
     apply?: boolean;
-  }) =>
-    invoke<OutlinePruneReport>("prune_outline_revisions", {
+  }) => {
+    const r = await invoke<OutlinePruneReport>("prune_outline_revisions", {
       vaultId: params.vaultId ?? null,
       beforeMs: params.beforeMs ?? null,
       keepPerNode: params.keepPerNode ?? null,
       apply: params.apply ?? false,
-    }),
+    });
+    if (params.apply && r.applied) notifyMutated(params.vaultId);
+    return r;
+  },
   searchOutline: (query: string, vaultId?: string, limit = 50) =>
     invoke<OutlineSearchHit[]>("search_outline", {
       vaultId: vaultId ?? null,
@@ -399,15 +413,17 @@ export const backend = {
 
   // sealed secrets (write-only drop-box)
   sealedSecretKeyStatus: () => invoke<SealedKeyStatus>("sealed_secret_key_status"),
-  initSealedSecretKey: (passphrase: string, publishToVaultId?: string) =>
-    mutates(
-      invoke<SealedKeyStatus>("init_sealed_secret_key", {
-        passphrase,
-        publishToVaultId: publishToVaultId ?? null,
-      })
-    ),
+  initSealedSecretKey: async (passphrase: string, publishToVaultId?: string) => {
+    const r = await invoke<SealedKeyStatus>("init_sealed_secret_key", {
+      passphrase,
+      publishToVaultId: publishToVaultId ?? null,
+    });
+    notifyMutated(undefined);
+    if (publishToVaultId) notifyMutated(publishToVaultId);
+    return r;
+  },
   publishSealedSecretKey: (targetVaultId: string) =>
-    mutates(invoke<SealedKeyStatus>("publish_sealed_secret_key", { targetVaultId })),
+    mutates(invoke<SealedKeyStatus>("publish_sealed_secret_key", { targetVaultId }), targetVaultId),
   listSealedSecrets: (vaultId?: string, nodeId?: string) =>
     invoke<SealedSecretItem[]>("list_sealed_secrets", {
       vaultId: vaultId ?? null,
@@ -426,22 +442,24 @@ export const backend = {
       passphrase: passphrase ?? null,
       clearAfterSecs,
     }),
-  moveSealedSecretToPrimary: (params: {
+  moveSealedSecretToPrimary: async (params: {
     secretId: string;
     vaultId?: string;
     targetPageName?: string;
     passphrase?: string;
     author?: string;
-  }) =>
-    mutates(
-      invoke<MoveSealedSecretResult>("move_sealed_secret_to_primary", {
-        vaultId: params.vaultId ?? null,
-        secretId: params.secretId,
-        targetPageName: params.targetPageName ?? null,
-        passphrase: params.passphrase ?? null,
-        author: params.author ?? "Owner",
-      })
-    ),
+  }) => {
+    const r = await invoke<MoveSealedSecretResult>("move_sealed_secret_to_primary", {
+      vaultId: params.vaultId ?? null,
+      secretId: params.secretId,
+      targetPageName: params.targetPageName ?? null,
+      passphrase: params.passphrase ?? null,
+      author: params.author ?? "Owner",
+    });
+    notifyMutated(undefined);
+    if (params.vaultId) notifyMutated(params.vaultId);
+    return r;
+  },
 
   // misc
   openUrl: (url: string) => invoke<void>("open_url", { url }),

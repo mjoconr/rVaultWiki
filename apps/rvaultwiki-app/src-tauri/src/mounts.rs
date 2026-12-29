@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use rvaultwiki_core::crypto;
 use rvaultwiki_core::invite::parse_sync_invite;
+use rvaultwiki_core::membership::{self, AccessEnd, Membership, StatusCheck, SyncRole};
 use rvaultwiki_core::model::{normalize_link_prefix, VaultMount};
-use rvaultwiki_core::sse::SyncEvent;
 use rvaultwiki_core::sync::{self, EventsError, SyncClient, SyncReport};
 use rvaultwiki_core::vault::SyncConfig;
 use rvaultwiki_core::wiki::PageRef;
@@ -28,11 +28,13 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-use crate::live_sync::{self, LiveSync};
+use crate::live_sync::{self, LiveSync, OpenAction};
 use crate::outliner::OutlineSummary;
+use crate::shared::{self, EndOutcome};
 use crate::{app_data, blocking, checked_vault_path, friendly, AppState, CmdResult};
 
 pub const MOUNTED_VAULT_UPDATED_EVENT: &str = "mounted-vault-updated";
+pub const MOUNTED_VAULT_WIPED_EVENT: &str = "mounted-vault-wiped";
 
 const MOUNT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const MOUNT_BACKOFF: &[u64] = &[2, 5, 10, 30, 60];
@@ -41,6 +43,7 @@ pub struct MountedVaultState {
     pub mount: VaultMount,
     pub vault: Option<Vault>,
     pub error: Option<String>,
+    pub sync_error: Option<String>,
     pub live: Arc<LiveSync>,
 }
 
@@ -55,6 +58,16 @@ pub struct MountedVaultUpdateEvent {
     pub vault_id: String,
     pub applied: usize,
     pub conflicts: usize,
+    pub conflict_copies: usize,
+    pub rejected: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MountedVaultWipedEvent {
+    pub vault_id: String,
+    pub vault_name: String,
+    /// `token_revoked` or `vault_wiped`.
+    pub reason: &'static str,
 }
 
 /// Frontend-safe summary of one mounted shared vault (never exposes data key or sync token).
@@ -67,6 +80,7 @@ pub struct MountedVaultView {
     pub open: bool,
     pub has_sync: bool,
     pub error: Option<String>,
+    pub sync_error: Option<String>,
     pub sync_role: Option<String>,
     pub sealed_key_id: Option<String>,
     pub pending_sealed_secrets: usize,
@@ -80,13 +94,11 @@ impl MountedVaultView {
             match st.vault.as_ref() {
                 Some(v) => {
                     let has_sync = v.sync_config().ok().flatten().is_some();
-                    let sync_role = v.membership().ok().map(|m| {
-                        if m.is_member() {
-                            "member".to_string()
-                        } else {
-                            "owner".to_string()
-                        }
-                    });
+                    let sync_role = v
+                        .membership()
+                        .ok()
+                        .and_then(|m| m.role)
+                        .map(|r| r.as_str().to_string());
                     let sealed_key_id = v.sealed_secret_public_key().map(|k| k.key_id.clone());
                     let pending_sealed_secrets =
                         v.list_sealed_secrets(None).map(|l| l.len()).unwrap_or(0);
@@ -124,6 +136,7 @@ impl MountedVaultView {
             open,
             has_sync,
             error: st.error.clone(),
+            sync_error: st.sync_error.clone(),
             sync_role,
             sealed_key_id,
             pending_sealed_secrets,
@@ -159,6 +172,16 @@ pub async fn stop_and_clear_all(state: &AppState) {
         st.stop_watcher();
     }
     map.clear();
+}
+
+/// Returns `true` if any open mounted vault has sync configured.
+pub async fn any_mounted_has_sync(state: &AppState) -> bool {
+    let map = state.mounted_vaults.lock().await;
+    map.values().any(|st| {
+        st.vault
+            .as_ref()
+            .is_some_and(|v| v.sync_config().ok().flatten().is_some())
+    })
 }
 
 /// Open all `VaultMount` records stored in the currently unlocked primary vault.
@@ -202,8 +225,12 @@ pub async fn open_all_mounts(app: &AppHandle) {
         *map = opened;
     }
 
+    let has_synced_mounts = !watchers.is_empty();
     for (vid, cfg, live) in watchers {
         start_mount_watcher(app.clone(), vid, cfg, live);
+    }
+    if has_synced_mounts {
+        shared::restart_status_checks(app).await;
     }
 }
 
@@ -216,6 +243,7 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
                 mount,
                 vault: None,
                 error: Some(e),
+                sync_error: None,
                 live,
             };
         }
@@ -227,6 +255,7 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
                 mount,
                 vault: None,
                 error: Some("Stored mount key is invalid.".into()),
+                sync_error: None,
                 live,
             };
         }
@@ -254,6 +283,7 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
                     mount,
                     vault: Some(v),
                     error: None,
+                    sync_error: None,
                     live,
                 };
             }
@@ -262,6 +292,7 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
                     mount,
                     vault: None,
                     error: Some(e),
+                    sync_error: None,
                     live,
                 };
             }
@@ -270,6 +301,7 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
                     mount,
                     vault: None,
                     error: Some(e),
+                    sync_error: None,
                     live,
                 };
             }
@@ -293,6 +325,7 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
                     "Mounted vault file is missing on this device and no sync server is configured."
                         .into(),
                 ),
+                sync_error: None,
                 live,
             };
         }
@@ -303,14 +336,128 @@ async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultSt
             mount,
             vault: Some(v),
             error: None,
+            sync_error: None,
             live,
         },
         Err(e) => MountedVaultState {
             mount,
             vault: None,
             error: Some(friendly(e)),
+            sync_error: None,
             live,
         },
+    }
+}
+
+/// Apply the revocation / wipe rule to a mounted shared vault.
+///
+/// Reuses `membership::should_wipe_local` and `membership::wipe_vault_if_member`:
+/// - Confirmed member: stops watcher, deletes local `.vault` file, removes the
+///   `VaultMount` record from the primary vault, and emits `mounted-vault-wiped`.
+/// - Owner or unknown role: keeps the local `.vault` file and mount record intact,
+///   stops the watcher, and records `sync_error`.
+pub async fn handle_mounted_access_end(
+    app: &AppHandle,
+    vault_id: &str,
+    end: AccessEnd,
+) -> EndOutcome {
+    let state = app.state::<AppState>();
+    // Lock ordering rule: primary vault FIRST, mounted_vaults SECOND.
+    let mut primary_guard = state.vault.lock().await;
+    let mut map = state.mounted_vaults.lock().await;
+    let Some(st) = map.get_mut(vault_id) else {
+        return EndOutcome::Stale;
+    };
+    let membership = st
+        .vault
+        .as_ref()
+        .and_then(|v| v.membership().ok())
+        .unwrap_or_default();
+    if !membership::should_wipe_local(&membership, Some(end)) {
+        st.stop_watcher();
+        st.sync_error = Some(match end {
+            AccessEnd::TokenRevoked => {
+                "Sync token was revoked on the server; local copy kept.".into()
+            }
+            AccessEnd::VaultWiped => "Vault was wiped on the sync server; local copy kept.".into(),
+        });
+        return EndOutcome::Kept;
+    }
+
+    let Some(mut removed) = map.remove(vault_id) else {
+        return EndOutcome::Stale;
+    };
+    removed.stop_watcher();
+    let mount_id = removed.mount.id.clone();
+    let vault_name = removed.mount.display_name.clone();
+    if let Some(v) = removed.vault.take() {
+        if let Err(e) = membership::wipe_vault_if_member(v, end) {
+            eprintln!("mounted member wipe: could not delete the vault file: {e}");
+        }
+    }
+    if let Some(primary) = primary_guard.as_mut() {
+        let _ = primary.delete_mount(&mount_id);
+    }
+    drop(map);
+    drop(primary_guard);
+
+    let _ = app.emit(
+        MOUNTED_VAULT_WIPED_EVENT,
+        MountedVaultWipedEvent {
+            vault_id: vault_id.to_string(),
+            vault_name,
+            reason: end.as_str(),
+        },
+    );
+    EndOutcome::Wiped
+}
+
+/// If `err` is an access-ending sync error for a mounted vault, apply the wipe rule.
+/// Returns `true` when the mounted member vault was deleted.
+pub async fn handle_mounted_sync_error(
+    app: &AppHandle,
+    vault_id: &str,
+    err: &rvaultwiki_core::Error,
+) -> bool {
+    match membership::access_end_of(err) {
+        Some(end) => handle_mounted_access_end(app, vault_id, end).await == EndOutcome::Wiped,
+        None => false,
+    }
+}
+
+/// Check `GET /v1/vaults/{id}/status` for every open synced mounted vault:
+/// learn its role (`owner` / `member`) and delete a confirmed member copy if
+/// the server says access ended.
+pub async fn check_mounted_statuses(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let targets: Vec<(String, SyncConfig)> = {
+        let map = state.mounted_vaults.lock().await;
+        map.iter()
+            .filter_map(|(vid, st)| {
+                let v = st.vault.as_ref()?;
+                let cfg = v.sync_config().ok().flatten()?;
+                Some((vid.clone(), cfg))
+            })
+            .collect()
+    };
+    for (vault_id, cfg) in targets {
+        let Ok(client) = SyncClient::from_config(&cfg) else {
+            continue;
+        };
+        match client.vault_status(&vault_id).await {
+            Ok(StatusCheck::Active(s)) => {
+                let mut map = state.mounted_vaults.lock().await;
+                if let Some(st) = map.get_mut(&vault_id) {
+                    if let Some(v) = st.vault.as_mut() {
+                        let _ = membership::apply_vault_status(v, &s);
+                    }
+                }
+            }
+            Ok(StatusCheck::Ended(end)) => {
+                handle_mounted_access_end(app, &vault_id, end).await;
+            }
+            Ok(StatusCheck::Unsupported) | Err(_) => {}
+        }
     }
 }
 
@@ -336,53 +483,81 @@ async fn watch_mounted(
     let mut attempt = 0usize;
     loop {
         match client.open_events(&vault_id, MOUNT_IDLE_TIMEOUT).await {
-            Err(EventsError::AccessEnded(_)) => return,
-            Err(_) => {
-                let secs = MOUNT_BACKOFF[attempt.min(MOUNT_BACKOFF.len() - 1)];
-                attempt = attempt.saturating_add(1);
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
-                    _ = wake.notified() => { attempt = 0; }
-                }
+            Err(EventsError::AccessEnded(end)) => {
+                handle_mounted_access_end(&app, &vault_id, end).await;
+                return;
             }
+            Err(e) => match live_sync::open_action(&e) {
+                OpenAction::GiveUp => return,
+                OpenAction::Park => {
+                    wake.notified().await;
+                    attempt = 0;
+                    continue;
+                }
+                OpenAction::Retry => {
+                    let secs = MOUNT_BACKOFF[attempt.min(MOUNT_BACKOFF.len() - 1)];
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                        _ = wake.notified() => { attempt = 0; }
+                    }
+                }
+            },
             Ok(mut stream) => {
                 attempt = 0;
-                loop {
-                    match stream.next_event().await {
-                        Ok(Some(SyncEvent::Ready { seq }))
-                        | Ok(Some(SyncEvent::Update { seq, .. })) => {
-                            let state = app.state::<AppState>();
-                            let Some(_running) = live.try_begin_quiet() else {
-                                continue;
-                            };
-                            let report = {
-                                let mut map = state.mounted_vaults.lock().await;
-                                let Some(st) = map.get_mut(&vault_id) else {
-                                    return;
-                                };
-                                let Some(v) = st.vault.as_mut() else {
-                                    continue;
-                                };
-                                if !live_sync::needs_pull(seq, v.last_seq().unwrap_or(0)) {
-                                    continue;
-                                }
-                                sync::sync_vault(v, &client).await.ok()
-                            };
-                            if let Some(r) = report {
-                                if r.applied > 0 || r.conflicts > 0 {
-                                    let _ = app.emit(
-                                        MOUNTED_VAULT_UPDATED_EVENT,
-                                        MountedVaultUpdateEvent {
-                                            vault_id: vault_id.clone(),
-                                            applied: r.applied,
-                                            conflicts: r.conflicts,
-                                        },
-                                    );
-                                }
+                while let Ok(Some(ev)) = stream.next_event().await {
+                    if let Some(end) = membership::access_end_from_event(&ev) {
+                        handle_mounted_access_end(&app, &vault_id, end).await;
+                        return;
+                    }
+                    let Some(seq) = ev.seq() else {
+                        continue;
+                    };
+                    let state = app.state::<AppState>();
+                    let Some(_running) = live.try_begin_quiet() else {
+                        continue;
+                    };
+                    let result = {
+                        let mut map = state.mounted_vaults.lock().await;
+                        let Some(st) = map.get_mut(&vault_id) else {
+                            return;
+                        };
+                        let Some(v) = st.vault.as_mut() else {
+                            continue;
+                        };
+                        if !live_sync::needs_pull(seq, v.last_seq().unwrap_or(0)) {
+                            continue;
+                        }
+                        let res = sync::sync_vault(v, &client).await;
+                        if res.is_ok() {
+                            st.sync_error = None;
+                        }
+                        res
+                    };
+                    match result {
+                        Ok(r) => {
+                            if r.applied > 0
+                                || r.conflicts > 0
+                                || r.conflict_copies > 0
+                                || r.rejected > 0
+                            {
+                                let _ = app.emit(
+                                    MOUNTED_VAULT_UPDATED_EVENT,
+                                    MountedVaultUpdateEvent {
+                                        vault_id: vault_id.clone(),
+                                        applied: r.applied,
+                                        conflicts: r.conflicts,
+                                        conflict_copies: r.conflict_copies,
+                                        rejected: r.rejected,
+                                    },
+                                );
                             }
                         }
-                        Ok(Some(SyncEvent::TokenRevoked | SyncEvent::VaultWiped)) => return,
-                        Ok(None) | Err(_) => break,
+                        Err(e) => {
+                            if handle_mounted_sync_error(&app, &vault_id, &e).await {
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -397,9 +572,9 @@ pub struct MountSharedVaultRequest {
     pub link_prefix: String,
     /// Mode 1: mount an existing local vault file.
     pub local_path: Option<String>,
-    /// Mode 2a: join via `rvault-invite:v1:...` invite code.
+    /// Mode 2a: join via `rvault-invite:v1:...` (admin) or `rvault-join:v1:...` (member) invite code.
     pub invite_code: Option<String>,
-    /// Mode 2b: join via explicit server URL + token + vault_id.
+    /// Mode 2b: sync server URL (required for `rvault-join:v1:...` member invites or manual entry).
     pub server_url: Option<String>,
     pub token: Option<String>,
     pub vault_id: Option<String>,
@@ -467,6 +642,7 @@ pub async fn mount_shared_vault(
         if dest != src {
             let key = opened.export_data_key();
             let sync_cfg = opened.sync_config().ok().flatten();
+            let membership_rec = opened.membership().ok();
             drop(opened);
             copy_vault_file(&src, &dest)?;
             let d = dest.clone();
@@ -476,20 +652,57 @@ pub async fn mount_shared_vault(
             if let Some(cfg) = sync_cfg {
                 let _ = reopened.set_sync_config(&cfg);
             }
+            if let Some(m) = membership_rec {
+                let _ = reopened.set_membership(&m);
+            }
             (reopened, name)
         } else {
             (opened, name)
         }
     } else {
-        let (cfg, vid) = if let Some(ref code) = req.invite_code {
-            let inv = parse_sync_invite(code).map_err(friendly)?;
-            (
-                SyncConfig {
-                    server_url: inv.server_url.clone(),
-                    token: inv.token.clone(),
-                },
-                inv.vault_id.clone(),
-            )
+        let (cfg, vid, joined_membership) = if let Some(ref code) = req.invite_code {
+            let code = code.trim();
+            if membership::looks_like_member_invite(code) {
+                let server_url = req
+                    .server_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Member invites (rvault-join:v1:…) also need the sync server URL.")?
+                    .trim_end_matches('/')
+                    .to_string();
+                let redeemed = membership::redeem_member_invite(&server_url, code, None)
+                    .await
+                    .map_err(friendly)?;
+                let vault_id = redeemed.vault_id.trim().to_string();
+                if !sync::valid_vault_id(&vault_id) {
+                    return Err("The server returned an invalid vault ID for this invite.".into());
+                }
+                let role = SyncRole::parse(&redeemed.role).unwrap_or(SyncRole::Member);
+                let mem = Membership {
+                    role: Some(role),
+                    token_id: (!redeemed.token_id.is_empty()).then_some(redeemed.token_id),
+                    joined_by_invite: true,
+                };
+                (
+                    SyncConfig {
+                        server_url,
+                        token: redeemed.token,
+                    },
+                    vault_id,
+                    Some(mem),
+                )
+            } else {
+                let inv = parse_sync_invite(code).map_err(friendly)?;
+                (
+                    SyncConfig {
+                        server_url: inv.server_url.clone(),
+                        token: inv.token.clone(),
+                    },
+                    inv.vault_id.clone(),
+                    None,
+                )
+            }
         } else {
             let server_url = req
                 .server_url
@@ -513,15 +726,18 @@ pub async fn mount_shared_vault(
                 .filter(|s| !s.is_empty())
                 .ok_or("Shared vault ID is required.")?
                 .to_string();
-            (SyncConfig { server_url, token }, vid)
+            (SyncConfig { server_url, token }, vid, None)
         };
         let dest = mount_vault_path(&app, &vid)?;
         if dest.exists() {
             let _ = std::fs::remove_file(&dest);
         }
-        let (v, _report) = sync::join_vault(&dest, &vid, &password, &cfg)
+        let (mut v, _report) = sync::join_vault(&dest, &vid, &password, &cfg)
             .await
             .map_err(friendly)?;
+        if let Some(m) = joined_membership {
+            v.set_membership(&m).map_err(friendly)?;
+        }
         let name = req
             .display_name
             .as_deref()
@@ -564,6 +780,7 @@ pub async fn mount_shared_vault(
         mount: saved_mount,
         vault: Some(vault),
         error: None,
+        sync_error: None,
         live: live.clone(),
     };
     let view = MountedVaultView::from_state(&st);
@@ -576,7 +793,8 @@ pub async fn mount_shared_vault(
     }
 
     if let Some(cfg) = sync_cfg {
-        start_mount_watcher(app, shared_vault_id, cfg, live);
+        start_mount_watcher(app.clone(), shared_vault_id, cfg, live);
+        shared::restart_status_checks(&app).await;
     }
 
     Ok(view)
@@ -604,7 +822,7 @@ pub async fn unmount_shared_vault(state: State<'_, AppState>, mount_id: String) 
     Ok(())
 }
 
-/// Sync one mounted vault on demand.
+/// Sync one mounted vault on demand (pushes local edits and pulls remote updates).
 pub async fn sync_mounted_vault(
     app: &AppHandle,
     state: &AppState,
@@ -617,7 +835,7 @@ pub async fn sync_mounted_vault(
             .ok_or_else(|| "Mounted vault not found".to_string())?
     };
     let _running = live.begin_manual();
-    let report = {
+    let result = {
         let mut map = state.mounted_vaults.lock().await;
         let st = map
             .get_mut(vault_id)
@@ -632,16 +850,42 @@ pub async fn sync_mounted_vault(
             .map_err(friendly)?
             .ok_or("Sync is not set up for this mounted vault")?;
         let client = SyncClient::from_config(&cfg).map_err(friendly)?;
-        sync::sync_vault(v, &client).await.map_err(friendly)?
+        sync::sync_vault(v, &client).await
+    };
+    let report = match result {
+        Ok(r) => {
+            let mut map = state.mounted_vaults.lock().await;
+            if let Some(st) = map.get_mut(vault_id) {
+                st.sync_error = None;
+            }
+            r
+        }
+        Err(e) => {
+            if handle_mounted_sync_error(app, vault_id, &e).await {
+                return Err(shared::MEMBER_WIPED_MESSAGE.into());
+            }
+            let msg = friendly(e);
+            let mut map = state.mounted_vaults.lock().await;
+            if let Some(st) = map.get_mut(vault_id) {
+                st.sync_error = Some(msg.clone());
+            }
+            return Err(msg);
+        }
     };
     live.wake();
-    if report.applied > 0 || report.conflicts > 0 {
+    if report.applied > 0
+        || report.conflicts > 0
+        || report.conflict_copies > 0
+        || report.rejected > 0
+    {
         let _ = app.emit(
             MOUNTED_VAULT_UPDATED_EVENT,
             MountedVaultUpdateEvent {
                 vault_id: vault_id.to_string(),
                 applied: report.applied,
                 conflicts: report.conflicts,
+                conflict_copies: report.conflict_copies,
+                rejected: report.rejected,
             },
         );
     }
@@ -656,4 +900,38 @@ fn copy_vault_file(src: &Path, dest: &Path) -> CmdResult<()> {
         let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mounted_vault_view_reports_unknown_role_as_none_and_exposes_sync_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Vault::create(dir.path().join("m.vault"), "Team", "pw-12345678").unwrap();
+        let mount = VaultMount {
+            id: VaultMount::new_id(),
+            shared_vault_id: v.vault_id().to_string(),
+            display_name: "Team".into(),
+            link_prefix: "Team".into(),
+            data_key_b64: crypto::b64(&v.export_data_key()),
+            sync_server_url: None,
+            sync_token: None,
+            created_at: 0,
+            modified_at: 0,
+            device_id: String::new(),
+        };
+        let st = MountedVaultState {
+            mount,
+            vault: Some(v),
+            error: None,
+            sync_error: Some("offline".into()),
+            live: Arc::new(LiveSync::default()),
+        };
+        let view = MountedVaultView::from_state(&st);
+        assert!(view.open);
+        assert_eq!(view.sync_role, None);
+        assert_eq!(view.sync_error.as_deref(), Some("offline"));
+    }
 }
