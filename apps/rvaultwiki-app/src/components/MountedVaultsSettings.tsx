@@ -383,6 +383,29 @@ export function MountedVaultsSettings(p: Props) {
                 Copy
               </button>
             </div>
+            {(() => {
+              const unpublished = mounts.filter((m) => m.open && m.sealed_key_id !== keyStatus.key_id);
+              if (unpublished.length === 0) return null;
+              return (
+                <div className="dropbox-publish-hint stack gap-sm">
+                  <div className="small">
+                    <strong>Publish to your mounted shared vaults:</strong> agents need this public key published in each mounted vault before they can drop sealed secrets.
+                  </div>
+                  <div className="row gap-sm wrap">
+                    {unpublished.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className="primary small"
+                        onClick={() => handlePublishKey(m.shared_vault_id, m.display_name)}
+                      >
+                        Publish key to {m.display_name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         ) : (
           <form className="stack gap-sm" onSubmit={handleInitKey}>

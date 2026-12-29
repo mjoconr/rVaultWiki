@@ -593,6 +593,18 @@ export interface MountsReconciledEvent {
   updated: string[];
 }
 
+export interface AvailableVaultView {
+  vault_id: string;
+  name: string;
+  role: "owner" | "member" | string;
+  synced: boolean;
+  can_add: boolean;
+  mounted: boolean;
+  local_only_label: string | null;
+  source_primary_name: string;
+  updated_at: number;
+}
+
 export interface SealedKeyStatus {
   has_private_key: boolean;
   key_id: string | null;

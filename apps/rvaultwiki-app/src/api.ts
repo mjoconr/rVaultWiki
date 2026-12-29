@@ -1,6 +1,7 @@
 // Typed wrappers around the Tauri commands in src-tauri/src/lib.rs.
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AvailableVaultView,
   AttachmentInfo,
   ImportOutcome,
   InviteOutcome,
@@ -90,6 +91,11 @@ export const backend = {
   openVault: (path: string, password: string) => invoke<VaultInfo>("open_vault", { path, password }),
   /** Every vault on this device (incl. removed-from-list ones) and the last opened one. */
   knownVaults: () => invoke<KnownVaults>("known_vaults"),
+  availableVaults: () => invoke<AvailableVaultView[]>("available_vaults"),
+  addAvailableVault: (vaultId: string, password: string) =>
+    invoke<VaultInfo>("add_available_vault", { vaultId, password }),
+  removeDirectoryEntry: (vaultId: string) =>
+    invoke<void>("remove_directory_entry", { vaultId }),
   /** Desktop: add a .vault file from anywhere on disk to the vault list. */
   addExistingVault: (path: string) => invoke<VaultFile>("add_existing_vault", { path }),
   /** Rename in the list; returns the open vault's info when the open vault was renamed. */

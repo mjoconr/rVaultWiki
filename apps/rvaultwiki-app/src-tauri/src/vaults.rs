@@ -27,6 +27,22 @@ use serde::{Deserialize, Serialize};
 pub const REGISTRY_FILE: &str = "vaults.json";
 const CURRENT_VERSION: u32 = 1;
 
+/// Non-secret summary of a vault discovered from another device's synced
+/// primary vault directory (cached for cold-start Lock Screen display; never
+/// contains sync tokens or keys).
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct DiscoveredVault {
+    pub vault_id: String,
+    pub name: String,
+    pub role: String,
+    pub synced: bool,
+    pub mounted: bool,
+    pub local_only_label: Option<String>,
+    pub source_primary_name: String,
+    pub updated_at: i64,
+}
+
 /// What this device remembers about its vaults. Keys are canonical file paths.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -35,6 +51,8 @@ pub struct Registry {
     /// The vault opened most recently (canonical path).
     pub last_path: Option<String>,
     pub entries: BTreeMap<String, Entry>,
+    /// Non-secret display cache of vaults discovered from synced primary directories.
+    pub discovered: Vec<DiscoveredVault>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]

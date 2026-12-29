@@ -212,6 +212,7 @@ pub struct Vault {
     attachments: HashMap<Uuid, Attachment>,
     outline_nodes: HashMap<String, OutlineNode>,
     vault_mounts: HashMap<String, VaultMount>,
+    vault_directory: HashMap<String, VaultDirectoryEntry>,
     index: SearchIndex,
     /// Derived link/secret-flag caches (RAM only; wiped with the vault).
     cache: Mutex<LinkCache>,
@@ -430,6 +431,7 @@ impl Vault {
             attachments: HashMap::new(),
             outline_nodes: HashMap::new(),
             vault_mounts: HashMap::new(),
+            vault_directory: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
             unreadable: Vec::new(),
@@ -495,6 +497,7 @@ impl Vault {
             attachments: HashMap::new(),
             outline_nodes: HashMap::new(),
             vault_mounts: HashMap::new(),
+            vault_directory: HashMap::new(),
             index: SearchIndex::new(),
             cache: Mutex::default(),
             unreadable: Vec::new(),
@@ -566,6 +569,10 @@ impl Vault {
                             // Mounted shared vault records are never indexed in full-text search.
                             self.vault_mounts.insert(m.id.clone(), m);
                         }
+                        RecordPayload::VaultDirectory(e) => {
+                            // Vault directory entries are never indexed in full-text search.
+                            self.vault_directory.insert(e.id.clone(), e);
+                        }
                     }
                 }
                 Ok(Decoded::Unknown(kind)) => {
@@ -623,11 +630,15 @@ impl Vault {
         for m in self.vault_mounts.values_mut() {
             m.zeroize();
         }
+        for d in self.vault_directory.values_mut() {
+            d.zeroize();
+        }
         self.pages.clear();
         self.secrets.clear();
         self.attachments.clear();
         self.outline_nodes.clear();
         self.vault_mounts.clear();
+        self.vault_directory.clear();
         self.meta.zeroize();
         self.index.clear();
         self.cache().clear();
@@ -767,6 +778,7 @@ impl Vault {
             RecordPayload::OutlineRev(r) => r.id.clone(),
             RecordPayload::SealedSecret(s) => s.id.clone(),
             RecordPayload::VaultMount(m) => m.id.clone(),
+            RecordPayload::VaultDirectory(e) => e.id.clone(),
         };
         if inner != record_id {
             return Err(Error::Invalid("record id mismatch".into()));
@@ -776,6 +788,13 @@ impl Vault {
         {
             return Err(Error::Invalid(
                 "vault mount id must start with mount_".into(),
+            ));
+        }
+        if matches!(&payload, RecordPayload::VaultDirectory(_))
+            && !record_id.starts_with(VAULT_DIR_PREFIX)
+        {
+            return Err(Error::Invalid(
+                "vault directory id must start with vdir_".into(),
             ));
         }
         Ok(Decoded::Known(Box::new(payload)))
@@ -2269,7 +2288,8 @@ impl Vault {
             | RecordPayload::OutlineNode(_)
             | RecordPayload::OutlineRev(_)
             | RecordPayload::SealedSecret(_)
-            | RecordPayload::VaultMount(_) => return Ok(false),
+            | RecordPayload::VaultMount(_)
+            | RecordPayload::VaultDirectory(_) => return Ok(false),
         };
         let ts = now_ms();
         let payload = match payload {
@@ -2310,6 +2330,7 @@ impl Vault {
                 || id.starts_with(OUTLINE_REV_PREFIX)
                 || id.starts_with(SEALED_SECRET_PREFIX)
                 || id.starts_with(VAULT_MOUNT_PREFIX)
+                || id.starts_with(VAULT_DIR_PREFIX)
             {
                 continue;
             }
@@ -4340,6 +4361,101 @@ impl Vault {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ synced vault directory
+
+    /// List all synced vault directory entries (`vdir_<vault_id>`) stored in this
+    /// primary vault, sorted by name (case-insensitive) then vault ID.
+    pub fn list_vault_directory(&self) -> Vec<VaultDirectoryEntry> {
+        let mut out: Vec<VaultDirectoryEntry> = self.vault_directory.values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.vault_id.cmp(&b.vault_id))
+        });
+        out
+    }
+
+    pub fn get_vault_directory_entry(&self, vault_id: &str) -> Option<&VaultDirectoryEntry> {
+        self.vault_directory
+            .get(&VaultDirectoryEntry::record_id(vault_id))
+    }
+
+    /// Save (create or update) a vault directory entry (`vdir_<vault_id>`) in this
+    /// primary vault. Only allowed on non-member vaults. Standalone entries never
+    /// contain a data key.
+    pub fn save_vault_directory_entry(
+        &mut self,
+        mut entry: VaultDirectoryEntry,
+    ) -> Result<VaultDirectoryEntry> {
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only private/owner vaults can maintain a vault directory".into(),
+            ));
+        }
+        entry.vault_id = entry.vault_id.trim().to_string();
+        if !valid_vault_id(&entry.vault_id) {
+            return Err(Error::Invalid("invalid directory vault id".into()));
+        }
+        entry.id = VaultDirectoryEntry::record_id(&entry.vault_id);
+        entry.name = entry.name.trim().to_string();
+        if entry.name.is_empty() {
+            return Err(Error::Invalid(
+                "directory vault name cannot be empty".into(),
+            ));
+        }
+        entry.role = entry.role.trim().to_lowercase();
+        if entry.role != "owner" && entry.role != "member" {
+            return Err(Error::Invalid(
+                "directory entry role must be 'owner' or 'member'".into(),
+            ));
+        }
+        if let Some(ref url) = entry.sync_server_url {
+            if !url.trim().is_empty() {
+                validate_server_url(url)?;
+            }
+        }
+        entry.sync_server_url = entry
+            .sync_server_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        entry.sync_token = entry
+            .sync_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        entry.source_device_name = entry
+            .source_device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let ts = self.next_timestamp(&entry.id)?;
+        entry.updated_at = ts;
+        entry.device_id = self.device_id.clone();
+
+        self.store_local(&entry.id, &RecordPayload::VaultDirectory(entry.clone()), ts)?;
+        self.vault_directory.insert(entry.id.clone(), entry.clone());
+        Ok(entry)
+    }
+
+    /// Tombstone and remove a vault directory entry (`vdir_<vault_id>`).
+    /// Never touches any local vault file.
+    pub fn delete_vault_directory_entry(&mut self, vault_id: &str) -> Result<()> {
+        if self.is_member_vault() {
+            return Err(Error::Invalid(
+                "only private/owner vaults can edit a vault directory".into(),
+            ));
+        }
+        let id = VaultDirectoryEntry::record_id(vault_id.trim());
+        if !self.vault_directory.contains_key(&id) {
+            return Err(Error::NotFound(format!("vault directory entry {id}")));
+        }
+        self.store_tombstone(&id)?;
+        if let Some(mut e) = self.vault_directory.remove(&id) {
+            e.zeroize();
+        }
+        Ok(())
+    }
+
     /// Deterministic conflict revision when one side tombstoned an `OutlineNode`
     /// while another side edited it.
     fn store_outline_tombstone_conflict_rev(
@@ -4587,5 +4703,61 @@ mod unlinked_tests {
             serde_json::from_str(r#"{"open_tab_page_ids":[],"active_tab_page_id":null}"#).unwrap();
         assert!(legacy.open_extra_tabs.is_empty());
         assert_eq!(legacy.active_extra_tab_key, None);
+    }
+
+    #[test]
+    fn vault_directory_round_trip_search_exclusion_and_no_data_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary.vault");
+        let mut primary = Vault::create(&path, "Primary", "pw-12345678").unwrap();
+
+        let saved = primary
+            .save_vault_directory_entry(VaultDirectoryEntry {
+                id: String::new(),
+                vault_id: "11111111-1111-4111-8111-111111111111".into(),
+                name: "Work Wiki".into(),
+                role: "owner".into(),
+                sync_server_url: Some("https://sync.example.com/".into()),
+                sync_token: Some("tok-standalone-secret".into()),
+                mounted: false,
+                source_device_name: Some("Mac".into()),
+                updated_at: 0,
+                device_id: String::new(),
+            })
+            .unwrap();
+        assert_eq!(saved.id, "vdir_11111111-1111-4111-8111-111111111111");
+        assert_eq!(
+            saved.sync_server_url.as_deref(),
+            Some("https://sync.example.com")
+        );
+
+        // Standalone entries must NEVER carry a data key in their serialized payload.
+        let json = serde_json::to_string(&RecordPayload::VaultDirectory(saved.clone())).unwrap();
+        assert!(!json.contains("data_key"));
+        assert!(!json.contains("data_key_b64"));
+
+        // Never indexed in full-text search.
+        assert!(primary.search("Work Wiki", 10).is_empty());
+        assert!(primary.search("tok-standalone-secret", 10).is_empty());
+
+        // Survives close + reopen.
+        drop(primary);
+        let mut reopened = Vault::open(&path, "pw-12345678").unwrap();
+        let list = reopened.list_vault_directory();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].vault_id, "11111111-1111-4111-8111-111111111111");
+        assert_eq!(list[0].name, "Work Wiki");
+        assert_eq!(list[0].role, "owner");
+        assert!(!list[0].mounted);
+        assert!(list[0].has_sync());
+
+        // Delete tombstones the entry.
+        reopened
+            .delete_vault_directory_entry("11111111-1111-4111-8111-111111111111")
+            .unwrap();
+        assert!(reopened.list_vault_directory().is_empty());
+        drop(reopened);
+        let reopened2 = Vault::open(&path, "pw-12345678").unwrap();
+        assert!(reopened2.list_vault_directory().is_empty());
     }
 }

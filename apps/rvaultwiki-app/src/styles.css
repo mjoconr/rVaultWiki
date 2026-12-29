@@ -595,6 +595,41 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
   padding: 2px 8px;
 }
 
+.sidebar-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.sidebar-collapse-btn:hover { background: rgba(127, 127, 127, 0.12); }
+.sidebar-chevron {
+  display: inline-block;
+  width: 12px;
+  font-size: 11px;
+  color: var(--muted);
+  flex: 0 0 auto;
+}
+.app.phone .sidebar button.sidebar-collapse-btn {
+  min-height: 36px;
+}
+.available-vaults { margin-top: 12px; }
+.available-vaults.compact { margin: 12px 0 6px; }
+.available-add-form { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+.dropbox-publish-hint {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--accent-soft);
+}
 .sidebar-pages-head {
   flex-shrink: 0;
   border-top: 1px solid var(--border, rgba(128, 128, 128, 0.2));

@@ -14,6 +14,7 @@
 //!   `reveal_secret` / `copy_secret` fail with [`SECRET_AUTH_REQUIRED`] until
 //!   `authorize_secret_access` succeeds.
 
+mod directory;
 mod live_sync;
 mod mounts;
 mod outliner;
@@ -182,6 +183,7 @@ fn today() -> LocalDay {
 pub(crate) struct AppState {
     pub(crate) vault: Mutex<Option<Vault>>,
     pub(crate) mounted_vaults: Mutex<HashMap<String, mounts::MountedVaultState>>,
+    pub(crate) directory: Mutex<directory::DirectoryCache>,
     pub(crate) sealed_keypair: StdMutex<Option<rvaultwiki_core::sealed::SealedKeypair>>,
     last_activity: StdMutex<Instant>,
     /// Idle minutes before auto-lock (from the vault's UI state).
@@ -207,6 +209,7 @@ impl Default for AppState {
         Self {
             vault: Mutex::new(None),
             mounted_vaults: Mutex::new(HashMap::new()),
+            directory: Mutex::new(directory::DirectoryCache::default()),
             sealed_keypair: StdMutex::new(None),
             last_activity: StdMutex::new(Instant::now()),
             auto_lock_minutes: AtomicU32::new(10),
@@ -245,6 +248,8 @@ impl AppState {
             shared::restart_status_checks(app).await;
             // Automatically open any mounted shared vaults stored in this primary vault.
             mounts::open_all_mounts(app).await;
+            // Flush pending directory updates and refresh available vaults from this primary vault.
+            directory::on_vault_unlocked(app).await;
         }
     }
 
@@ -821,13 +826,20 @@ async fn rename_known_vault(
             _ => None,
         }
     };
-    update_registry(&app, |r, _| {
+    let renamed_vid = update_registry(&app, |r, _| {
         if renamed_open.is_some() {
-            vaults::set_name(r, &path, &label)
+            vaults::set_name(r, &path, &label);
         } else {
-            vaults::set_label(r, &path, &label)
+            vaults::set_label(r, &path, &label);
         }
+        r.entries.get(&path).and_then(|e| e.vault_id.clone())
     })?;
+    if let Some(ref vid) = renamed_vid {
+        directory::record_rename(&app, &state, vid, &label).await;
+    }
+    if renamed_open.is_some() {
+        directory::record_current_vault(&app, &state).await;
+    }
     Ok(renamed_open)
 }
 
@@ -844,7 +856,15 @@ async fn forget_vault(app: AppHandle, state: State<'_, AppState>, path: String) 
     if open.as_deref() == Some(path.as_str()) {
         return Err("That vault is open — switch to another vault (or lock) first.".into());
     }
-    update_registry(&app, |r, dir| vaults::remove(r, dir, &path))
+    let removed_vid = update_registry(&app, |r, dir| {
+        let vid = r.entries.get(&path).and_then(|e| e.vault_id.clone());
+        vaults::remove(r, dir, &path);
+        vid
+    })?;
+    if let Some(vid) = removed_vid {
+        directory::record_removed(&app, &state, &vid).await;
+    }
+    Ok(())
 }
 
 /// Check that `path` is a `.vault` file directly inside the app's vault folder.
@@ -952,6 +972,7 @@ async fn create_vault(
     .map_err(friendly)?;
     let i = info(&v);
     state.set_vault(v).await;
+    directory::record_current_vault(&app, &state).await;
     after_password_unlock(&app, &state).await;
     Ok(i)
 }
@@ -2119,6 +2140,7 @@ async fn set_sync_config(
     })?;
     // New server / token: point the live-sync watcher at it.
     live_sync::restart(&app).await;
+    directory::record_current_vault(&app, &state).await;
     Ok(())
 }
 
@@ -2126,6 +2148,7 @@ async fn set_sync_config(
 async fn clear_sync_config(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     with_vault!(state, v => v.clear_sync_config().map_err(friendly))?;
     live_sync::restart(&app).await; // sync is off now: this just stops the watcher
+    directory::record_current_vault(&app, &state).await;
     Ok(())
 }
 
@@ -2167,6 +2190,8 @@ async fn sync_now(
     state.live.wake();
     // Reconcile mounted shared vaults in case this sync added, changed, or removed any.
     mounts::reconcile_mounts(&app).await;
+    // Refresh the synced vault directory in case this sync brought entries from other devices.
+    directory::refresh_from_primary(&app, &state).await;
     Ok(report)
 }
 
@@ -2231,6 +2256,7 @@ async fn join_remote(
             v.ensure_default_page().map_err(friendly)?;
             let i = info(&v);
             state.set_vault(v).await;
+            directory::record_current_vault(app, state).await;
             after_password_unlock(app, state).await;
             Ok(i)
         }
@@ -2918,6 +2944,9 @@ pub fn run() {
             mounts::list_mounted_vaults,
             mounts::mount_shared_vault,
             mounts::unmount_shared_vault,
+            directory::available_vaults,
+            directory::add_available_vault,
+            directory::remove_directory_entry,
             outliner::list_outlines,
             outliner::get_outline_tree,
             outliner::add_outline_node,

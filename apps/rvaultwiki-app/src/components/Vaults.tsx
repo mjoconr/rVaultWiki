@@ -5,13 +5,187 @@
 // chosen one (with its own Touch ID / Face ID / PIN / master password). The
 // app remembers the last opened vault and starts on it.
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
-import type { KnownVaults, VaultFile, VaultInfo } from "../types";
+import type { AvailableVaultView, KnownVaults, VaultFile, VaultInfo } from "../types";
+import { PasswordInput } from "./PasswordInput";
 
 const NEW = "__new__";
 const OPEN = "__open__";
 const MANAGE = "__manage__";
+
+/** Vaults discovered from synced primary vault directories on other devices. */
+export function useAvailableVaults(): {
+  available: AvailableVaultView[];
+  reload: () => Promise<AvailableVaultView[]>;
+} {
+  const [available, setAvailable] = useState<AvailableVaultView[]>([]);
+  const reload = useCallback(async () => {
+    try {
+      const list = await backend.availableVaults();
+      setAvailable(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }, []);
+  useEffect(() => {
+    void reload();
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    listen("vault-directory-updated", () => {
+      if (alive) void reload();
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [reload]);
+  return { available, reload };
+}
+
+/**
+ * Renders vaults discovered from other devices' synced primary vault directories.
+ * Synced vaults get an "Add" button that downloads like pairing and asks for
+ * the vault's master password once; local-only vaults show "<device> only (not synced)".
+ */
+export function AvailableVaultsSection(p: {
+  available: AvailableVaultView[];
+  onReload: () => Promise<unknown>;
+  onAdded?: (v: VaultInfo) => void;
+  allowRemove?: boolean;
+  compact?: boolean;
+}) {
+  const [addingId, setAddingId] = useState<string | null>(null);
+  const [pw, setPw] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  if (p.available.length === 0) return null;
+
+  const submitAdd = async (v: AvailableVaultView) => {
+    if (!pw) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const opened = await backend.addAvailableVault(v.vault_id, pw);
+      setAddingId(null);
+      setPw("");
+      await p.onReload();
+      p.onAdded?.(opened);
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeEntry = async (v: AvailableVaultView) => {
+    setBusy(true);
+    setErr("");
+    try {
+      await backend.removeDirectoryEntry(v.vault_id);
+      await p.onReload();
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={p.compact ? "available-vaults compact" : "available-vaults"}>
+      <h4 className="vault-hidden-head">Available on your other devices</h4>
+      <ul className="vault-list">
+        {p.available.map((v) => (
+          <li key={v.vault_id}>
+            <div className="vault-row">
+              <div className="vault-main">
+                <b>{v.name}</b>{" "}
+                {v.role === "member" && <span className="tag">Shared (member)</span>}
+                {v.mounted && <span className="tag">Mounted</span>}
+                {v.local_only_label && <span className="tag">{v.local_only_label}</span>}
+                <div className="small muted">
+                  From {v.source_primary_name}
+                  {v.synced && !v.can_add ? " · Unlock primary vault to add" : ""}
+                </div>
+              </div>
+              <div className="row wrap vault-actions">
+                {v.synced && v.can_add && addingId !== v.vault_id && (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => {
+                      setAddingId(v.vault_id);
+                      setPw("");
+                      setErr("");
+                    }}
+                  >
+                    Add
+                  </button>
+                )}
+                {p.allowRemove && (
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={busy}
+                    title="Removes from synced directory only; never deletes any local vault file"
+                    onClick={() => void removeEntry(v)}
+                  >
+                    Remove
+                  </button>
+                )}
+              </div>
+            </div>
+            {addingId === v.vault_id && (
+              <form
+                className="available-add-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitAdd(v);
+                }}
+              >
+                <div className="small muted">
+                  Enter the master password for <b>{v.name}</b> once to download and unlock it on this device.
+                </div>
+                <div className="row gap-sm">
+                  <PasswordInput
+                    autoFocus
+                    value={pw}
+                    onChange={(e) => setPw(e.target.value)}
+                    placeholder="Master password"
+                  />
+                  <button className="primary" type="submit" disabled={busy || !pw}>
+                    {busy ? "Adding…" : "Download & Unlock"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setAddingId(null);
+                      setPw("");
+                      setErr("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </li>
+        ))}
+      </ul>
+      {err && <p className="error">{err}</p>}
+    </div>
+  );
+}
 
 /** Vault list + "which one to offer first", reloadable after changes. */
 export function useKnownVaults(): { known: KnownVaults | null; reload: () => Promise<KnownVaults | null> } {
@@ -103,9 +277,12 @@ export function VaultManager(p: {
   onSwitch: (path: string) => void;
   /** The open vault was renamed (its new info). */
   onRenamedOpen?: (v: VaultInfo) => void;
+  /** A discovered vault from another device was added & unlocked. */
+  onAddedVault?: (v: VaultInfo) => void;
   onNew?: () => void;
   onOpenExisting?: () => void;
 }) {
+  const { available, reload: reloadAvailable } = useAvailableVaults();
   const [renaming, setRenaming] = useState<string | null>(null);
   const [label, setLabel] = useState("");
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
@@ -228,6 +405,15 @@ export function VaultManager(p: {
           );
         })}
       </ul>
+      <AvailableVaultsSection
+        available={available}
+        onReload={async () => {
+          await p.reload();
+          await reloadAvailable();
+        }}
+        onAdded={p.onAddedVault}
+        allowRemove={Boolean(p.openPath)}
+      />
       {hidden.length > 0 && (
         <>
           <h4 className="vault-hidden-head">Removed from the list</h4>
