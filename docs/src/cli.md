@@ -2,6 +2,9 @@
 
 `rvaultwiki-cli` is a headless command-line tool for encrypted outline pages and the sealed secret drop-box. It is meant for AI agents and scripts that run without a screen. It is included in the `rvaultwiki-tools-*` release archives and is also available as a standalone download; see [Installing rVaultWiki and downloads](install.md#command-line-tools). You can also [build it from source](developers.md#building-rvaultwiki-cli).
 
+- [Installing the CLI](cli-install.md): download and verify a release.
+- [Sharing a to-do outline with an agent](agent-workflow.md): a complete setup and example workflow.
+
 ## Global options
 
 | Option | Environment variable | Meaning |
@@ -12,12 +15,15 @@
 | `-h`, `--help` | | Print help, including examples for each command |
 | `-V`, `--version` | | Print the version |
 
+Global options can go before or after the command. Because `--key-file` also reads `RVAULTWIKI_KEY_FILE`, check that this variable is not set to another vault's key before running `init` or `join`.
+
 Without `--key-file`, the CLI asks for the vault password when run in a terminal. In non-interactive mode (for example when an agent runs it), `--key-file` is required.
 
 ## Key files and locking
 
 - `init --write-key-file <path>` (or `init` with `--key-file`) writes the vault's data key as hex with `0600` permissions on Unix. `join` writes the key to `--key-file` as well.
 - A key file opens the vault without the master password, so protect it like the password: keep it readable only by the account that runs the agent, and never commit it.
+- `init` and `join` write over a key file if the given path already exists, so use a new path for each vault. There is no command to create a key file later for an existing vault; keep the one created by `init` or `join`.
 - Every command takes an exclusive operating-system lock on `<vault>.lock` while it runs, so two CLI processes cannot write the same vault at the same time.
 
 ## Exit codes
@@ -26,7 +32,22 @@ Without `--key-file`, the CLI asks for the vault password when run in a terminal
 |---|---|
 | `0` | Success |
 | `1` | Error (the message is printed to stderr, or in the JSON `error` field) |
-| `2` | Optimistic concurrency conflict: the item changed since the `--expect-rev` you gave. With `--json`, `data` holds the current item and the saved conflict revision |
+| `2` | Optimistic concurrency conflict: the item changed since the `--expect-rev` you gave. With `--json`, `data` holds the current item (`data.current`) and the saved conflict revision (`data.conflict_rev`). Invalid command-line usage also exits with `2`, but prints a usage error instead |
+
+In JSON output, `data` is omitted when there is no data, and `error` is omitted on success.
+
+## Identifiers
+
+| Prefix | Identifies | Where to find it |
+|---|---|---|
+| `node_` | An outline page or an item in it | `list`, `read`, and `data.node.id` after `add`. A root outline's `outline_id` is its own node ID; pass it to `--outline`. |
+| `rev_` | One revision of an outline item | An item's `head_rev`, or `timeline`. Pass the current `head_rev` to `--expect-rev`. |
+| `ssec_` | A [sealed secret](sealed-secrets.md) | `secret_id` after depositing, or `secret list` |
+| `mount_` | A [mount](shared-vaults.md#mounted-shared-vaults) stored in a primary vault | Used internally by the app. The CLI has no mount commands. |
+
+Use the full IDs printed by the CLI. The shortened IDs in the examples on this page, such as `node_123`, are placeholders.
+
+Commands save to the local vault. Run [`sync`](#sync) to exchange changes with other devices.
 
 ## Commands
 
@@ -39,7 +60,9 @@ rvaultwiki-cli --vault team.vault --key-file team.key init --name "Team Hub"
 rvaultwiki-cli --vault team.vault init --name "Team Hub" --write-key-file team.key
 ```
 
-With a key file, `init` sets a random vault password and stores the data key in the key file. Without one, in a terminal, it asks for a new vault password.
+With a key file, `init` sets a random vault password, which is not shown, and stores the data key in the key file. Without one, in a terminal, it asks for a new vault password.
+
+`init` creates a local vault. The CLI has no command to connect a vault to a sync server afterwards. To share an outline between the app and an agent, create the vault in the app and have the agent use `join`; see [sharing a to-do outline with an agent](agent-workflow.md).
 
 ### join
 
@@ -49,7 +72,7 @@ Join a shared vault by redeeming a `rvault-join:v1:` member invite. Standard inp
 printf '%s\n%s\n' "$INVITE" "$PASS" | rvaultwiki-cli --vault team.vault --key-file team.key join --server https://sync.example.com --label "Agent A"
 ```
 
-`--label` is an optional device or agent label recorded on the sync server.
+`--label` is an optional device or agent label recorded on the sync server. The agent needs both the invite and the password; see [give the agent access](agent-workflow.md#give-the-agent-access) for ways to enter them. `join` trims whitespace from the start and end of both lines and skips empty lines. The server address must use `https://`, except for localhost, local network and Tailscale addresses.
 
 ### sync
 
@@ -59,7 +82,9 @@ Pull, merge and push encrypted records with the configured sync server.
 rvaultwiki-cli --vault team.vault --key-file team.key sync --json
 ```
 
-Most commands only change the local vault. Run `sync` after making changes so other devices see them. `changes-since` pulls first (unless `--no-sync`), and `secret drop` syncs afterwards (unless `--no-sync`).
+It prints how many records were pushed, pulled and applied, and how many conflicts occurred. Local vaults created with `init` have no sync settings, so `sync` returns an error for them.
+
+Most commands only change the local vault. For example, `list`, `read` and `timeline` show only local data. Run `sync` after making changes so other devices see them. `changes-since` pulls first (unless `--no-sync`), and `secret drop` syncs afterwards (unless `--no-sync`).
 
 ### list
 
@@ -69,6 +94,8 @@ List outline items, optionally filtered.
 rvaultwiki-cli --vault team.vault --key-file team.key list
 rvaultwiki-cli --vault team.vault --key-file team.key list --outline node_abc --status open --json
 ```
+
+`list` prints a flat list, for example `node_…  [open]  Update the installation guide  (rev: rev_…)`. To see the hierarchy, use `read`.
 
 Options: `--outline <OUTLINE>` (root outline ID), `--status <STATUS>` (`open`, `decided`, `done`, `blocked`, `info`), `--include-deleted`.
 
@@ -80,6 +107,8 @@ Read an outline tree, or a subtree.
 rvaultwiki-cli --vault team.vault --key-file team.key read
 rvaultwiki-cli --vault team.vault --key-file team.key read --node node_abc --depth 2 --json
 ```
+
+With `--json`, the outline pages are in `data.roots`; each entry has a `node` and a list of `children`.
 
 Options: `--node <NODE>` (omit to read all outline pages), `--depth <DEPTH>` (`0` = root only). The output includes each item's `head_rev`, which you pass to `--expect-rev`.
 
@@ -107,6 +136,8 @@ printf '%s\n' "$SECRET" | rvaultwiki-cli --vault team.vault --key-file team.key 
 ```
 
 `edit` accepts the same `--attach-secret` options as `add`.
+
+Each saved change creates a new revision. With `--json`, read the new one from `data.node.head_rev` before making a further change to the same item. `edit` changes text only; use `status` or `move` for other changes.
 
 ### move
 
@@ -139,7 +170,7 @@ Options: `--since <SINCE>` (ISO-8601 timestamp or Unix milliseconds), `--cursor 
 
 ### timeline
 
-Load outline revision history, newest first.
+Load outline revision history, newest first. The timeline shows each revision's time, operation, author, item, revision ID and a summary, with word differences for edits. Use `--limit` and `--offset` to page through it. See [timeline and diffs](outlines.md#timeline-and-diffs) for the same history in the app.
 
 ```bash
 rvaultwiki-cli --vault team.vault --key-file team.key timeline --limit 20
@@ -161,7 +192,7 @@ Give `--before <TIME>` and/or `--keep-per-node <N>`. Unsynced revisions, unresol
 
 ### delete and restore
 
-Soft-delete an item, or restore a soft-deleted one.
+Soft-delete an item, or restore a soft-deleted one. To find deleted items, use `list --include-deleted`. To bring back an earlier version of an item's text, open **Timeline** in the app and use **Restore**; alternatively, pass the earlier text to `edit`.
 
 ```bash
 rvaultwiki-cli --vault team.vault --key-file team.key delete node_123 --author "Agent A"
@@ -207,6 +238,8 @@ List non-secret metadata for deposited sealed secrets. It never unseals anything
 rvaultwiki-cli --vault team.vault --key-file team.key secret list --node node_123 --json
 ```
 
+Omit `--node` to list all waiting sealed secrets. The list shows IDs, times, item IDs, labels, authors and the start of the key fingerprint.
+
 The agent CLI has **no command to reveal or unseal** a sealed secret. Only the owner, in the app, can open deposited secrets.
 
 ## Recommended agent workflow
@@ -225,3 +258,5 @@ generate-password | rvaultwiki-cli --vault team.vault --key-file team.key secret
 ```
 
 Always pin the owner's fingerprint that you received through a trusted channel. Do not copy a fingerprint from the shared vault itself.
+
+See also the [safety notes](agent-workflow.md#safety-notes).

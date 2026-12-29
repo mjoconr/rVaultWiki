@@ -19,7 +19,7 @@ The self-hosted rVaultSync server sees only ciphertext, record IDs, timestamps a
 - A shared vault has its own key. Members of a shared vault never receive your primary vault's key.
 - A mount record (`mount_`) is stored encrypted inside your primary vault and holds what is needed to open the shared vault, so your other devices can open mounts automatically.
 - Cross-vault links are one-way: pages in a mounted shared vault never suggest or reveal titles from your primary vault.
-- Revoking a member revokes that member's sync token, and the member's device deletes its local copy when it sees the revocation. Revocation does not rotate the shared vault's data key, so a revoked member who kept an earlier copy could still read that copy. Change secrets that such a member could read.
+- Revoking a member revokes that member's sync token. The app deletes the local copy of a vault opened directly only if it is confirmed as a member vault; owner copies and vaults with an unknown role are kept. See [revoking access](shared-vaults.md#revoking-access). Revocation does not rotate the shared vault's data key, so a revoked member who kept an earlier copy could still read that copy. Change secrets that such a member could read.
 
 ## Sealed secret drop-box
 
