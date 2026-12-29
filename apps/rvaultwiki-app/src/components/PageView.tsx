@@ -76,5 +76,13 @@ export function PageView(props: Props) {
     }
   };
 
-  return <div className="page-view markdown" ref={root} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+  // Start no text selection when pressing a link; clicking it navigates.
+  const onMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !(e.target instanceof Element) || !e.target.closest("a")) return;
+    e.preventDefault();
+    const selection = window.getSelection();
+    if (selection && root.current?.contains(selection.anchorNode)) selection.removeAllRanges();
+  };
+
+  return <div className="page-view markdown" ref={root} onMouseDown={onMouseDown} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
 }

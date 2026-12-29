@@ -3,6 +3,7 @@ import type { AttachmentInfo, LinkSpan, SecretCandidate, SecretView } from "../t
 import { cleanSecretLabel, htmlToMarkdown } from "../lib/markdown";
 import { createSmartPunctuationGuard } from "../lib/smartPunctuation";
 import { isResolvedLink } from "../lib/outlineLinks";
+import { EditorGeometry, type TextHit, type TextRow } from "../lib/editorGeometry";
 import { hasMod, modKey } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
@@ -483,6 +484,29 @@ function offsetAtPoint(root: HTMLElement, x: number, y: number): number | null {
   return null;
 }
 
+/** Map a pointer hit in the displayed text to the character actually clicked. */
+function hitToStored(v: FoldedView, hit: TextHit): number {
+  if (hit.char < 0) return toStored(v, hit.offset, "end");
+  if (hit.right) return toStored(v, hit.offset, "end", "before");
+  return toStored(v, hit.offset, "start", "after");
+}
+
+/** The word under the pointer, without crossing hidden boundaries between links. */
+function hitWord(v: FoldedView, hit: TextHit): { start: number; end: number } | null {
+  const text = v.text;
+  const at = hit.char;
+  if (at < 0) return null;
+  const barriers = new Set(v.folds.filter(isLinkMarker).map((f) => f.ds));
+  const barrier = (d: number) => barriers.has(d);
+  const word = (d: number) => isWordChar(text[d]);
+  if (!word(at)) return null;
+  let s = at;
+  let e = at + 1;
+  while (s > 0 && word(s - 1) && !barrier(s)) s -= 1;
+  while (e < text.length && word(e) && !barrier(e)) e += 1;
+  return { start: toStored(v, s, "start", "after"), end: toStored(v, e, "end", "before") };
+}
+
 /** Find secret chips and http(s) URLs in the (folded) view text. */
 function inlineTargets(view: FoldedView): { s: number; e: number; cls: string; action: Action }[] {
   const text = view.text;
@@ -669,6 +693,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
 
   /** Apply what the text area now shows to the page text. */
   const commitView = (next: string, caret: number) => {
+    cancelCorrection();
     const v = viewRef.current;
     const el = ta.current;
     const r = v.folds.length === 0 ? { stored: next, caret } : applyViewEdit(props.value, v, next, caret);
@@ -750,35 +775,455 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     }
   });
 
+  type WordRange = { start: number; end: number };
+  interface PointerGesture {
+    id: number;
+    touch: boolean;
+    x: number;
+    y: number;
+    lastX: number;
+    lastY: number;
+    time: number;
+    value: string;
+    view: FoldedView;
+    hit: TextHit;
+    anchor: number;
+    count: number;
+    shift: boolean;
+    moved: boolean;
+    word: WordRange | null;
+    line: WordRange | null;
+    cancelled: boolean;
+    mayDragText: boolean;
+  }
+  const gesture = useRef<PointerGesture | null>(null);
+  const previousPress = useRef<PointerGesture | null>(null);
+  /** iOS may focus the text area after the touch has ended. */
+  const pendingTouch = useRef<PointerGesture | null>(null);
+  const pendingTouchTimer = useRef<number | null>(null);
+  const correctionFrame = useRef<number | null>(null);
+  const vertical = useRef<{
+    goal: number;
+    start: number;
+    end: number;
+    direction: Caret["direction"];
+    value: string;
+    wrappedEnd: boolean;
+  } | null>(null);
+
+  const cancelCorrection = () => {
+    if (correctionFrame.current !== null) {
+      window.cancelAnimationFrame(correctionFrame.current);
+      correctionFrame.current = null;
+    }
+  };
+
+  const hasWikiLinks = () => props.links.some((l) => l.explicit && isResolvedLink(l));
+
+  const geometry = (): EditorGeometry | null => {
+    const root = back.current;
+    const el = ta.current;
+    if (!root || !el || el.value !== viewRef.current.text) return null;
+    if (root.scrollTop !== el.scrollTop) root.scrollTop = el.scrollTop;
+    if (root.scrollLeft !== el.scrollLeft) root.scrollLeft = el.scrollLeft;
+    return new EditorGeometry(root, viewRef.current.text);
+  };
+
+  /** Restore a page-text selection without changing the text or its undo history. */
+  const writeCaret = (el: HTMLTextAreaElement, caret: Caret, repaint = false) => {
+    const v = viewRef.current;
+    if (composing.current || el.value !== v.text) return;
+    const len = valueRef.current.length;
+    const st = Math.max(0, Math.min(caret.start, len));
+    const en = Math.max(st, Math.min(caret.end, len));
+    const a = toView(v, st, st === en ? "end" : "start");
+    const b = st === en ? a : toView(v, en, "end");
+    const top = el.scrollTop;
+    const left = el.scrollLeft;
+    // WebKit can retain the highlight painted before the markers were revealed.
+    if (repaint && a !== b && a === el.selectionStart && b === el.selectionEnd) {
+      el.setSelectionRange(a, a);
+    }
+    if (repaint || el.selectionStart !== a || el.selectionEnd !== b ||
+        (a !== b && el.selectionDirection !== caret.direction)) {
+      el.setSelectionRange(a, b, caret.direction);
+    }
+    if (el.scrollTop !== top) el.scrollTop = top;
+    if (el.scrollLeft !== left) el.scrollLeft = left;
+    if (back.current) {
+      back.current.scrollTop = el.scrollTop;
+      back.current.scrollLeft = el.scrollLeft;
+    }
+    lastCaret.current = a;
+    knownCaret.current = null;
+    rememberCaret(caret);
+  };
+
+  const ensureCaretVisible = (el: HTMLTextAreaElement, focus: number) => {
+    const g = geometry();
+    if (!g) return;
+    const d = toView(viewRef.current, focus, "end");
+    const row = g.rowAt(d);
+    const top = g.originY + row.row * g.lineHeight;
+    const rect = el.getBoundingClientRect();
+    const upper = rect.top + el.clientTop;
+    const lower = upper + el.clientHeight;
+    if (top < upper) el.scrollTop -= upper - top;
+    else if (top + g.lineHeight > lower) el.scrollTop += top + g.lineHeight - lower;
+    g.root.scrollTop = el.scrollTop;
+  };
+
+  const placeCaret = (caret: Caret, repaint = false, keyboard = false) => {
+    const el = ta.current;
+    if (!el || composing.current || el.value !== viewRef.current.text) return;
+    cancelCorrection();
+    writeCaret(el, caret, repaint);
+    if (setActiveFrom(caret, valueRef.current) || pendingCaret.current) {
+      pendingCaret.current = {
+        caret,
+        top: el.scrollTop,
+        left: el.scrollLeft,
+        displayOnly: true,
+      };
+    }
+    const value = valueRef.current;
+    correctionFrame.current = window.requestAnimationFrame(() => {
+      correctionFrame.current = null;
+      if (ta.current !== el || document.activeElement !== el || composing.current ||
+          gesture.current || valueRef.current !== value || el.value !== viewRef.current.text) return;
+      writeCaret(el, caret, repaint);
+      if (keyboard) ensureCaretVisible(el, caret.direction === "backward" ? caret.start : caret.end);
+    });
+  };
+
+  /** Extend a selection from a page-text anchor to a displayed hit. */
+  const extendCaret = (anchor: number, hit: TextHit, v: FoldedView): Caret => {
+    const focus = hitToStored(v, hit);
+    const a = toView(v, anchor, "end");
+    const b = hit.offset;
+    if (anchor === focus) return { start: anchor, end: anchor, direction: "forward" };
+    let start = Math.min(anchor, focus);
+    let end = Math.max(anchor, focus);
+    if (a !== b) {
+      // Include both markers when the selection covers a complete displayed link.
+      for (const l of v.hiddenLinks ?? []) {
+        if (Math.min(a, b) <= l.ds && Math.max(a, b) >= l.de) {
+          start = Math.min(start, l.s);
+          end = Math.max(end, l.e);
+        }
+      }
+    }
+    const backward = focus < anchor;
+    return { start, end, direction: backward ? "backward" : "forward" };
+  };
+
+  const beginPointer = (e: React.PointerEvent<HTMLTextAreaElement>) => {
+    cancelCorrection();
+    vertical.current = null;
+    if (!e.isPrimary) return;
+    if (pendingTouch.current) {
+      if (document.activeElement === e.currentTarget) completePendingTouch();
+      else {
+        pendingTouch.current = null;
+        mouseHeld.current = false;
+      }
+    }
+    if (gesture.current) finishPointer();
+
+    const el = e.currentTarget;
+    const touch = e.pointerType !== "mouse";
+    if (!touch && e.button !== 0) return;
+
+    if (pointerTimer.current !== null) {
+      window.clearTimeout(pointerTimer.current);
+      pointerTimer.current = null;
+    }
+    if (!touch || hasWikiLinks()) mouseHeld.current = true;
+
+    if (composing.current || !hasWikiLinks()) {
+      previousPress.current = null;
+      return;
+    }
+    // Scrollbar presses do not select text.
+    const rect = el.getBoundingClientRect();
+    if (!touch && (e.clientX >= rect.left + el.clientLeft + el.clientWidth ||
+        e.clientY >= rect.top + el.clientTop + el.clientHeight)) {
+      previousPress.current = null;
+      return;
+    }
+    const g = geometry();
+    if (!g) return;
+    const v = viewRef.current;
+    const hit = g.hit(e.clientX, e.clientY);
+    const at = hitToStored(v, hit);
+    const now = Date.now();
+    const prev = previousPress.current;
+    const repeated = !!prev && prev.value === valueRef.current && prev.touch === touch &&
+      now - prev.time < 500 && Math.hypot(e.clientX - prev.x, e.clientY - prev.y) <= (touch ? 12 : 5);
+
+    const initial = readCaret(el);
+    const initialAnchor = initial.direction === "backward" ? initial.end : initial.start;
+    const count = repeated && prev && !e.shiftKey ? Math.min(3, prev.count + 1) : 1;
+    let anchor = at;
+    if (e.shiftKey && document.activeElement === el) anchor = initialAnchor;
+
+    const line = activeLinkLines(valueRef.current, at, at);
+    let word = hitWord(v, hit);
+    let tripleLine: WordRange = {
+      start: line.start,
+      end: line.end < valueRef.current.length ? line.end + 1 : line.end,
+    };
+    if (count > 1 && prev) {
+      word = prev.word;
+      tripleLine = prev.line ?? tripleLine;
+    }
+
+    const mayDragText = !e.shiftKey && el.selectionStart !== el.selectionEnd &&
+      hit.offset >= el.selectionStart && hit.offset < el.selectionEnd;
+
+    gesture.current = {
+      id: e.pointerId,
+      touch,
+      x: e.clientX,
+      y: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      time: now,
+      value: valueRef.current,
+      view: v,
+      hit,
+      anchor,
+      count,
+      shift: e.shiftKey,
+      moved: false,
+      word,
+      line: tripleLine,
+      cancelled: false,
+      mayDragText,
+    };
+  };
+
+  const finishPointer = () => {
+    const el = ta.current;
+    const press = gesture.current;
+    gesture.current = null;
+    if (pointerTimer.current !== null) {
+      window.clearTimeout(pointerTimer.current);
+      pointerTimer.current = null;
+    }
+    mouseHeld.current = false;
+    if (press) previousPress.current = press.cancelled ? null : press;
+    if (!el || document.activeElement !== el) {
+      if (el && press?.touch && !press.cancelled && !press.moved && !composing.current) {
+        pendingTouch.current = press;
+        mouseHeld.current = true;
+        if (pendingTouchTimer.current !== null) window.clearTimeout(pendingTouchTimer.current);
+        pendingTouchTimer.current = window.setTimeout(() => {
+          pendingTouchTimer.current = null;
+          if (pendingTouch.current) {
+            pendingTouch.current = null;
+            mouseHeld.current = false;
+            if (document.activeElement === el) pointerHandlers.current.sync(el);
+          }
+        }, 700);
+      }
+      return;
+    }
+    if (!press || press.cancelled || composing.current || press.value !== valueRef.current ||
+        el.value !== viewRef.current.text) {
+      syncCaret(el);
+      return;
+    }
+
+    const v = viewRef.current;
+    // iOS long presses select a word natively; retain that selection if the
+    // displayed text is still the one in which the selection was made.
+    if (press.touch && Date.now() - press.time >= 500 && el.selectionStart !== el.selectionEnd) {
+      previousPress.current = null;
+      syncCaret(el);
+      return;
+    }
+    if (press.touch && press.moved) {
+      previousPress.current = null;
+      syncCaret(el);
+      return;
+    }
+
+    const sameView = press.view.text === v.text;
+    let caret: Caret | null = null;
+    let repaint = false;
+
+    if (press.count === 2 && !press.shift && press.word) {
+      if (!press.moved || press.touch) {
+        caret = { ...press.word, direction: "forward" };
+        repaint = true;
+      } else {
+        const g = geometry();
+        if (g) {
+          const hit = g.hit(press.lastX, press.lastY);
+          const w = hitWord(v, hit);
+          const at = hitToStored(v, hit);
+          caret = at < press.word.start
+            ? { start: w?.start ?? at, end: press.word.end, direction: "backward" }
+            : { start: press.word.start, end: Math.max(press.word.end, w?.end ?? at), direction: "forward" };
+          repaint = true;
+        }
+      }
+    } else if (press.count === 3 && !press.shift && press.line && (!press.moved || press.touch)) {
+      caret = { ...press.line, direction: "forward" };
+      repaint = true;
+    } else if (press.count > 1 && !press.shift) {
+      syncCaret(el);
+      return;
+    } else if (press.shift) {
+      const g = geometry();
+      const hit = g ? g.hit(press.lastX, press.lastY) : press.hit;
+      caret = extendCaret(press.anchor, hit, g ? v : press.view);
+    } else if (press.moved) {
+      if (press.mayDragText) {
+        // Native dragging of selected text is left to the browser.
+        syncCaret(el);
+        return;
+      }
+      const g = geometry();
+      const hit = g ? g.hit(press.lastX, press.lastY) : press.hit;
+      caret = extendCaret(press.anchor, hit, g ? v : press.view);
+    } else {
+      caret = { start: press.anchor, end: press.anchor, direction: "forward" };
+    }
+
+    if (!caret) {
+      if (press.count === 1) previousLayoutChanged.current = false;
+      syncCaret(el);
+      return;
+    }
+
+    // On an already active line, preserve native selections such as selecting
+    // punctuation. Only override the native result when the displayed text
+    // changes or the pointer started on a folded line.
+    const next = activeLinkLines(valueRef.current, caret.start, caret.end);
+    const cur = activeRef.current;
+    const changesLines = !cur || cur.start !== next.start || cur.end !== next.end;
+    const touchedFoldedLine =
+      !!press.view.hiddenLinks?.some((l) => l.s >= press.line!.start && l.s <= press.line!.end);
+    if (sameView && !changesLines && !touchedFoldedLine &&
+        !(press.count > 1 && previousLayoutChanged.current)) {
+      // Leave the browser's own selection alone when nothing needs revealing.
+      previousLayoutChanged.current = false;
+      syncCaret(el);
+      return;
+    }
+    previousLayoutChanged.current = changesLines || touchedFoldedLine || (press.count > 1 && previousLayoutChanged.current);
+    placeCaret(caret, repaint);
+  };
+
+  const previousLayoutChanged = useRef(false);
+
+  const completePendingTouch = () => {
+    const press = pendingTouch.current;
+    if (!press) return false;
+    pendingTouch.current = null;
+    if (pendingTouchTimer.current !== null) window.clearTimeout(pendingTouchTimer.current);
+    pendingTouchTimer.current = null;
+    gesture.current = press;
+    finishPointer();
+    return true;
+  };
+
+  // Store the clicked word before the browser changes the selection.
+  const pointerMouseDown = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+    downAt.current = { x: e.clientX, y: e.clientY };
+    const press = gesture.current;
+    if (!press || e.button !== 0) return;
+    if (!press.touch && e.detail > 0) {
+      const prev = previousPress.current;
+      if (e.detail === 1) press.count = 1;
+      else if (prev && prev.value === press.value && Math.hypot(press.x - prev.x, press.y - prev.y) <= 8) {
+        press.count = Math.min(3, e.detail);
+        press.word = prev.word;
+        press.line = prev.line;
+      }
+    }
+    if (e.shiftKey && !press.shift) {
+      press.shift = true;
+    }
+  };
+
+  const pointerHandlers = useRef({
+    finish: finishPointer,
+    sync: syncCaret,
+    cancel: cancelCorrection,
+    completeTouch: completePendingTouch,
+    move: (_e: PointerEvent) => {},
+    up: (_e: PointerEvent) => {},
+  });
+  pointerHandlers.current = {
+    finish: finishPointer,
+    sync: syncCaret,
+    cancel: cancelCorrection,
+    completeTouch: completePendingTouch,
+    move: (e: PointerEvent) => {
+      const press = gesture.current;
+      if (!press || e.pointerId !== press.id) return;
+      press.lastX = e.clientX;
+      press.lastY = e.clientY;
+      if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > (press.touch ? 10 : 4)) press.moved = true;
+    },
+    up: (e: PointerEvent) => {
+      const press = gesture.current;
+      if (press && e.pointerId === press.id) {
+        if (e.type === "pointercancel") press.cancelled = true;
+        else {
+          press.lastX = e.clientX;
+          press.lastY = e.clientY;
+          if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > (press.touch ? 10 : 4)) press.moved = true;
+        }
+      }
+    },
+  };
+
   // selectionchange also covers touch selection handles on iOS.
-  const syncCaretRef = useRef(syncCaret);
-  syncCaretRef.current = syncCaret;
   useEffect(() => {
     const el = ta.current;
     if (!el) return;
     const selectionChanged = () => {
-      if (document.activeElement === el) syncCaretRef.current(el);
+      if (document.activeElement === el) pointerHandlers.current.sync(el);
     };
-    const release = () => {
+    const move = (e: PointerEvent) => pointerHandlers.current.move(e);
+    const release = (e: PointerEvent) => {
       if (!mouseHeld.current) return;
+      pointerHandlers.current.up(e);
       // Let click (and the browser's double-click selection) use the layout
       // that was under the pointer before revealing or hiding markers.
       if (pointerTimer.current !== null) window.clearTimeout(pointerTimer.current);
       pointerTimer.current = window.setTimeout(() => {
         pointerTimer.current = null;
-        mouseHeld.current = false;
-        if (document.activeElement === el) syncCaretRef.current(el);
+        pointerHandlers.current.finish();
       }, 0);
     };
+    const beforeInput = () => {
+      pointerHandlers.current.cancel();
+      vertical.current = null;
+    };
     document.addEventListener("selectionchange", selectionChanged);
+    window.addEventListener("pointermove", move, true);
     window.addEventListener("pointerup", release, true);
     window.addEventListener("pointercancel", release, true);
+    el.addEventListener("beforeinput", beforeInput);
     return () => {
       document.removeEventListener("selectionchange", selectionChanged);
+      window.removeEventListener("pointermove", move, true);
       window.removeEventListener("pointerup", release, true);
       window.removeEventListener("pointercancel", release, true);
+      el.removeEventListener("beforeinput", beforeInput);
       if (pointerTimer.current !== null) window.clearTimeout(pointerTimer.current);
+      if (correctionFrame.current !== null) window.cancelAnimationFrame(correctionFrame.current);
+      if (pendingTouchTimer.current !== null) window.clearTimeout(pendingTouchTimer.current);
+      pendingTouchTimer.current = null;
+      pendingTouch.current = null;
       pointerTimer.current = null;
+      correctionFrame.current = null;
+      gesture.current = null;
       mouseHeld.current = false;
     };
   }, []);
@@ -990,7 +1435,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (mouseHeld.current && pointerTimer.current === null) mouseHeld.current = false;
+    if (!["Shift", "Control", "Alt", "Meta"].includes(e.key)) {
+      cancelCorrection();
+      if (gesture.current && pointerTimer.current !== null) finishPointer();
+      else {
+        gesture.current = null;
+        mouseHeld.current = false;
+      }
+      previousPress.current = null;
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") vertical.current = null;
+    }
     if (ac && acMatches.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -1013,6 +1467,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         return;
       }
     }
+    if (moveVertical(e)) return;
     if (hasMod(e) && e.shiftKey && e.key.toLowerCase() === "v") {
       htmlPasteNext.current = true;
       window.setTimeout(() => (htmlPasteNext.current = false), 800);
@@ -1030,6 +1485,144 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       e.preventDefault();
       insert("  ");
     }
+  };
+
+  /**
+   * Move vertically by the logical column: the width of the characters that
+   * remain visible when wiki-link markers are hidden. Consecutive moves keep
+   * the same goal column, including across short lines.
+   */
+  const moveVertical = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || e.altKey || e.ctrlKey || e.metaKey ||
+        composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 || !hasWikiLinks()) return false;
+    const el = e.currentTarget;
+    const g = geometry();
+    if (!g) return false;
+    const v = viewRef.current;
+    const stored = valueRef.current;
+    const canonical = hideWikiLinks(stored, baseView, props.links, null);
+    const markers = canonical.folds.filter(isLinkMarker);
+
+    const caret = readCaret(el);
+    const backward = caret.direction === "backward";
+    let focus = backward ? caret.start : caret.end;
+    const anchor = backward ? caret.end : caret.start;
+    if (!e.shiftKey && caret.start !== caret.end) {
+      focus = e.key === "ArrowUp" ? caret.start : caret.end;
+    }
+    const d = toView(v, focus, "end");
+    let row = g.rowAt(d);
+    const memory = vertical.current;
+    const continuing = !!memory && memory.value === stored && memory.start === caret.start &&
+      memory.end === caret.end && memory.direction === caret.direction;
+    if (continuing && memory!.wrappedEnd && d === row.start && row.row > 0) {
+      row = g.row(row.row - 1);
+    }
+
+    interface Column {
+      offset: number;
+      x: number;
+    }
+    const isMarker = (displayed: number): boolean => {
+      const at = toStored(v, displayed, "start", "after");
+      let lo = 0;
+      let hi = markers.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (markers[mid].e <= at) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo < markers.length && markers[lo].s <= at && at < markers[lo].e;
+    };
+    const columns = (r: TextRow) => {
+      const points: Column[] = [{ offset: r.start, x: 0 }];
+      const hidden: boolean[] = [];
+      let x = 0;
+      for (const c of g.chars(r)) {
+        const marker = isMarker(c.start);
+        hidden.push(marker);
+        if (!marker) x += Math.max(0, c.right - c.left);
+        points.push({ offset: c.end, x });
+      }
+      return { points, hidden };
+    };
+
+    const from = columns(row);
+    let goal = 0;
+    if (continuing) goal = memory!.goal;
+    else {
+      const point = from.points.find((q) => q.offset === d) ?? from.points[from.points.length - 1];
+      goal = point.x;
+    }
+
+    const targetIndex = row.row + (e.key === "ArrowUp" ? -1 : 1);
+    e.preventDefault();
+    let target: number;
+    let wrappedEnd = false;
+    if (targetIndex < 0) target = 0;
+    else if (targetIndex > g.lastRow) target = stored.length;
+    else {
+      const dest = g.row(targetIndex);
+      const to = columns(dest);
+      let distance = Infinity;
+      for (const q of to.points) distance = Math.min(distance, Math.abs(q.x - goal));
+      const candidates = to.points
+        .map((q, i) => ({ q, i }))
+        .filter(({ q }) => Math.abs(q.x - goal) <= distance + 0.01);
+
+      // Prefer the inside of a link when the column falls on its visible text.
+      let chosen = candidates[0];
+      const score = ({ q, i }: { q: Column; i: number }) => {
+        const before = i > 0 ? !to.hidden[i - 1] : false;
+        const after = i < to.hidden.length ? !to.hidden[i] : false;
+        if (q.x === 0 && goal === 0 && i === 0) return 4;
+        return (before ? 1 : 0) + (after ? 2 : 0);
+      };
+      for (const c of candidates) if (score(c) > score(chosen)) chosen = c;
+
+      const q = chosen.q;
+      target = toStored(v, q.offset, "end");
+      const before = chosen.i > 0 ? !to.hidden[chosen.i - 1] : false;
+      const after = chosen.i < to.hidden.length ? !to.hidden[chosen.i] : false;
+
+      // Mapped through hidden markers: enter the link when landing inside it.
+      for (const l of v.hiddenLinks ?? []) {
+        if (q.offset === l.ds && goal > 0 && after) target = toStored(v, l.ds, "start", "after");
+        if (q.offset === l.de && before && goal <= q.x + 0.01) {
+          // At the end of a link, keep the caret after its last visible letter
+          // unless the goal column continues beyond that link.
+          target = toStored(v, l.de, "end", "before");
+        }
+      }
+      // Adjacent links share a displayed boundary.
+      const nextLink = v.hiddenLinks?.find((l) => l.ds === q.offset);
+      if (nextLink && goal > 0 && after) target = toStored(v, nextLink.ds, "start", "after");
+
+      const lastPoint = to.points[to.points.length - 1];
+      wrappedEnd = q.offset === lastPoint.offset && dest.end < v.text.length &&
+        dest.end === q.offset && v.text[dest.end - 1] !== "\n";
+    }
+
+    let next: Caret;
+    if (e.shiftKey) {
+      next = {
+        start: Math.min(anchor, target),
+        end: Math.max(anchor, target),
+        direction: target < anchor ? "backward" : "forward",
+      };
+    } else {
+      next = { start: target, end: target, direction: e.key === "ArrowUp" ? "backward" : "forward" };
+    }
+    placeCaret(next, false, true);
+    vertical.current = {
+      goal,
+      start: next.start,
+      end: next.end,
+      direction: next.direction,
+      value: stored,
+      wrappedEnd,
+    };
+    return true;
   };
 
   /** Copy / cut / drag the real page text, so a copied chip keeps its secret reference. */
@@ -1052,6 +1645,9 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (!document.execCommand("delete")) insert("");
   };
   const onDragStart = (e: React.DragEvent<HTMLTextAreaElement>) => {
+    cancelCorrection();
+    gesture.current = null;
+    previousPress.current = null;
     mouseHeld.current = false;
     const text = storedSelection(e.currentTarget);
     if (text !== null) e.dataTransfer.setData("text/plain", text);
@@ -1114,69 +1710,39 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return null;
   };
 
-  /** Word under the first press of a possible double-click, before the line revealed its markers. */
-  const firstPress = useRef<{ start: number; end: number; value: string; shown: string } | null>(null);
-  const correctDoubleClick = useRef<{ start: number; end: number } | null>(null);
-
-  const onMouseDown = (e: React.MouseEvent<HTMLTextAreaElement>) => {
-    downAt.current = { x: e.clientX, y: e.clientY };
-    correctDoubleClick.current = null;
-    if (e.button !== 0) return;
-    if (e.detail === 1) firstPress.current = null;
-    else if (e.detail === 2) {
-      const first = firstPress.current;
-      if (first && first.value === props.value && first.shown !== viewRef.current.text) {
-        correctDoubleClick.current = { start: first.start, end: first.end };
+  const onDoubleClick = () => {
+    const press = gesture.current ?? previousPress.current;
+    const el = ta.current;
+    if (!press || !el || press.cancelled || press.count !== 2 || press.shift || press.moved ||
+        !press.word || press.value !== valueRef.current || composing.current) return;
+    if (gesture.current) {
+      // The release handler will apply the same word after this event.
+      if (previousLayoutChanged.current || press.view.hiddenLinks?.some(
+        (l) => l.s >= press.line!.start && l.s <= press.line!.end)) {
+        writeCaret(el, { ...press.word!, direction: "forward" }, true);
       }
+      return;
     }
-  };
-
-  const onMouseUp = (e: React.MouseEvent<HTMLTextAreaElement>) => {
-    const el = e.currentTarget;
-    const v = viewRef.current;
-    if (e.button !== 0 || e.detail !== 1 || el.selectionStart !== el.selectionEnd || el.value !== v.text) return;
-    const text = v.text;
-    let st = el.selectionStart;
-    let en = st;
-    if (!isWordChar(text[st]) && !isWordChar(text[st - 1])) return;
-    while (st > 0 && isWordChar(text[st - 1])) st -= 1;
-    while (en < text.length && isWordChar(text[en])) en += 1;
-    firstPress.current = {
-      start: toStored(v, st, "start", "after"),
-      end: toStored(v, en, "end", "before"),
-      value: props.value,
-      shown: text,
-    };
-  };
-
-  const onDoubleClick = (e: React.MouseEvent<HTMLTextAreaElement>) => {
-    const original = correctDoubleClick.current;
-    correctDoubleClick.current = null;
-    if (!original) return;
-    const el = e.currentTarget;
-    // The first click revealed the line and shifted its text. Select the word
-    // that was under the pointer when the first click landed.
-    const v = viewRef.current;
-    const ds = toView(v, original.start, "end");
-    const de = toView(v, original.end, "start");
-    el.setSelectionRange(ds, Math.max(ds, de), "forward");
-    knownCaret.current = null;
-    // The pointer release may still be deferred; select now and sync afterwards.
-    const caret: Caret = { start: original.start, end: original.end, direction: "forward" };
-    rememberCaret(caret);
-    if (!mouseHeld.current) syncCaret(el);
+    if (previousLayoutChanged.current) {
+      placeCaret({ ...press.word, direction: "forward" }, true);
+    }
   };
 
   const onClick = (e: React.MouseEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
     const down = downAt.current;
     downAt.current = null;
+    const pressedAction = clickTarget.current;
+    clickTarget.current = null;
+    if (pendingTouch.current && document.activeElement === el) completePendingTouch();
     // Only a plain click follows: not Alt (edit), not Shift (extend selection),
     // not a double/triple click, and never when text is selected or dragged.
     if (e.altKey || e.shiftKey || e.detail > 1) return;
     if (el.selectionStart !== el.selectionEnd) return;
     if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
-    const a = actionAt(e.clientX, e.clientY);
+    const a = pressedAction && Math.hypot(e.clientX - pressedAction.x, e.clientY - pressedAction.y) <= 10
+      ? pressedAction.action
+      : actionAt(e.clientX, e.clientY);
     if (!a) return;
     e.preventDefault();
     // Plain click → a new tab (or the tab already showing it); ⌘/Ctrl-click → this tab.
@@ -1315,6 +1881,8 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     setMenu({ x: e.clientX, y: e.clientY, items });
   };
 
+  const clickTarget = useRef<{ x: number; y: number; action: Action | null } | null>(null);
+
   const onMouseMove = (e: React.MouseEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
     if (hoverFrame.current !== null || e.buttons !== 0) return;
@@ -1370,10 +1938,21 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         onSelect={onSelect}
         onFocus={(e) => {
           hadCaret.current = true;
+          if (pendingTouch.current) {
+            const press = pendingTouch.current;
+            window.setTimeout(() => {
+              if (pendingTouch.current === press) pointerHandlers.current.completeTouch();
+            }, 0);
+            return;
+          }
           syncCaret(e.currentTarget);
         }}
         onBlur={(e) => {
           const el = e.currentTarget;
+          pendingTouch.current = null;
+          cancelCorrection();
+          gesture.current = null;
+          vertical.current = null;
           if (pointerTimer.current !== null) {
             window.clearTimeout(pointerTimer.current);
             pointerTimer.current = null;
@@ -1390,33 +1969,30 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           }
         }}
         onPointerDown={(e) => {
-          // Touch interaction follows selectionchange directly.
-          if (e.pointerType === "mouse" && e.button === 0) {
-            if (pointerTimer.current !== null) {
-              window.clearTimeout(pointerTimer.current);
-              pointerTimer.current = null;
-            }
-            mouseHeld.current = true;
-          }
+          clickTarget.current = e.button === 0 && hasWikiLinks()
+            ? { x: e.clientX, y: e.clientY, action: actionAt(e.clientX, e.clientY) }
+            : null;
+          beginPointer(e);
         }}
         onCompositionStart={() => {
+          cancelCorrection();
+          vertical.current = null;
           composing.current = true;
         }}
         onCompositionEnd={(e) => {
           composing.current = false;
           const el = e.currentTarget;
           window.setTimeout(() => {
-            if (document.activeElement === el) syncCaretRef.current(el);
+            if (document.activeElement === el) pointerHandlers.current.sync(el);
           }, 0);
         }}
         onDoubleClick={onDoubleClick}
-        onMouseUp={onMouseUp}
         onScroll={syncScroll}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
         onClick={onClick}
         onContextMenu={onContextMenu}
-        onMouseDown={onMouseDown}
+        onMouseDown={pointerMouseDown}
         onMouseMove={onMouseMove}
         placeholder="Start writing… Page names become links automatically. [[New Page]] creates a page."
       />
