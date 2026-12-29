@@ -19,6 +19,7 @@ interface Props {
   phone?: boolean;
   refreshTick?: number;
   onOutlineChanged?: () => void;
+  onRootTitleChange?: (title: string) => void;
   onOpenArchivedPage?: (pageId: string, vaultId?: string) => void;
   onToast?: (msg: string) => void;
 }
@@ -215,6 +216,13 @@ export function OutlineView(p: Props) {
     if (!tree) return null;
     return tree.roots.find((r) => r.node.id === p.outlineId) ?? tree.roots[0] ?? null;
   }, [tree, p.outlineId]);
+
+  const rootTitleRef = useRef(p.onRootTitleChange);
+  rootTitleRef.current = p.onRootTitleChange;
+  useEffect(() => {
+    const current = tree?.roots.find((r) => r.node.id === p.outlineId)?.node;
+    if (current) rootTitleRef.current?.(current.text);
+  }, [tree, p.outlineId, p.vaultId]);
 
   const flat = useMemo(() => indexTree(rootTreeNode ? [rootTreeNode] : []), [rootTreeNode]);
 

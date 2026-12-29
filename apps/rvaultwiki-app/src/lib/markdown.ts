@@ -7,7 +7,7 @@ import type { LinkSpan } from "../types";
 marked.setOptions({ gfm: true, breaks: true });
 
 /** Only these URL schemes survive sanitising. */
-const ALLOWED_URI = /^(?:https?:|mailto:|wiki:|wikinew:|secret:|attachment:|#)/i;
+const ALLOWED_URI = /^(?:https?:|mailto:|wiki:|wikinew:|wikishared:|secret:|attachment:|#)/i;
 
 const SECRET_PLACEHOLDER = /\[\[secret:([0-9a-fA-F-]{36})\|([^\]\n]*)\]\]/g;
 
@@ -58,7 +58,9 @@ export function linkify(body: string, links: LinkSpan[], secretLabels: Record<st
       const bar = inner.indexOf("|");
       label = bar >= 0 ? inner.slice(bar + 1) || inner.slice(0, bar) : inner;
     }
-    const href = l.page_id ? `wiki:${l.page_id}` : `wikinew:${encodeURIComponent(l.target)}`;
+    const href = l.resolved
+      ? `wikishared:${links.indexOf(l)}` + (l.resolved.kind === "outline" ? ' "Outline"' : "")
+      : l.page_id ? `wiki:${l.page_id}` : `wikinew:${encodeURIComponent(l.target)}`;
     out = `${out.slice(0, l.start_utf16)}[${escapeMdText(label)}](${href})${out.slice(l.end_utf16)}`;
   }
   out = out.replace(SECRET_PLACEHOLDER, (_m, id: string, label: string) => {

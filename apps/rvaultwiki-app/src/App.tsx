@@ -40,6 +40,7 @@ import { altKey, hasMod, isMac, modKey, useDailyLock, useDebounced, useIdleTimer
 import { SecretAuthPrompt } from "./secretAuth";
 import { confirmDialog, isPromptDialogOpen, PromptDialogHost, promptText } from "./components/PromptDialog";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
+import { resolveOutlineLinks, resolveSharedLink } from "./lib/outlineLinks";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
 interface Draft {
@@ -209,6 +210,9 @@ export default function App() {
   const [primaryOutlines, setPrimaryOutlines] = useState<OutlineSummary[]>([]);
   const [mountedVaults, setMountedVaults] = useState<MountedVaultView[]>([]);
   const [extraTabs, setExtraTabs] = useState<OpenTab[]>([]);
+  // Updated as soon as a refresh returns, before React renders the new state.
+  const outlineStateRef = useRef<{ primary: OutlineSummary[]; mounts: MountedVaultView[] }>({ primary: primaryOutlines, mounts: mountedVaults });
+  const outlineGeneration = useRef(0);
   const [activeExtraKey, setActiveExtraKey] = useState<string | null>(null);
   const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
@@ -336,11 +340,14 @@ export default function App() {
    * exactly as typed (title included), so callers must not discard it.
    */
   const refreshMountsAndOutlines = useCallback(async () => {
+    const generation = outlineGeneration.current;
     try {
       const [mounts, outs] = await Promise.all([
         backend.listMountedVaults(),
         backend.listOutlines(),
       ]);
+      if (generation !== outlineGeneration.current) return;
+      outlineStateRef.current = { primary: outs, mounts };
       setMountedVaults(mounts);
       setPrimaryOutlines(outs);
       setExtraTabs((prev) =>
@@ -486,30 +493,46 @@ export default function App() {
   }, []);
 
   const openOutline = useCallback(
-    async (outlineId: string, vaultId?: string) => {
+    async (outlineId: string, vaultId?: string, initialTitle?: string) => {
       if (!(await flush())) return;
       const key = `outline:${vaultId ?? "primary"}:${outlineId}`;
-      const mv = vaultId ? mountedVaults.find((m) => m.shared_vault_id === vaultId) : undefined;
-      const list = mv ? mv.outlines : primaryOutlines;
-      const title = list.find((o) => o.id === outlineId)?.title ?? "Outline";
-      setExtraTabs((prev) =>
-        prev.some((t) => t.key === key)
-          ? prev
-          : [
-              ...prev,
-              {
-                key,
-                kind: "outline",
-                id: outlineId,
-                vaultId,
-                title,
-                mountName: mv?.display_name,
-              },
-            ]
-      );
+      const lookup = () => {
+        const { primary, mounts } = outlineStateRef.current;
+        const mv = vaultId ? mounts.find((m) => m.shared_vault_id === vaultId) : undefined;
+        const list = vaultId ? (mv?.outlines ?? []) : primary;
+        return { mv, found: list.find((o) => o.id === outlineId) };
+      };
+      let { mv, found } = lookup();
+      let title = found?.title ?? initialTitle;
+      if (title === undefined || (vaultId && !mv)) {
+        await refreshMountsAndOutlines();
+        ({ mv, found } = lookup());
+        title = found?.title ?? initialTitle;
+      }
+      const mountName = mv?.display_name;
+      setExtraTabs((prev) => {
+        const existing = prev.find((t) => t.key === key);
+        if (existing) {
+          const nextTitle = title ?? existing.title;
+          const nextMount = mountName ?? existing.mountName;
+          if (nextTitle === existing.title && nextMount === existing.mountName) return prev;
+          return prev.map((t) => (t.key === key ? { ...t, title: nextTitle, mountName: nextMount } : t));
+        }
+        return [
+          ...prev,
+          {
+            key,
+            kind: "outline",
+            id: outlineId,
+            vaultId,
+            title: title ?? "Outline",
+            mountName,
+          },
+        ];
+      });
       setActiveExtraKey(key);
     },
-    [flush, mountedVaults, primaryOutlines],
+    [flush, refreshMountsAndOutlines],
   );
 
   const openMountedPage = useCallback(
@@ -554,7 +577,7 @@ export default function App() {
         });
         await refreshMountsAndOutlines();
         if (out.outcome === "saved") {
-          await openOutline(out.node.id, vaultId);
+          await openOutline(out.node.id, vaultId, out.node.text || title.trim());
         }
       } catch (e) {
         toast(errorText(e));
@@ -614,16 +637,14 @@ export default function App() {
     async (name: string, newTab = false) => {
       try {
         const currentVaultId = draftRef.current?.vaultId;
+        const { primary, mounts } = outlineStateRef.current;
+        const shared = resolveSharedLink(name, currentVaultId, primary, mounts);
+        if (shared?.kind === "outline") {
+          await openOutline(shared.id, shared.vaultId, shared.title);
+          return;
+        }
         // Strict one-way isolation: inside a mounted shared vault, only resolve within that same vault.
         if (currentVaultId) {
-          const mv = mountedVaults.find((m) => m.shared_vault_id === currentVaultId);
-          const matchedOutline = mv?.outlines.find(
-            (o) => o.title.toLowerCase() === name.trim().toLowerCase()
-          );
-          if (matchedOutline) {
-            await openOutline(matchedOutline.id, currentVaultId);
-            return;
-          }
           const id = await backend.openPageByName(name, true, currentVaultId);
           if (id) {
             await refreshMountsAndOutlines();
@@ -637,17 +658,10 @@ export default function App() {
         if (colon > 0) {
           const prefix = name.slice(0, colon).trim().toLowerCase();
           const target = name.slice(colon + 1).trim();
-          const mv = mountedVaults.find(
+          const mv = mounts.find(
             (m) => m.open && m.link_prefix.toLowerCase() === prefix
           );
           if (mv && target) {
-            const matchedOutline = mv.outlines.find(
-              (o) => o.title.toLowerCase() === target.toLowerCase()
-            );
-            if (matchedOutline) {
-              await openOutline(matchedOutline.id, mv.shared_vault_id);
-              return;
-            }
             const id = await backend.openPageByName(target, true, mv.shared_vault_id);
             if (id) {
               await refreshMountsAndOutlines();
@@ -655,15 +669,6 @@ export default function App() {
             }
             return;
           }
-        }
-
-        // Primary vault: check if it matches a primary outline title.
-        const primaryOut = primaryOutlines.find(
-          (o) => o.title.toLowerCase() === name.trim().toLowerCase()
-        );
-        if (primaryOut) {
-          await openOutline(primaryOut.id);
-          return;
         }
 
         const id = await backend.openPageByName(name, true);
@@ -676,11 +681,9 @@ export default function App() {
       }
     },
     [
-      mountedVaults,
       openMountedPage,
       openOutline,
       openPage,
-      primaryOutlines,
       refreshMountsAndOutlines,
       refreshPages,
       toast,
@@ -727,6 +730,8 @@ export default function App() {
 
   /** Forget everything of the open vault (pages, tabs, drafts, sync status) without showing the lock screen. */
   const resetVaultState = useCallback(() => {
+    outlineGeneration.current++;
+    outlineStateRef.current = { primary: [], mounts: [] };
     setBundle(null);
     setDraft(null);
     setScan(null);
@@ -995,6 +1000,7 @@ export default function App() {
         if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
         else if (!quiet && r.rejected === 0) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
         if (r.applied > 0) {
+          void refreshMountsAndOutlines();
           await refreshPages();
           const d = draftRef.current;
           if (d && !isDirty(d)) await loadPage(d.id).catch(() => {});
@@ -1009,7 +1015,7 @@ export default function App() {
         syncing.current = false;
       }
     },
-    [flush, loadPage, refreshPages, toast],
+    [flush, loadPage, refreshMountsAndOutlines, refreshPages, toast],
   );
   const syncRef = useRef(doSync);
   syncRef.current = doSync;
@@ -1084,6 +1090,7 @@ export default function App() {
     const un = listen<RemoteUpdate>("sync-remote-updated", (ev) => {
       void (async () => {
         try {
+          void refreshMountsAndOutlines();
           await refreshPages();
           const d = draftRef.current;
           if (d && !isDirty(d)) await loadPage(d.id);
@@ -1103,7 +1110,7 @@ export default function App() {
     return () => {
       void un.then((f) => f());
     };
-  }, [vault?.vault_id, refreshPages, loadPage, toast]);
+  }, [vault?.vault_id, refreshMountsAndOutlines, refreshPages, loadPage, toast]);
 
   // ---------------------------------------------------------------- actions
 
@@ -1920,6 +1927,15 @@ export default function App() {
     return out;
   }, [draft?.vaultId, mountedVaults, pages, primaryOutlines, vault?.name]);
 
+  const rawLinks = useMemo(
+    () => (!scanForPage || !scan || !draft ? [] : scanValid ? scan.links : carryLinks(scan.body, draft.body, scan.links)),
+    [scanForPage, scan, scanValid, draft?.body],
+  );
+  const links = useMemo(
+    () => resolveOutlineLinks(rawLinks, draft?.vaultId, primaryOutlines, mountedVaults),
+    [rawLinks, draft?.vaultId, primaryOutlines, mountedVaults],
+  );
+
   // ---------------------------------------------------------------- render
 
   if (!vault) {
@@ -1942,18 +1958,34 @@ export default function App() {
       shared: false,
       kind: "page" as const,
     })),
-    ...extraTabs.map((t) => ({
-      id: t.key,
-      title: t.kind === "page" && draft?.vaultId === t.vaultId && draft?.id === t.id ? draft.title || "Untitled" : t.title,
-      dirty: t.kind === "page" && draft?.vaultId === t.vaultId && draft?.id === t.id && isDirty(draft),
-      shared: Boolean(t.vaultId),
-      mountName: t.mountName,
-      kind: t.kind,
-    })),
+    ...extraTabs.map((t) => {
+      const outline = t.kind === "outline"
+        ? (t.vaultId ? mountedVaults.find((m) => m.shared_vault_id === t.vaultId)?.outlines : primaryOutlines)?.find((o) => o.id === t.id)
+        : undefined;
+      return {
+        id: t.key,
+        title: outline ? outline.title
+          : t.kind === "page" && draft?.vaultId === t.vaultId && draft?.id === t.id ? draft.title || "Untitled" : t.title,
+        dirty: t.kind === "page" && draft?.vaultId === t.vaultId && draft?.id === t.id && isDirty(draft),
+        shared: Boolean(t.vaultId),
+        mountName: t.mountName,
+        kind: t.kind,
+      };
+    }),
   ];
   // Until the debounced rescan lands, carry the last scan's spans over to the
   // text being typed, so link / secret highlights and the banner don't blink.
-  const links = !scanForPage || !scan || !draft ? [] : scanValid ? scan.links : carryLinks(scan.body, draft.body, scan.links);
+  const openResolvedLink = (l: LinkSpan, newTab: boolean) => {
+    if (l.resolved?.kind === "outline") {
+      void openOutline(l.resolved.id, l.resolved.vaultId, l.resolved.title);
+    } else if (l.resolved?.kind === "page" && l.resolved.vaultId) {
+      void openMountedPage(l.resolved.id, l.resolved.vaultId);
+    } else if (l.page_id) {
+      void openPage(l.page_id, { newTab });
+    } else {
+      void openByName(l.target, newTab);
+    }
+  };
   // Text already moved into a `[[secret:…]]` chip is never offered again.
   const candidates =
     !scanForPage || !scan || !draft
@@ -2083,6 +2115,20 @@ export default function App() {
               phone={phone}
               refreshTick={outlineRefreshTick}
               onOutlineChanged={() => void refreshMountsAndOutlines()}
+              onRootTitleChange={(title) => {
+                const tab = activeExtraTab;
+                const state = outlineStateRef.current;
+                const list = tab.vaultId
+                  ? state.mounts.find((m) => m.shared_vault_id === tab.vaultId)?.outlines
+                  : state.primary;
+                const found = list?.find((o) => o.id === tab.id);
+                setExtraTabs((prev) =>
+                  prev.some((t) => t.key === tab.key && t.title !== title)
+                    ? prev.map((t) => (t.key === tab.key ? { ...t, title } : t))
+                    : prev
+                );
+                if (!found || found.title !== title) void refreshMountsAndOutlines();
+              }}
               onOpenArchivedPage={(pageId, vid) => {
                 if (vid) void openMountedPage(pageId, vid);
                 else void openPage(pageId, { newTab: true });
@@ -2267,7 +2313,7 @@ export default function App() {
                     onChange={(body) => setDraft((d) => (d ? { ...d, body } : d))}
                     links={links}
                     candidates={candidates}
-                    onOpenLink={(l, newTab) => (l.page_id ? void openPage(l.page_id, { newTab }) : void openByName(l.target, newTab))}
+                    onOpenLink={openResolvedLink}
                     onOpenSecret={openSecret}
                     secrets={bundle?.secrets}
                     attachments={bundle?.attachments}
@@ -2296,6 +2342,7 @@ export default function App() {
                     secretLabels={secretLabels}
                     onWiki={(id, newTab) => void openPage(id, { newTab })}
                     onNewPage={(name, newTab) => void openByName(name, newTab)}
+                    onResolvedLink={openResolvedLink}
                     onSecret={openSecret}
                     onAttachment={(id) => void saveAttachmentAs(id)}
                     onError={toast}

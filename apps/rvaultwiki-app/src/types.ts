@@ -128,6 +128,13 @@ export interface LinkSpan {
   explicit: boolean;
   /** A CamelCase WikiWord auto-link (`page_id` is null until that page exists). */
   camel_case: boolean;
+  /** Frontend resolution to an outline or a page in a mounted vault. */
+  resolved?: {
+    kind: "outline" | "page";
+    id: string;
+    vaultId?: string;
+    title: string;
+  };
 }
 
 /** Vault-wide auto-link preferences. */

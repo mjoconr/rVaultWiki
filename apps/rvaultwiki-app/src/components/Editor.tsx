@@ -2,6 +2,7 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
 import type { AttachmentInfo, LinkSpan, SecretCandidate, SecretView } from "../types";
 import { cleanSecretLabel, htmlToMarkdown } from "../lib/markdown";
 import { createSmartPunctuationGuard } from "../lib/smartPunctuation";
+import { isResolvedLink } from "../lib/outlineLinks";
 import { hasMod, modKey } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
@@ -362,7 +363,7 @@ function segments(view: FoldedView, links: LinkSpan[], candidates: [number, numb
   const text = view.text;
   const marks: { s: number; e: number; cls: string; action?: Action; cand?: number }[] = [
     ...inlineTargets(view),
-    ...links.map((l) => ({ s: l.start_utf16, e: l.end_utf16, cls: l.page_id ? "hl-link" : "hl-newlink", action: { kind: "link", link: l } as Action })),
+    ...links.map((l) => ({ s: l.start_utf16, e: l.end_utf16, cls: isResolvedLink(l) ? "hl-link" : "hl-newlink", action: { kind: "link", link: l } as Action })),
     ...candidates.map(([s, e], i) => ({ s, e, cls: "hl-secret", cand: i })),
   ]
     .filter((m) => m.e > m.s && m.e <= text.length)
@@ -895,7 +896,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     const items: MenuItem[] = [];
     if (a?.kind === "link") {
       const l = a.link;
-      const missing = !l.page_id;
+      const missing = !isResolvedLink(l);
       items.push(
         { label: missing ? "Create & Open in New Tab" : "Open in New Tab", onClick: () => props.onOpenLink(l, true) },
         { label: missing ? "Create & Open in This Tab" : "Open in This Tab", onClick: () => props.onOpenLink(l, false) },
@@ -969,13 +970,15 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       const a = actionAt(clientX, clientY);
       el.style.cursor = !altKey && a ? "pointer" : "";
       const tip =
-        a?.kind === "link" && !a.link.page_id
-          ? `Click to create ‘${a.link.target}’ in a new tab · ${modKey}-click here`
-          : a?.kind === "secret"
-            ? "Click to show this secret in the Secrets drawer"
-            : a?.kind === "attachment"
-              ? "Click to show this attachment · right-click to save it"
-              : "";
+        a?.kind === "link" && a.link.resolved?.kind === "outline"
+          ? `Outline: ${a.link.resolved.title}`
+          : a?.kind === "link" && !isResolvedLink(a.link)
+            ? `Click to create ‘${a.link.target}’ in a new tab · ${modKey}-click here`
+            : a?.kind === "secret"
+              ? "Click to show this secret in the Secrets drawer"
+              : a?.kind === "attachment"
+                ? "Click to show this attachment · right-click to save it"
+                : "";
       if (el.title !== tip) el.title = tip;
     });
   };
