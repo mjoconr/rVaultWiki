@@ -1,8 +1,9 @@
 // Toolbar, tab bar and sidebar.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import { backend } from "../api";
 import type { MountedVaultView, OutlineSummary, PageRef, SearchHit } from "../types";
 import { modKey, sidebarShortcut, useDebounced } from "../hooks";
+import { ContextMenu, type MenuItem } from "./ContextMenu";
 
 export type SyncState = "off" | "idle" | "syncing" | "error";
 
@@ -292,8 +293,53 @@ export function TabBar(p: {
   );
 }
 
+function readCollapsedSections(vaultId: string | undefined): Record<string, boolean> {
+  if (!vaultId) return {};
+  try {
+    const raw = localStorage.getItem(`rvw.sidebar.collapsed.${vaultId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand for WKWebView / non-secure contexts.
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+interface SidebarContextTarget {
+  x: number;
+  y: number;
+  wikiLink: string;
+  onOpenNewTab: () => void;
+}
+
 export function Sidebar(p: {
   mode: "pages" | "backlinks";
+  vaultId?: string;
   pages: PageRef[];
   outlines?: OutlineSummary[];
   mountedVaults?: MountedVaultView[];
@@ -301,21 +347,143 @@ export function Sidebar(p: {
   active: string | null;
   activeOutlineKey?: string | null;
   defaultId: string | null;
-  onOpen: (id: string, vaultId?: string) => void;
+  onOpen: (id: string, vaultId?: string, opts?: { newTab?: boolean }) => void;
   onOpenOutline?: (outlineId: string, vaultId?: string) => void;
   onNewOutline?: (vaultId?: string) => void;
   onNewMountedPage?: (vaultId: string) => void;
   onMode: (m: "pages" | "backlinks") => void;
+  onToast?: (msg: string) => void;
   /** Phones: the sidebar is a full-screen drawer with its own Done button. */
   onClose?: () => void;
   /** Phones: the vault dropdown at the top of the Pages drawer. */
   vaultSwitcher?: ReactNode;
 }) {
   const [filter, setFilter] = useState("");
-  const q = filter.toLowerCase();
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() =>
+    readCollapsedSections(p.vaultId),
+  );
+  const [menu, setMenu] = useState<SidebarContextTarget | null>(null);
+
+  // Long-press state for iPhone/touch context menus.
+  const longPressTimer = useRef<number | null>(null);
+  const longPressOrigin = useRef<{ x: number; y: number } | null>(null);
+  const longPressFired = useRef(false);
+
+  useEffect(() => {
+    setCollapsed(readCollapsedSections(p.vaultId));
+  }, [p.vaultId]);
+
+  const toggleSection = useCallback(
+    (key: string) => {
+      setCollapsed((prev) => {
+        const next = { ...prev, [key]: !prev[key] };
+        if (p.vaultId) {
+          try {
+            localStorage.setItem(`rvw.sidebar.collapsed.${p.vaultId}`, JSON.stringify(next));
+          } catch {
+            // ignore quota/private-mode storage errors
+          }
+        }
+        return next;
+      });
+    },
+    [p.vaultId],
+  );
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimer.current !== null) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+    longPressOrigin.current = null;
+  }, []);
+
+  useEffect(() => clearLongPress, [clearLongPress]);
+
+  const openMenuAt = useCallback(
+    (x: number, y: number, wikiLink: string, onOpenNewTab: () => void) => {
+      setMenu({ x, y, wikiLink, onOpenNewTab });
+    },
+    [],
+  );
+
+  const itemHandlers = useCallback(
+    (wikiLink: string, onOpenDefault: () => void, onOpenNewTab: () => void) => ({
+      tabIndex: 0,
+      onClick: () => {
+        if (longPressFired.current) {
+          longPressFired.current = false;
+          return;
+        }
+        onOpenDefault();
+      },
+      onContextMenu: (e: ReactMouseEvent) => {
+        e.preventDefault();
+        openMenuAt(e.clientX, e.clientY, wikiLink, onOpenNewTab);
+      },
+      onTouchStart: (e: ReactTouchEvent) => {
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        longPressFired.current = false;
+        longPressOrigin.current = { x: t.clientX, y: t.clientY };
+        clearLongPress();
+        longPressTimer.current = window.setTimeout(() => {
+          longPressFired.current = true;
+          openMenuAt(t.clientX, t.clientY, wikiLink, onOpenNewTab);
+        }, 500);
+      },
+      onTouchMove: (e: ReactTouchEvent) => {
+        const origin = longPressOrigin.current;
+        if (!origin || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        if (Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 10) {
+          clearLongPress();
+        }
+      },
+      onTouchEnd: () => clearLongPress(),
+      onTouchCancel: () => clearLongPress(),
+      onKeyDown: (e: KeyboardEvent<HTMLLIElement>) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpenDefault();
+        } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+          e.preventDefault();
+          const rect = e.currentTarget.getBoundingClientRect();
+          openMenuAt(rect.left + 16, rect.bottom, wikiLink, onOpenNewTab);
+        }
+      },
+    }),
+    [clearLongPress, openMenuAt],
+  );
+
+  const q = filter.trim().toLowerCase();
+  const filtering = q.length > 0;
   const list =
     p.mode === "pages" ? p.pages.filter((x) => x.display_name.toLowerCase().includes(q)) : p.backlinks;
   const primaryOutlines = (p.outlines ?? []).filter((o) => o.title.toLowerCase().includes(q));
+
+  const isCollapsed = (key: string, hasFilteredMatches: boolean) =>
+    filtering && hasFilteredMatches ? false : Boolean(collapsed[key]);
+
+  const menuItems: MenuItem[] = menu
+    ? [
+        {
+          label: "Copy wiki link",
+          hint: menu.wikiLink,
+          onClick: () => {
+            const link = menu.wikiLink;
+            void copyTextToClipboard(link).then((ok) => {
+              p.onToast?.(ok ? `Copied ${link}` : `Could not copy ${link}`);
+            });
+          },
+        },
+        {
+          label: "Open in new tab",
+          onClick: () => menu.onOpenNewTab(),
+        },
+      ]
+    : [];
+
   return (
     <aside className="sidebar safe-area">
       {p.onClose && (
@@ -340,12 +508,27 @@ export function Sidebar(p: {
           Backlinks ({p.backlinks.length})
         </button>
       </div>
-      {p.mode === "pages" && <input type="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />}
+      {p.mode === "pages" && (
+        <input type="search" placeholder="Filter…" value={filter} onChange={(e) => setFilter(e.target.value)} />
+      )}
       <div className="sidebar-scroll">
+        {/* 1. Outlines (primary vault) */}
         {p.mode === "pages" && p.onNewOutline && (
           <div className="sidebar-section">
             <div className="sidebar-section-head">
-              <span className="tiny muted">Outlines</span>
+              <button
+                type="button"
+                className="sidebar-collapse-btn"
+                aria-expanded={!isCollapsed("outlines", primaryOutlines.length > 0)}
+                onClick={() => toggleSection("outlines")}
+              >
+                <span className="sidebar-chevron" aria-hidden="true">
+                  {isCollapsed("outlines", primaryOutlines.length > 0) ? "▸" : "▾"}
+                </span>
+                <span className="tiny muted">
+                  Outlines ({filtering ? primaryOutlines.length : (p.outlines ?? []).length})
+                </span>
+              </button>
               <button
                 type="button"
                 className="link-btn tiny"
@@ -354,56 +537,69 @@ export function Sidebar(p: {
                 + Outline
               </button>
             </div>
-            {primaryOutlines.length === 0 && (
-              <div className="sidebar-section-empty tiny muted">No outlines yet</div>
-            )}
-            {primaryOutlines.length > 0 && (
-              <ul className="page-list">
-                {primaryOutlines.map((o) => {
-                  const key = `outline:primary:${o.id}`;
-                  return (
-                    <li
-                      key={o.id}
-                      className={key === p.activeOutlineKey ? "active" : ""}
-                      onClick={() => p.onOpenOutline?.(o.id, undefined)}
-                    >
-                      <span>≡ {o.title}</span>
-                      {o.pending_sealed_secrets > 0 && (
-                        <span className="sidebar-secret-count">🔒 {o.pending_sealed_secrets}</span>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+            {!isCollapsed("outlines", primaryOutlines.length > 0) && (
+              <>
+                {primaryOutlines.length === 0 && (
+                  <div className="sidebar-section-empty tiny muted">
+                    {filtering ? "No matching outlines" : "No outlines yet"}
+                  </div>
+                )}
+                {primaryOutlines.length > 0 && (
+                  <ul className="page-list">
+                    {primaryOutlines.map((o) => {
+                      const key = `outline:primary:${o.id}`;
+                      const link = `[[${o.title}]]`;
+                      return (
+                        <li
+                          key={o.id}
+                          className={key === p.activeOutlineKey ? "active" : ""}
+                          {...itemHandlers(
+                            link,
+                            () => p.onOpenOutline?.(o.id, undefined),
+                            () => p.onOpenOutline?.(o.id, undefined),
+                          )}
+                        >
+                          <span>≡ {o.title}</span>
+                          {o.pending_sealed_secrets > 0 && (
+                            <span className="sidebar-secret-count">🔒 {o.pending_sealed_secrets}</span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </>
             )}
           </div>
         )}
 
-        {p.mode === "pages" && (
-          <div className="sidebar-section-head sidebar-pages-head">
-            <span className="tiny muted">Pages</span>
-          </div>
-        )}
-        <ul className="page-list">
-          {list.length === 0 && <li className="muted">{p.mode === "pages" ? "No pages" : "No pages link here yet"}</li>}
-          {list.map((x) => (
-            <li key={x.id} className={x.id === p.active ? "active" : ""} onClick={() => p.onOpen(x.id)}>
-              {x.id === p.defaultId ? "⌂ " : ""}
-              {x.display_name}
-            </li>
-          ))}
-        </ul>
-
+        {/* 2. Shared mounts (above Pages so they aren't buried under hundreds of pages) */}
         {p.mode === "pages" &&
           (p.mountedVaults ?? []).map((mv) => {
             const mvOutlines = mv.outlines.filter((o) => o.title.toLowerCase().includes(q));
             const mvPages = mv.pages.filter((pg) => pg.display_name.toLowerCase().includes(q));
+            const totalCount = mv.outlines.length + mv.pages.length;
+            const filteredCount = mvOutlines.length + mvPages.length;
+            const secKey = `mount:${mv.shared_vault_id}`;
+            const secCollapsed = isCollapsed(secKey, filteredCount > 0);
             return (
               <div key={mv.id} className="sidebar-mount">
                 <div className="sidebar-section-head">
-                  <span className="sidebar-mount-title" title={mv.error ?? mv.display_name}>
-                    <span className={mv.open ? "ok-dot" : "warn-dot"}>●</span> Shared · {mv.display_name}
-                  </span>
+                  <button
+                    type="button"
+                    className="sidebar-collapse-btn sidebar-mount-title"
+                    aria-expanded={!secCollapsed}
+                    title={mv.error ?? mv.display_name}
+                    onClick={() => toggleSection(secKey)}
+                  >
+                    <span className="sidebar-chevron" aria-hidden="true">
+                      {secCollapsed ? "▸" : "▾"}
+                    </span>
+                    <span className={mv.open ? "ok-dot" : "warn-dot"}>●</span>
+                    <span className="ellipsis">
+                      Shared · {mv.display_name} ({filtering ? filteredCount : totalCount})
+                    </span>
+                  </button>
                   {mv.open && (
                     <span className="sidebar-mount-actions">
                       <button
@@ -426,15 +622,20 @@ export function Sidebar(p: {
                   )}
                 </div>
                 {mv.error && <div className="error tiny">{mv.error}</div>}
-                {mv.open && (
+                {mv.open && !secCollapsed && (
                   <ul className="page-list">
                     {mvOutlines.map((o) => {
                       const key = `outline:${mv.shared_vault_id}:${o.id}`;
+                      const link = `[[${mv.link_prefix}:${o.title}]]`;
                       return (
                         <li
                           key={o.id}
                           className={key === p.activeOutlineKey ? "active" : ""}
-                          onClick={() => p.onOpenOutline?.(o.id, mv.shared_vault_id)}
+                          {...itemHandlers(
+                            link,
+                            () => p.onOpenOutline?.(o.id, mv.shared_vault_id),
+                            () => p.onOpenOutline?.(o.id, mv.shared_vault_id),
+                          )}
                         >
                           <span>≡ {o.title}</span>
                           {o.pending_sealed_secrets > 0 && (
@@ -443,24 +644,98 @@ export function Sidebar(p: {
                         </li>
                       );
                     })}
-                    {mvPages.map((pg) => (
-                      <li
-                        key={pg.id}
-                        className={pg.id === p.active ? "active" : ""}
-                        onClick={() => p.onOpen(pg.id, mv.shared_vault_id)}
-                      >
-                        {pg.display_name}
-                      </li>
-                    ))}
+                    {mvPages.map((pg) => {
+                      const link = `[[${mv.link_prefix}:${pg.display_name}]]`;
+                      return (
+                        <li
+                          key={pg.id}
+                          className={pg.id === p.active ? "active" : ""}
+                          {...itemHandlers(
+                            link,
+                            () => p.onOpen(pg.id, mv.shared_vault_id),
+                            () => p.onOpen(pg.id, mv.shared_vault_id, { newTab: true }),
+                          )}
+                        >
+                          {pg.display_name}
+                        </li>
+                      );
+                    })}
                     {mvOutlines.length === 0 && mvPages.length === 0 && (
-                      <li className="muted tiny">Empty shared vault</li>
+                      <li className="muted tiny">
+                        {filtering ? "No matching items" : "Empty shared vault"}
+                      </li>
                     )}
                   </ul>
                 )}
               </div>
             );
           })}
+
+        {/* 3. Pages (or Backlinks) */}
+        {p.mode === "pages" ? (
+          <div className="sidebar-section">
+            <div className="sidebar-section-head sidebar-pages-head">
+              <button
+                type="button"
+                className="sidebar-collapse-btn"
+                aria-expanded={!isCollapsed("pages", list.length > 0)}
+                onClick={() => toggleSection("pages")}
+              >
+                <span className="sidebar-chevron" aria-hidden="true">
+                  {isCollapsed("pages", list.length > 0) ? "▸" : "▾"}
+                </span>
+                <span className="tiny muted">
+                  Pages ({filtering ? list.length : p.pages.length})
+                </span>
+              </button>
+            </div>
+            {!isCollapsed("pages", list.length > 0) && (
+              <ul className="page-list">
+                {list.length === 0 && <li className="muted">No pages</li>}
+                {list.map((x) => {
+                  const link = `[[${x.display_name}]]`;
+                  return (
+                    <li
+                      key={x.id}
+                      className={x.id === p.active ? "active" : ""}
+                      {...itemHandlers(
+                        link,
+                        () => p.onOpen(x.id),
+                        () => p.onOpen(x.id, undefined, { newTab: true }),
+                      )}
+                    >
+                      {x.id === p.defaultId ? "⌂ " : ""}
+                      {x.display_name}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ) : (
+          <ul className="page-list">
+            {list.length === 0 && <li className="muted">No pages link here yet</li>}
+            {list.map((x) => {
+              const link = `[[${x.display_name}]]`;
+              return (
+                <li
+                  key={x.id}
+                  className={x.id === p.active ? "active" : ""}
+                  {...itemHandlers(
+                    link,
+                    () => p.onOpen(x.id),
+                    () => p.onOpen(x.id, undefined, { newTab: true }),
+                  )}
+                >
+                  {x.id === p.defaultId ? "⌂ " : ""}
+                  {x.display_name}
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
     </aside>
   );
 }

@@ -23,6 +23,8 @@ pub const OUTLINE_REV_PREFIX: &str = "rev_";
 pub const SEALED_SECRET_PREFIX: &str = "ssec_";
 /// Record ID prefix reserved for mounted shared vaults (`mount_<uuid>`).
 pub const VAULT_MOUNT_PREFIX: &str = "mount_";
+/// Record ID prefix for synced vault directory entries stored inside a primary vault.
+pub const VAULT_DIR_PREFIX: &str = "vdir_";
 
 /// Normalised link key for a page name or alias: trimmed, whitespace
 /// collapsed, lowercase. `"  Pop!_OS  Notes "` → `"pop!_os notes"`.
@@ -746,6 +748,75 @@ pub fn normalize_link_prefix(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn default_dir_role() -> String {
+    "owner".into()
+}
+
+/// An encrypted vault directory entry stored inside a primary vault (`vdir_<vault_id>`).
+///
+/// Tracks other vaults the owner creates or joins across their devices so a new
+/// vault can be discovered and added on another device without scanning a QR
+/// code. Standalone entries MUST NOT contain the vault's data key — adding a
+/// discovered vault still requires its master password. Never indexed in search.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+pub struct VaultDirectoryEntry {
+    /// Record ID: always `vdir_<vault_id>`.
+    pub id: String,
+    pub vault_id: String,
+    pub name: String,
+    /// `"owner"` or `"member"` from this device's perspective.
+    #[serde(default = "default_dir_role")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_token: Option<String>,
+    /// `true` when this vault is also mounted inside the primary vault; `false` for standalone vaults.
+    #[serde(default)]
+    pub mounted: bool,
+    /// Friendly device label where this entry was last updated (e.g. `"Mac"`, `"iPhone"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_device_name: Option<String>,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub device_id: String,
+}
+
+impl std::fmt::Debug for VaultDirectoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultDirectoryEntry")
+            .field("id", &self.id)
+            .field("vault_id", &self.vault_id)
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("sync_server_url", &self.sync_server_url)
+            .field(
+                "sync_token",
+                &self.sync_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("mounted", &self.mounted)
+            .field("source_device_name", &self.source_device_name)
+            .field("updated_at", &self.updated_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VaultDirectoryEntry {
+    pub fn record_id(vault_id: &str) -> String {
+        format!("{VAULT_DIR_PREFIX}{vault_id}")
+    }
+
+    pub fn has_sync(&self) -> bool {
+        self.sync_server_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && self
+                .sync_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+    }
+}
+
 /// One decrypted record as stored inside a ciphertext.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
@@ -758,6 +829,7 @@ pub enum RecordPayload {
     OutlineRev(OutlineRev),
     SealedSecret(SealedSecretRecord),
     VaultMount(VaultMount),
+    VaultDirectory(VaultDirectoryEntry),
 }
 
 impl RecordPayload {
@@ -772,6 +844,7 @@ impl RecordPayload {
             RecordPayload::OutlineRev(r) => (r.timestamp, ""),
             RecordPayload::SealedSecret(s) => (s.created_at, &s.device_id),
             RecordPayload::VaultMount(m) => (m.modified_at, &m.device_id),
+            RecordPayload::VaultDirectory(e) => (e.updated_at, &e.device_id),
         }
     }
 }

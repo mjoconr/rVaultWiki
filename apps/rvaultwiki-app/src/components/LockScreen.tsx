@@ -8,7 +8,7 @@ import { PasswordInput } from "./PasswordInput";
 import { JoinSharedVaultDialog } from "./SharedVaults";
 import { InspectTable } from "./InspectTable";
 import { ConnectVaultDialog } from "./Pairing";
-import { openExistingVault, VaultManager } from "./Vaults";
+import { AvailableVaultsSection, openExistingVault, useAvailableVaults, VaultManager } from "./Vaults";
 
 type Dialog = "new" | "join" | "shared" | "import" | "connect" | "manage" | null;
 
@@ -52,6 +52,7 @@ export function LockScreen(props: {
 }) {
   const [vaults, setVaults] = useState<VaultFile[]>([]);
   const [known, setKnown] = useState<KnownVaults | null>(null);
+  const { available, reload: reloadAvailable } = useAvailableVaults();
   const [path, setPath] = useState("");
   const [pw, setPw] = useState("");
   const [pin, setPin] = useState("");
@@ -307,6 +308,15 @@ export function LockScreen(props: {
               : "No vaults yet. Start a new vault, connect to an existing synced vault, or import a VoodooPad document."}
           </p>
         )}
+        <AvailableVaultsSection
+          available={available}
+          onReload={async () => {
+            await loadVaults(null);
+            await reloadAvailable();
+          }}
+          onAdded={props.onUnlocked}
+          compact
+        />
         <div className="lock-actions">
           <button className="primary" onClick={() => setDialog("new")}>
             ＋ New Vault

@@ -2268,6 +2268,11 @@ export default function App() {
       openPath={vault.path}
       onSwitch={(p) => void switchVault(p)}
       onRenamedOpen={setVault}
+      onAddedVault={(v) => {
+        setVaultDialog(null);
+        setVault(v);
+        void reloadVaults();
+      }}
       onNew={() => void startNewVault()}
       onOpenExisting={openExistingAction}
     />
@@ -2335,6 +2340,7 @@ export default function App() {
         {sidebar && (
           <Sidebar
             mode={sidebar}
+            vaultId={vault.vault_id}
             pages={pages}
             outlines={primaryOutlines}
             mountedVaults={mountedVaults}
@@ -2342,10 +2348,11 @@ export default function App() {
             active={activeExtraTab?.kind === "outline" ? null : (draft?.id ?? null)}
             activeOutlineKey={activeExtraTab?.kind === "outline" ? activeExtraTab.key : null}
             defaultId={vault.default_page_id}
-            onOpen={(id, vaultId) => {
+            onToast={toast}
+            onOpen={(id, vaultId, opts) => {
               if (phone) setSidebar(null); // full-screen drawer on phones: close after picking
               if (vaultId) void openMountedPage(id, vaultId);
-              else void openPage(id);
+              else void openPage(id, opts);
             }}
             onOpenOutline={(outlineId, vaultId) => {
               if (phone) setSidebar(null);

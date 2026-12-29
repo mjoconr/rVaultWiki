@@ -262,6 +262,7 @@ async fn quiet_sync(app: &AppHandle, server_seq: i64) -> Quiet {
     // Reconcile mounted shared vaults before notifying the UI so newly synced
     // mounts are already open when the sidebar reloads.
     crate::mounts::reconcile_mounts(app).await;
+    crate::directory::on_vault_unlocked(app).await;
     if let Some(update) = RemoteUpdate::from_report(&report) {
         let _ = app.emit(REMOTE_UPDATED_EVENT, update);
     }
