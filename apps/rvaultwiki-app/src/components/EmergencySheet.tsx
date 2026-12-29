@@ -56,7 +56,7 @@ export function EmergencySheet(props: { vault: VaultInfo; onClose: () => void })
           : "Not configured (vault lives only on this device and its backups)";
 
   return createPortal(
-    <div className="sheet-overlay" role="dialog" aria-label="Emergency Sheet">
+    <div className="sheet-overlay safe-area" role="dialog" aria-label="Emergency Sheet">
       <div className="sheet-toolbar no-print">
         <button className="primary" onClick={() => window.print()}>
           🖨 Print

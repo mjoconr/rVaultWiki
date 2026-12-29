@@ -52,7 +52,7 @@ export function QuickSwitcher(p: { pages: PageRef[]; recent: PageRef[]; onOpen: 
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && p.onClose()}>
+    <div className="modal-backdrop safe-area safe-area-dialog safe-area-switcher" onMouseDown={(e) => e.target === e.currentTarget && p.onClose()}>
       <div className="switcher" role="dialog" aria-label="Quick switcher">
         <input
           autoFocus

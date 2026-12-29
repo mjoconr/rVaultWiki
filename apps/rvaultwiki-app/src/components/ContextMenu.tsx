@@ -35,8 +35,25 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
     if (!el) return;
     const w = el.offsetWidth;
     const h = el.offsetHeight;
-    const left = Math.max(MARGIN, Math.min(x, window.innerWidth - w - MARGIN));
-    const top = Math.max(MARGIN, Math.min(y, window.innerHeight - h - MARGIN));
+    let inset = { top: 0, right: 0, bottom: 0, left: 0 };
+    if (document.documentElement.classList.contains("phone-layout")) {
+      // Resolve the shared safe-area variables to pixels.
+      const probe = document.createElement("div");
+      probe.style.cssText = "position:fixed;visibility:hidden;pointer-events:none;padding:var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);";
+      document.body.appendChild(probe);
+      const cs = getComputedStyle(probe);
+      inset = {
+        top: parseFloat(cs.paddingTop) || 0,
+        right: parseFloat(cs.paddingRight) || 0,
+        bottom: parseFloat(cs.paddingBottom) || 0,
+        left: parseFloat(cs.paddingLeft) || 0,
+      };
+      probe.remove();
+    }
+    const minLeft = inset.left + MARGIN;
+    const minTop = inset.top + MARGIN;
+    const left = Math.max(minLeft, Math.min(x, window.innerWidth - inset.right - w - MARGIN));
+    const top = Math.max(minTop, Math.min(y, window.innerHeight - inset.bottom - h - MARGIN));
     setPos({ left, top });
     el.focus();
   }, [x, y, items]);

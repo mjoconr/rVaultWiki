@@ -127,7 +127,7 @@ export function SealedSecretsPanel(p: Props) {
   };
 
   return (
-    <aside className={`outline-drawer ${p.phone ? "outline-sheet" : ""}`} aria-label="Sealed secrets">
+    <aside className={`outline-drawer ${p.phone ? "outline-sheet safe-area" : ""}`} aria-label="Sealed secrets">
       <div className="drawer-head">
         <h3>{p.nodeId ? "Node Sealed Secrets" : "Pending Sealed Secrets"}</h3>
         <button className="icon-btn" onClick={p.onClose} aria-label="Close sealed secrets">

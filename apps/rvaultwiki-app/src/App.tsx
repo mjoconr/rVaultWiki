@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
@@ -307,6 +307,10 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle("mobile-app", mobileApp);
   }, [mobileApp]);
+  // On <html> so portals and the lock screen share the phone layout rules.
+  useLayoutEffect(() => {
+    document.documentElement.classList.toggle("phone-layout", phone || mobileUserAgent);
+  }, [phone]);
 
   // ---------------------------------------------------------------- updates (desktop only)
   // One shared updater: the startup check and manual checks (lock screen / Settings) all open the

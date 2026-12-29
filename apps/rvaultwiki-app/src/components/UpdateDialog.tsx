@@ -187,7 +187,7 @@ function UpdateDialogBody({ updater: u, status }: { updater: Updater; status: Up
   const notes = status.notes?.trim();
   const failed = u.error && !u.installing;
   return (
-    <div className="modal-backdrop centered" onMouseDown={(e) => e.target === e.currentTarget && !u.installing && u.dismiss()}>
+    <div className="modal-backdrop centered safe-area safe-area-dialog" onMouseDown={(e) => e.target === e.currentTarget && !u.installing && u.dismiss()}>
       <div ref={dialogRef} className="modal update-modal" role="alertdialog" aria-modal="true" aria-labelledby="update-dialog-title" aria-describedby="update-dialog-version">
         <div className="modal-head">
           <h2 id="update-dialog-title">Update Available</h2>

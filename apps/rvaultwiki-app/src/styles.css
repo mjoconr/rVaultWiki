@@ -12,6 +12,10 @@
   --ok: #1e8449;
   --mono: ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", Consolas, monospace;
   --radius: 6px;
+  --safe-area-top: env(safe-area-inset-top);
+  --safe-area-right: env(safe-area-inset-right);
+  --safe-area-bottom: env(safe-area-inset-bottom);
+  --safe-area-left: env(safe-area-inset-left);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Ubuntu, Cantarell, sans-serif;
   font-size: 14px;
   color: var(--text);
@@ -354,20 +358,20 @@ label.check.remember-quick { margin: 4px 0 8px; }
 html.scanning, html.scanning body { background: transparent !important; }
 html.scanning #root { visibility: hidden; }
 .scan-overlay { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; justify-content: space-between; align-items: center; background: transparent; visibility: visible; }
-.scan-top, .scan-bottom { width: 100%; background: rgba(0, 0, 0, 0.65); color: #fff; text-align: center; padding: max(16px, env(safe-area-inset-top)) 16px 16px; }
+.scan-top, .scan-bottom { width: 100%; background: rgba(0, 0, 0, 0.65); color: #fff; text-align: center; padding: max(16px, var(--safe-area-top)) 16px 16px; }
 .scan-top p { margin: 4px 0; font-size: 1.05em; }
 .scan-top .scan-sub { opacity: 0.75; font-size: 0.85em; }
-.scan-bottom { padding: 16px 16px max(20px, env(safe-area-inset-bottom)); }
+.scan-bottom { padding: 16px 16px max(20px, var(--safe-area-bottom)); }
 .scan-frame { width: min(72vw, 320px); aspect-ratio: 1; border: 3px solid #fff; border-radius: 18px; }
 
 /* ---------- phone layout (iPhone app, or any window ≤ 720px wide) ---------- */
 .sidebar-head { margin-top: 0; }
-.app.phone { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
-.app.phone .toolbar { gap: 2px; padding: max(6px, env(safe-area-inset-top)) 6px 6px; }
+.app.phone { padding-left: var(--safe-area-left); padding-right: var(--safe-area-right); }
+.app.phone .toolbar { gap: 2px; padding: max(6px, var(--safe-area-top)) 6px 6px; }
 .app.phone .toolbar .search { flex: 1; width: auto; min-width: 0; margin: 0 4px; }
 .app.phone .icon-btn { min-width: 40px; min-height: 40px; padding: 4px 6px; font-size: 18px; }
 .app.phone .badge { top: 2px; right: 0; }
-.app.phone .results { position: fixed; left: 6px; right: 6px; top: calc(max(6px, env(safe-area-inset-top)) + 52px); max-height: 70vh; }
+.app.phone .results { position: fixed; left: 6px; right: 6px; top: calc(max(6px, var(--safe-area-top)) + 52px); max-height: 70vh; }
 .app.phone .results li { padding: 10px 12px; }
 /* tab strip: one scrollable row, no scrollbar */
 .app.phone .tabbar { padding: 4px 6px 0; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
@@ -376,8 +380,7 @@ html.scanning #root { visibility: hidden; }
 .app.phone .tab-close { min-width: 28px; min-height: 28px; }
 /* Pages / Backlinks and Secrets become full-screen drawers */
 .app.phone .sidebar, .app.phone .drawer {
-  position: fixed; inset: 0; z-index: 40; width: auto; border: none;
-  padding: max(10px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  position: fixed; inset: 0; z-index: 40; width: auto;
 }
 .app.phone .drawer { z-index: 41; }
 .app.phone .page-list li { padding: 10px 8px; }
@@ -395,7 +398,7 @@ html.scanning #root { visibility: hidden; }
 .app.phone .editor-backdrop, .app.phone .editor-input { font-size: 16px; line-height: 1.5; padding: 12px; }
 .app.phone .page-view { padding: 12px; }
 .app.phone .banner { padding: 8px; }
-.app.phone .toast { bottom: max(18px, env(safe-area-inset-bottom)); max-width: 92vw; }
+.app.phone .toast { bottom: max(18px, var(--safe-area-bottom)); max-width: 92vw; }
 .ctx-menu { max-width: min(360px, 92vw); }
 
 @media (max-width: 720px) {
@@ -404,15 +407,11 @@ html.scanning #root { visibility: hidden; }
   button { min-height: 40px; }
   .icon-btn { min-width: 40px; }
   label.check input { width: 20px; height: 20px; }
-  .lock-screen { align-items: flex-start; padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); overflow: auto; }
+  .lock-screen { align-items: flex-start; overflow: auto; }
   .lock-card { width: 100%; max-width: 100%; padding: 20px 16px; }
   .lock-actions button { min-height: 44px; }
   .pin-input { font-size: 22px; }
-  /* modals become full-screen sheets below the safe area */
-  .modal-backdrop { padding-top: 0; align-items: stretch; }
-  .modal, .modal.wide { width: 100%; max-width: 100%; max-height: none; height: 100%; border-radius: 0; padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
-  .modal-head { position: sticky; top: 0; z-index: 2; background: var(--panel); padding-top: max(12px, env(safe-area-inset-top)); }
-  .modal-body { padding-bottom: max(24px, calc(env(safe-area-inset-bottom) + 16px)); }
+  /* Phone modal sizing and safe areas are defined in the shared rules below. */
   .seg { flex-wrap: wrap; }
   .seg button { flex: 1 1 30%; }
   .row { flex-wrap: wrap; }
@@ -420,7 +419,7 @@ html.scanning #root { visibility: hidden; }
   .row.end > button { flex: 1 1 auto; }
   .settings-pane > button { align-self: stretch; }
   .pair-summary { grid-template-columns: minmax(0, 1fr); }
-  .switcher { width: 100%; max-width: 100%; border-radius: 0; margin-top: env(safe-area-inset-top); }
+  .switcher { width: 100%; max-width: 100%; border-radius: 0; }
   .switcher li { padding: 10px 14px; }
 }
 @media (max-width: 720px) {
@@ -429,10 +428,10 @@ html.scanning #root { visibility: hidden; }
 
 /* ---------- phone landscape: reclaim vertical space (top bar, tabs, page header) ---------- */
 @media (orientation: landscape) and (max-height: 500px) {
-  .app.phone .toolbar { padding: max(2px, env(safe-area-inset-top)) 6px 2px; min-height: 38px; }
+  .app.phone .toolbar { padding: max(2px, var(--safe-area-top)) 6px 2px; min-height: 38px; }
   .app.phone .icon-btn { min-width: 36px; min-height: 32px; padding: 2px 6px; font-size: 17px; line-height: 1.1; }
   .app.phone .toolbar .search input { padding: 2px 8px; min-height: 30px; }
-  .app.phone .results { top: calc(max(2px, env(safe-area-inset-top)) + 40px); max-height: 60vh; }
+  .app.phone .results { top: calc(max(2px, var(--safe-area-top)) + 40px); max-height: 60vh; }
   .app.phone .tabbar { padding: 2px 6px 0; }
   .app.phone .tab { min-height: 26px; padding: 2px 4px 2px 10px; font-size: 13px; }
   .app.phone .tab-close { min-width: 22px; min-height: 22px; }
@@ -523,7 +522,7 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 
 /* ---------- emergency sheet (printable, same layout as rContact) ---------- */
 .sheet-overlay { position: fixed; inset: 0; z-index: 200; overflow: auto; background: #fff; color: #000; -webkit-user-select: text; user-select: text; }
-.sheet-toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: max(10px, env(safe-area-inset-top)) 10px 10px; background: #f3f3f3; border-bottom: 1px solid #ccc; }
+.sheet-toolbar { position: sticky; top: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: max(10px, var(--safe-area-top)) 10px 10px; background: #f3f3f3; border-bottom: 1px solid #ccc; }
 .sheet-toolbar button { background: #fff; color: #000; border-color: #aaa; }
 .sheet-toolbar button.primary { background: #2f6fed; color: #fff; border-color: #2f6fed; }
 .sheet-hint { color: #444; font-size: 12px; }
@@ -1003,38 +1002,11 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 
 /* ---------- in-app text input and confirmation dialogs ---------- */
 .prompt-dialog-host { display: contents; }
-.modal-backdrop.prompt-dialog-backdrop { z-index: 80; padding-bottom: env(safe-area-inset-bottom); padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); overflow: auto; }
+.modal-backdrop.prompt-dialog-backdrop { z-index: 80; padding-bottom: var(--safe-area-bottom); padding-left: var(--safe-area-left); padding-right: var(--safe-area-right); overflow: auto; }
 .modal.prompt-dialog { color: var(--text); border: 1px solid var(--border); }
 .prompt-dialog-form { display: flex; flex-direction: column; gap: 12px; }
 .prompt-dialog-form .row.end { margin-top: 0; }
 .prompt-dialog-message { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-
-.app.phone .modal-backdrop.prompt-dialog-backdrop {
-  align-items: flex-start;
-  padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-}
-.app.phone .modal.prompt-dialog {
-  width: 100%; max-width: 440px; height: auto; max-height: 100%; border-radius: 10px;
-  padding-left: 0; padding-right: 0;
-}
-.app.phone .prompt-dialog .modal-head { padding-top: 12px; }
-.app.phone .prompt-dialog .modal-body { padding-bottom: 16px; }
-.app.phone .prompt-dialog input { font-size: 16px; }
-.app.phone .prompt-dialog button { min-height: 40px; }
-
-@media (max-width: 720px) {
-  .modal-backdrop.prompt-dialog-backdrop {
-    align-items: flex-start;
-    padding: max(16px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
-  }
-  .modal.prompt-dialog {
-    width: 100%; max-width: 440px; height: auto; max-height: 100%; border-radius: 10px;
-    padding-left: 0; padding-right: 0;
-  }
-  .prompt-dialog .modal-head { padding-top: 12px; }
-  .prompt-dialog .modal-body { padding-bottom: 16px; }
-  .prompt-dialog input { font-size: 16px; }
-}
 
 @media (prefers-color-scheme: dark) {
   .modal-backdrop.prompt-dialog-backdrop { background: rgba(0, 0, 0, 0.55); }
@@ -1051,4 +1023,177 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
   }
   .prompt-dialog input { background: #1d2228; border-color: var(--border); color: var(--text); }
   .prompt-dialog button:not(.primary):hover:not(:disabled) { background: #363d49; border-color: #626c7d; }
+}
+
+/* ---------- shared phone safe areas (portrait and landscape) ----------
+   The borders occupy the device's unsafe edges and, unlike padding, also clip
+   scrolling content. Transparent borders show the element's own background.
+   All new phone sheets, drawers, modals and full-screen views use .safe-area. */
+html.phone-layout .safe-area {
+  --safe-area-min-top: 10px;
+  --safe-area-min-x: 12px;
+  --safe-area-min-bottom: 12px;
+  box-sizing: border-box;
+  border-style: solid;
+  border-color: transparent;
+  border-width: var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);
+  background-clip: border-box;
+  padding-top: max(0px, calc(var(--safe-area-min-top) - var(--safe-area-top)));
+  padding-right: max(0px, calc(var(--safe-area-min-x) - var(--safe-area-right)));
+  padding-bottom: max(0px, calc(var(--safe-area-min-bottom) - var(--safe-area-bottom)));
+  padding-left: max(0px, calc(var(--safe-area-min-x) - var(--safe-area-left)));
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Content below the main toolbar: the app shell already supplies side insets. */
+html.phone-layout .safe-area.safe-area-content {
+  --safe-area-min-bottom: 12px;
+  border-top: 0;
+  border-right: 0;
+  border-left: 0;
+  padding-top: 12px;
+  padding-right: 16px;
+  padding-left: 16px;
+}
+
+/* Modals become full-screen sheets in both phone orientations. */
+html.phone-layout .modal-backdrop { padding-top: 0; align-items: stretch; }
+html.phone-layout .modal,
+html.phone-layout .modal.wide {
+  width: 100%; max-width: 100%; max-height: none; height: 100%; border-radius: 0;
+}
+html.phone-layout .safe-area.modal {
+  --safe-area-min-top: 0px;
+  --safe-area-min-x: 0px;
+  --safe-area-min-bottom: 0px;
+}
+html.phone-layout .modal-head { position: sticky; top: 0; z-index: 2; background: var(--panel); }
+html.phone-layout .modal.safe-area > .modal-head {
+  padding-top: max(0px, calc(12px - var(--safe-area-top)));
+}
+html.phone-layout .modal.safe-area > .modal-body {
+  padding-bottom: max(16px, calc(24px - var(--safe-area-bottom)));
+}
+
+/* Floating dialogs put the shared class on their backdrop. */
+html.phone-layout .modal-backdrop.safe-area.safe-area-dialog {
+  --safe-area-min-top: 16px;
+  --safe-area-min-x: 12px;
+  --safe-area-min-bottom: 16px;
+  align-items: flex-start;
+  overflow: auto;
+}
+html.phone-layout .modal-backdrop.safe-area.safe-area-switcher {
+  --safe-area-min-top: 0px;
+  --safe-area-min-x: 0px;
+  --safe-area-min-bottom: 0px;
+}
+html.phone-layout .switcher {
+  width: 100%; max-width: 100%; max-height: 100%; overflow-y: auto;
+}
+html.phone-layout .modal.prompt-dialog,
+html.phone-layout .modal.wide.prompt-dialog {
+  width: 100%; max-width: 440px; height: auto; max-height: 100%;
+  flex: none; border-radius: 10px; padding: 0;
+}
+html.phone-layout .prompt-dialog .modal-head { padding-top: 12px; }
+html.phone-layout .prompt-dialog .modal-body { padding-bottom: 16px; }
+html.phone-layout .prompt-dialog input { font-size: 16px; }
+html.phone-layout .prompt-dialog button { min-height: 40px; }
+
+html.phone-layout .modal-backdrop.centered.safe-area.safe-area-dialog {
+  --safe-area-min-top: 16px;
+  --safe-area-min-x: 16px;
+  --safe-area-min-bottom: 16px;
+  align-items: center;
+}
+html.phone-layout .modal.update-modal {
+  width: 100%; max-width: 420px; height: auto; max-height: 84vh; border-radius: 10px;
+}
+
+html.phone-layout .safe-area.lock-screen {
+  --safe-area-min-top: 16px;
+  --safe-area-min-bottom: 16px;
+  align-items: flex-start;
+  overflow: auto;
+}
+html.phone-layout .safe-area.sheet-overlay,
+html.phone-layout .safe-area.scan-overlay {
+  --safe-area-min-top: 0px;
+  --safe-area-min-x: 0px;
+  --safe-area-min-bottom: 0px;
+}
+html.phone-layout .sheet-overlay.safe-area .sheet-toolbar { padding-top: 10px; }
+html.phone-layout .scan-overlay.safe-area .scan-top { padding-top: 16px; }
+html.phone-layout .scan-overlay.safe-area .scan-bottom { padding-bottom: 20px; }
+
+/* Keep scrolling content from shrinking or overflowing on phones. */
+html.phone-layout .outline-drawer.outline-sheet > *,
+html.phone-layout .outline-main > *,
+html.phone-layout .sidebar-scroll > *, html.phone-layout .sidebar-scroll .page-list { flex: 0 0 auto; }
+html.phone-layout .outline-drawer.outline-sheet {
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+}
+html.phone-layout .outline-drawer.outline-sheet .drawer-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
+  margin-top: 0;
+}
+html.phone-layout .outline-title-group { flex-wrap: wrap; max-width: 100%; }
+html.phone-layout .outline-title { overflow-wrap: anywhere; }
+html.phone-layout .outline-toolbar-actions { min-width: 0; max-width: 100%; }
+html.phone-layout .outline-toolbar-actions button,
+html.phone-layout .outline-node-menu button { white-space: normal; max-width: 100%; }
+html.phone-layout .outline-meta { min-width: 0; }
+html.phone-layout .outline-meta > *,
+html.phone-layout .outline-node-text .sealed-chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+html.phone-layout .outline-quick-add input { min-width: 0; }
+html.phone-layout .sidebar-section-head { flex-wrap: wrap; }
+html.phone-layout .sidebar-mount-title { min-width: 0; max-width: 100%; }
+html.phone-layout .sidebar-mount-actions { max-width: 100%; flex-wrap: wrap; }
+html.phone-layout .sidebar-scroll { min-height: 0; overflow-x: hidden; }
+
+html.phone-layout .mount-card-head { flex-wrap: wrap; }
+html.phone-layout .mount-card-head > *,
+html.phone-layout .mount-form .row > * { min-width: 0; }
+html.phone-layout .mount-card { overflow-wrap: anywhere; }
+html.phone-layout .mount-form { min-width: 0; }
+
+html.phone-layout .results {
+  left: max(6px, var(--safe-area-left));
+  right: max(6px, var(--safe-area-right));
+  max-height: calc(100% - var(--safe-area-top) - var(--safe-area-bottom) - 110px);
+}
+html.phone-layout .toast {
+  max-width: calc(100% - var(--safe-area-left) - var(--safe-area-right) - 24px);
+  width: max-content;
+  overflow-wrap: anywhere;
+}
+
+html.phone-layout .wiki-autocomplete {
+  bottom: max(12px, var(--safe-area-bottom));
+  max-height: min(240px, 45vh);
+}
+html.phone-layout .ctx-menu {
+  max-width: calc(100% - var(--safe-area-left) - var(--safe-area-right) - 12px);
+  max-height: calc(100% - var(--safe-area-top) - var(--safe-area-bottom) - 12px);
+  overflow-y: auto;
+}
+
+@media (orientation: landscape) and (max-height: 500px) {
+  html.phone-layout .safe-area.safe-area-content { padding-top: 8px; }
+  html.phone-layout .results { top: calc(max(2px, var(--safe-area-top)) + 40px); }
+}
+
+@media print {
+  html.phone-layout .safe-area.sheet-overlay { border: 0; padding: 0; }
 }

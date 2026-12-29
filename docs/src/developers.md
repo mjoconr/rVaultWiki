@@ -26,3 +26,13 @@ mdbook serve docs
 ```
 
 Pushing changes under `docs/` to `main` builds and publishes the site with GitHub Pages.
+## Contributing: phone layouts
+
+All phone sheets and modals must use the shared safe-area wrapper/class: use the
+`Modal` component, or add `safe-area` (from `apps/rvaultwiki-app/src/styles.css`)
+to a full-screen sheet, drawer or view. For a floating dialog, put
+`safe-area safe-area-dialog` on its backdrop instead. For scrollable content
+already below the main toolbar, use `safe-area safe-area-content`. These classes
+use the same safe-area variables as the main toolbar and apply in both portrait
+and landscape, without changing the desktop layout. Check new screens in both
+orientations, including after scrolling to the bottom.
