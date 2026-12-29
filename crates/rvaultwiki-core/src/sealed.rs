@@ -41,6 +41,18 @@ const SEALED_AAD_PREFIX: &str = "rvaultwiki:sealed-secret:v1";
 const HKDF_SALT: &[u8] = b"rvaultwiki:sealed-secret:hkdf-salt:v1";
 const HKDF_INFO_PREFIX: &[u8] = b"rvaultwiki:sealed-secret:hkdf-info:v1|";
 
+/// Build a fresh X25519 secret from 32 bytes of OS randomness.
+///
+/// x25519-dalek 3 draws randomness through rand_core 0.10, while this workspace
+/// uses rand 0.8, so the bytes are filled with the existing OsRng and loaded
+/// directly. X25519 clamps the scalar during multiplication, so the resulting
+/// key pairs and shared secrets are identical to those produced before.
+fn random_static_secret() -> StaticSecret {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    StaticSecret::from(*bytes)
+}
+
 /// Deterministic fingerprint of a 32-byte X25519 public key:
 /// full 64-character lowercase hex SHA-256 digest.
 pub fn public_key_fingerprint(public_key: &[u8; 32]) -> String {
@@ -109,7 +121,7 @@ impl std::fmt::Debug for SealedKeypair {
 impl SealedKeypair {
     /// Generate a fresh random X25519 keypair using OS randomness.
     pub fn generate() -> Self {
-        let static_secret = StaticSecret::random_from_rng(OsRng);
+        let static_secret = random_static_secret();
         let public = PublicKey::from(&static_secret).to_bytes();
         let secret = Zeroizing::new(static_secret.to_bytes());
         Self { secret, public }
@@ -282,7 +294,7 @@ pub fn seal_secret(
             "recipient key_id mismatch: got {key_id}, expected {expected_id}"
         )));
     }
-    let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_secret = random_static_secret();
     let ephemeral_pub = PublicKey::from(&ephemeral_secret).to_bytes();
     let shared = ephemeral_secret.diffie_hellman(&PublicKey::from(*recipient_pubkey));
     if !shared.was_contributory() {
@@ -390,4 +402,42 @@ pub fn unseal_record(
         &nonce,
         &ct,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(s: &str) -> [u8; 32] {
+        assert_eq!(s.len(), 64);
+        let mut out = [0u8; 32];
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    /// RFC 7748 section 6.1 Diffie-Hellman vectors. Proves the X25519 key
+    /// agreement (public keys and shared secret) is unchanged by the
+    /// x25519-dalek upgrade, so existing sealed records and key files keep
+    /// decrypting.
+    #[test]
+    fn rfc7748_section_6_1_vectors() {
+        let alice_priv = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let alice_pub = hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
+        let bob_priv = hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        let bob_pub = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+        let alice = SealedKeypair::from_secret_bytes(&alice_priv).unwrap();
+        let bob = SealedKeypair::from_secret_bytes(&bob_priv).unwrap();
+        assert_eq!(alice.public_key_bytes(), &alice_pub);
+        assert_eq!(bob.public_key_bytes(), &bob_pub);
+
+        let ab = StaticSecret::from(alice_priv).diffie_hellman(&PublicKey::from(bob_pub));
+        let ba = StaticSecret::from(bob_priv).diffie_hellman(&PublicKey::from(alice_pub));
+        assert!(ab.was_contributory() && ba.was_contributory());
+        assert_eq!(ab.as_bytes(), &shared);
+        assert_eq!(ba.as_bytes(), &shared);
+    }
 }
