@@ -195,26 +195,25 @@ pub async fn check_status(app: &AppHandle) {
             Some((v.vault_id().to_string(), cfg))
         })
     };
-    let Some((vault_id, cfg)) = target else {
-        return;
-    };
-    let Ok(client) = SyncClient::from_config(&cfg) else {
-        return;
-    };
-    match client.vault_status(&vault_id).await {
-        Ok(StatusCheck::Active(s)) => {
-            let mut g = state.vault.lock().await;
-            if let Some(v) = g.as_mut() {
-                if v.vault_id() == vault_id {
-                    store_role(app, v, SyncRole::parse(&s.role), &s.token_id);
+    if let Some((vault_id, cfg)) = target {
+        if let Ok(client) = SyncClient::from_config(&cfg) {
+            match client.vault_status(&vault_id).await {
+                Ok(StatusCheck::Active(s)) => {
+                    let mut g = state.vault.lock().await;
+                    if let Some(v) = g.as_mut() {
+                        if v.vault_id() == vault_id {
+                            store_role(app, v, SyncRole::parse(&s.role), &s.token_id);
+                        }
+                    }
                 }
+                Ok(StatusCheck::Ended(end)) => {
+                    handle_access_end(app, &vault_id, end).await;
+                }
+                Ok(StatusCheck::Unsupported) | Err(_) => {}
             }
         }
-        Ok(StatusCheck::Ended(end)) => {
-            handle_access_end(app, &vault_id, end).await;
-        }
-        Ok(StatusCheck::Unsupported) | Err(_) => {}
     }
+    crate::mounts::check_mounted_statuses(app).await;
 }
 
 /// How often the open vault checks in with `GET /status`.
@@ -248,11 +247,12 @@ impl StatusChecks {
 pub async fn restart_status_checks(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.status.stop();
-    let syncs = {
+    let primary_syncs = {
         let g = state.vault.lock().await;
         g.as_ref()
             .is_some_and(|v| v.sync_config().ok().flatten().is_some())
     };
+    let syncs = primary_syncs || crate::mounts::any_mounted_has_sync(&state).await;
     if !syncs {
         return;
     }

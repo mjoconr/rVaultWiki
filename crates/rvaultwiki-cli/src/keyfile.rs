@@ -125,3 +125,54 @@ pub fn write_key_file(path: &Path, key: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("failed to write key file {}: {e}", path.display()))?;
     Ok(())
 }
+
+/// Write a 32-byte key as 64-char hex with `0600` permissions on Unix.
+/// When `overwrite` is `false`, refuses to overwrite an existing file atomically.
+pub fn write_key_file_checked(path: &Path, key: &[u8], overwrite: bool) -> Result<(), String> {
+    if overwrite {
+        return write_key_file(path, key);
+    }
+    if key.len() != 32 {
+        return Err(format!("expected 32-byte key, got {}", key.len()));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+    let mut hex = Zeroizing::new(String::with_capacity(65));
+    for &b in key {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex.push('\n');
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "refusing to overwrite existing key file: {} (pass --force to overwrite)",
+                path.display()
+            )
+        } else {
+            format!("failed to create key file {}: {e}", path.display())
+        }
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(hex.as_bytes())
+        .map_err(|e| format!("failed to write key file {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("failed to sync key file {}: {e}", path.display()))?;
+    Ok(())
+}

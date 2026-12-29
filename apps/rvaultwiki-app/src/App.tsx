@@ -9,6 +9,7 @@ import type {
   MemberVaultWiped,
   MountedVaultUpdateEvent,
   MountedVaultView,
+  MountedVaultWipedEvent,
   OpenTab,
   OutlineSummary,
   Page,
@@ -281,6 +282,8 @@ export default function App() {
   const syncing = useRef(false);
   const quietWrites = useRef(false);
   const syncDebounce = useRef<number>(0);
+  const mountedSyncing = useRef<Set<string>>(new Set());
+  const mountedSyncDebounce = useRef<Map<string, number>>(new Map());
   const titleCache = useRef<Record<string, string>>({});
 
   const toast = useCallback((m: React.ReactNode) => {
@@ -972,15 +975,72 @@ export default function App() {
 
   // ---------------------------------------------------------------- sync
 
+  const doSyncMounted = useCallback(
+    async (vaultId: string, quiet = true): Promise<SyncReport | undefined> => {
+      const mv = outlineStateRef.current.mounts.find((m) => m.shared_vault_id === vaultId);
+      if (!mv || !mv.open || !mv.has_sync) return undefined;
+      if (mountedSyncing.current.has(vaultId)) return undefined;
+      mountedSyncing.current.add(vaultId);
+      try {
+        if (draftRef.current?.vaultId === vaultId) {
+          quietWrites.current = true;
+          try {
+            await flush();
+          } finally {
+            quietWrites.current = false;
+          }
+        }
+        setSync("syncing");
+        const r = await backend.syncNow(vaultId);
+        setSync("idle");
+        if (r.rejected > 0) {
+          setSync("error");
+          setSyncTitle(`${mv.display_name}: ${syncIncompleteText(r.rejected)}`);
+          toast(`${mv.display_name}: ${syncIncompleteText(r.rejected)}`);
+        } else {
+          setSyncTitle(`Synced ${mv.display_name} ${new Date().toLocaleTimeString()} — pulled ${r.pulled}, pushed ${r.pushed}`);
+        }
+        if (r.conflict_copies > 0) {
+          toast(`${mv.display_name}: sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
+        } else if (!quiet && r.rejected === 0) {
+          toast(`Synced ${mv.display_name}: pulled ${r.pulled}, pushed ${r.pushed}.`);
+        }
+        if (r.applied > 0 || r.conflicts > 0 || mv.sync_error) {
+          void refreshMountsAndOutlines();
+          setOutlineRefreshTick((n) => n + 1);
+          const d = draftRef.current;
+          if (d && d.vaultId === vaultId && !isDirty(d)) {
+            await loadPage(d.id, vaultId).catch(() => {});
+          }
+        }
+        return r;
+      } catch (e) {
+        const msg = errorText(e);
+        setSync("error");
+        setSyncTitle(`${mv.display_name} sync failed: ${msg}`);
+        if (!quiet) toast(`${mv.display_name} sync failed: ${msg}`);
+        void refreshMountsAndOutlines();
+        return undefined;
+      } finally {
+        mountedSyncing.current.delete(vaultId);
+      }
+    },
+    [flush, loadPage, refreshMountsAndOutlines, toast],
+  );
+  const syncMountedRef = useRef(doSyncMounted);
+  syncMountedRef.current = doSyncMounted;
+
   const doSync = useCallback(
     async (quiet = false): Promise<SyncReport | undefined> => {
       const v = await backend.vaultInfo().catch(() => null);
-      if (!v?.has_sync) {
+      const syncedMounts = outlineStateRef.current.mounts.filter((m) => m.open && m.has_sync);
+      if (!v?.has_sync && syncedMounts.length === 0) {
         if (!quiet) setSettings(true);
         return undefined;
       }
       if (syncing.current) return undefined;
       syncing.current = true;
+      let primaryReport: SyncReport | undefined;
       try {
         // The flush is part of this sync, so it must not schedule another.
         quietWrites.current = true;
@@ -989,27 +1049,34 @@ export default function App() {
         } finally {
           quietWrites.current = false;
         }
-        setSync("syncing");
-        const r = await backend.syncNow();
-        setLastSync(r);
-        setSync("idle");
-        if (r.rejected > 0) {
-          // Not an error (everything else synced), but never a silent success.
-          setSync("error");
-          setSyncTitle(syncIncompleteText(r.rejected));
-          toast(syncIncompleteText(r.rejected));
-        } else {
-          setSyncTitle(`Synced ${new Date().toLocaleTimeString()} — pulled ${r.pulled}, pushed ${r.pushed}`);
+        if (v?.has_sync) {
+          setSync("syncing");
+          const r = await backend.syncNow();
+          primaryReport = r;
+          setLastSync(r);
+          setSync("idle");
+          if (r.rejected > 0) {
+            // Not an error (everything else synced), but never a silent success.
+            setSync("error");
+            setSyncTitle(syncIncompleteText(r.rejected));
+            toast(syncIncompleteText(r.rejected));
+          } else {
+            setSyncTitle(`Synced ${new Date().toLocaleTimeString()} — pulled ${r.pulled}, pushed ${r.pushed}`);
+          }
+          if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
+          else if (!quiet && r.rejected === 0) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
+          if (r.applied > 0) {
+            void refreshMountsAndOutlines();
+            await refreshPages();
+            const d = draftRef.current;
+            if (d && !d.vaultId && !isDirty(d)) await loadPage(d.id).catch(() => {});
+          }
         }
-        if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
-        else if (!quiet && r.rejected === 0) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
-        if (r.applied > 0) {
-          void refreshMountsAndOutlines();
-          await refreshPages();
-          const d = draftRef.current;
-          if (d && !isDirty(d)) await loadPage(d.id).catch(() => {});
+        // Also sync all open mounted shared vaults that have sync configured.
+        for (const mv of syncedMounts) {
+          await syncMountedRef.current(mv.shared_vault_id, quiet && Boolean(v?.has_sync));
         }
-        return r;
+        return primaryReport;
       } catch (e) {
         setSync("error");
         setSyncTitle(`Sync failed: ${errorText(e)}`);
@@ -1024,6 +1091,8 @@ export default function App() {
   const syncRef = useRef(doSync);
   syncRef.current = doSync;
   const hasSync = !!vault?.has_sync;
+  const hasMountedSync = mountedVaults.some((m) => m.open && m.has_sync);
+  const anySync = hasSync || hasMountedSync;
   const vaultPath = vault?.path;
 
   // Debounced sync after any local change. Re-calling restarts the timer; a
@@ -1040,29 +1109,51 @@ export default function App() {
     }, EDIT_SYNC_MS);
   }, []);
 
-  // Every local vault write (pages, secrets, attachments, links) syncs a few
-  // seconds later. Sync is always on once it is set up.
+  const scheduleMountedSync = useCallback((vaultId: string) => {
+    const prev = mountedSyncDebounce.current.get(vaultId);
+    if (prev !== undefined) window.clearTimeout(prev);
+    const id = window.setTimeout(function run() {
+      if (mountedSyncing.current.has(vaultId)) {
+        mountedSyncDebounce.current.set(vaultId, window.setTimeout(run, EDIT_SYNC_MS));
+        return;
+      }
+      mountedSyncDebounce.current.delete(vaultId);
+      void syncMountedRef.current(vaultId, true).catch(() => {});
+    }, EDIT_SYNC_MS);
+    mountedSyncDebounce.current.set(vaultId, id);
+  }, []);
+
+  // Every local vault write (pages, outlines, secrets, attachments, links,
+  // drop-box keys) syncs a few seconds later — for both primary and mounted vaults.
   useEffect(() => {
-    if (!hasSync) return;
-    const un = onVaultMutated(() => {
-      if (!quietWrites.current) scheduleSync();
+    if (!anySync) return;
+    const un = onVaultMutated((mutatedVaultId) => {
+      if (quietWrites.current) return;
+      if (mutatedVaultId && mutatedVaultId !== vault?.vault_id) {
+        scheduleMountedSync(mutatedVaultId);
+      } else if (hasSync) {
+        scheduleSync();
+      }
     });
+    const timers = mountedSyncDebounce.current;
     return () => {
       un();
       window.clearTimeout(syncDebounce.current);
+      timers.forEach((t) => window.clearTimeout(t));
+      timers.clear();
     };
-  }, [hasSync, vaultPath, scheduleSync]);
+  }, [anySync, hasSync, vault?.vault_id, vaultPath, scheduleSync, scheduleMountedSync]);
 
   // Shortly after unlock, then every couple of minutes.
   useEffect(() => {
-    if (!hasSync) return;
+    if (!anySync) return;
     const first = window.setTimeout(() => void syncRef.current(true).catch(() => {}), FIRST_SYNC_MS);
     const every = window.setInterval(() => void syncRef.current(true).catch(() => {}), AUTO_SYNC_MS);
     return () => {
       window.clearTimeout(first);
       window.clearInterval(every);
     };
-  }, [hasSync, vaultPath]);
+  }, [anySync, vaultPath]);
 
   // Foreground / resume: iOS freezes sockets in the background, and a desktop
   // window may have been hidden for hours, so catch up the moment the app is
@@ -1070,7 +1161,7 @@ export default function App() {
   // together) and never on top of a running sync.
   const lastForegroundSync = useRef(0);
   useEffect(() => {
-    if (!hasSync) return;
+    if (!anySync) return;
     const catchUp = () => {
       if (document.visibilityState !== "visible") return;
       const now = Date.now();
@@ -1084,7 +1175,7 @@ export default function App() {
       document.removeEventListener("visibilitychange", catchUp);
       window.removeEventListener("focus", catchUp);
     };
-  }, [hasSync, vaultPath]);
+  }, [anySync, vaultPath]);
 
   // Live push (rVaultSync server-sent events): the backend has already pulled
   // and merged what another device changed, so just refresh what is on screen.
@@ -1855,22 +1946,63 @@ export default function App() {
   useEffect(() => {
     if (!vault) return;
     let alive = true;
-    let unlisten: (() => void) | undefined;
-    listen<MountedVaultUpdateEvent>("mounted-vault-updated", () => {
+    let unlistenUpdate: (() => void) | undefined;
+    let unlistenWiped: (() => void) | undefined;
+    listen<MountedVaultUpdateEvent>("mounted-vault-updated", (ev) => {
       if (!alive) return;
       void refreshMountsAndOutlines();
       setOutlineRefreshTick((n) => n + 1);
+      const d = draftRef.current;
+      if (d && d.vaultId === ev.payload.vault_id && !isDirty(d)) {
+        void loadPage(d.id, d.vaultId).catch(() => {});
+      }
+      if (ev.payload.rejected > 0) {
+        setSync("error");
+        setSyncTitle(syncIncompleteText(ev.payload.rejected));
+        toast(syncIncompleteText(ev.payload.rejected));
+      } else if (ev.payload.conflict_copies > 0) {
+        toast(`Sync kept both versions of ${ev.payload.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
+      }
     })
       .then((fn) => {
-        if (alive) unlisten = fn;
+        if (alive) unlistenUpdate = fn;
         else fn();
       })
       .catch(() => {});
+
+    listen<MountedVaultWipedEvent>("mounted-vault-wiped", (ev) => {
+      if (!alive) return;
+      const wipedId = ev.payload.vault_id;
+      setExtraTabs((prev) => prev.filter((t) => t.vaultId !== wipedId));
+      setActiveExtraKey((prev) => {
+        if (!prev) return prev;
+        const belongs = prev.includes(`:${wipedId}:`);
+        return belongs ? null : prev;
+      });
+      if (draftRef.current?.vaultId === wipedId) {
+        const fallback = ui.active_tab_page_id ?? vault.default_page_id;
+        if (fallback) void loadPage(fallback).catch(() => {});
+      }
+      void refreshMountsAndOutlines();
+      setOutlineRefreshTick((n) => n + 1);
+      toast(
+        ev.payload.reason === "vault_wiped"
+          ? `The owner wiped the mounted shared vault “${ev.payload.vault_name}”, so it was removed from this device.`
+          : `Your access to the mounted shared vault “${ev.payload.vault_name}” was revoked, so it was removed from this device.`,
+      );
+    })
+      .then((fn) => {
+        if (alive) unlistenWiped = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     return () => {
       alive = false;
-      unlisten?.();
+      unlistenUpdate?.();
+      unlistenWiped?.();
     };
-  }, [vault, refreshMountsAndOutlines]);
+  }, [vault, ui.active_tab_page_id, loadPage, refreshMountsAndOutlines, toast]);
 
   // One-way [[ autocomplete suggestions:
   // - Primary vault pages see primary pages, primary outlines, and mounted vault pages/outlines (Prefix:Title).

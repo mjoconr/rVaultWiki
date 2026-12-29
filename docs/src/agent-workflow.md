@@ -22,7 +22,7 @@ The CLI opens an encrypted vault in one of two ways:
 - **Key file.** `join` writes one if you specify `--key-file` or `RVAULTWIKI_KEY_FILE`. This is the normal way for agents and scripts.
 - **Password prompt.** Without a key file, a person running the CLI in a terminal is asked for the vault password. When stdin is not a terminal, a key file is required.
 
-There is no CLI command that exports a key file from an existing app vault. To give an agent access to a vault created in the app, use `join`.
+To give an agent access to a shared vault, the usual way is `join` with a member invite. Vault owners can also export a key file from their own vault with [`export-key`](cli.md#export-key) (member vaults cannot export key files).
 
 On the agent's computer, create a private folder and set the vault and key file paths:
 
@@ -72,7 +72,7 @@ $env:RVAULTWIKI_VAULT = "$HOME\rvaultwiki-agent\team.vault"
 $env:RVAULTWIKI_KEY_FILE = "$HOME\rvaultwiki-agent\team.key"
 ```
 
-The CLI works on the single vault file you point it to. It does not follow mounts stored in a primary vault, and it cannot read or write ordinary Markdown pages except by [archiving](cli.md#archive) an outline branch into one.
+By default the CLI works on the vault file you pass to `--vault`. Pass `--mount <prefix-or-id>` (with your primary vault) to follow a mounted shared vault directly, or run `mounts` to list them. The CLI focuses on outlines and sealed secrets; it does not edit ordinary Markdown pages except by [archiving](cli.md#archive) an outline branch into one.
 
 ## Example agent workflow
 

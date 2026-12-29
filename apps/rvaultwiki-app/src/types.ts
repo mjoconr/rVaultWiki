@@ -543,6 +543,7 @@ export interface MountedVaultView {
   open: boolean;
   has_sync: boolean;
   error: string | null;
+  sync_error: string | null;
   sync_role: "owner" | "member" | null;
   sealed_key_id: string | null;
   pending_sealed_secrets: number;
@@ -565,6 +566,14 @@ export interface MountedVaultUpdateEvent {
   vault_id: string;
   applied: number;
   conflicts: number;
+  conflict_copies: number;
+  rejected: number;
+}
+
+export interface MountedVaultWipedEvent {
+  vault_id: string;
+  vault_name: string;
+  reason: "token_revoked" | "vault_wiped";
 }
 
 export interface SealedKeyStatus {

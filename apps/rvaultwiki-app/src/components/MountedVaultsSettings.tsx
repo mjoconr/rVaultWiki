@@ -10,16 +10,20 @@ interface Props {
   onToast?: (msg: string) => void;
 }
 
+const MEMBER_INVITE_PREFIX = "rvault-join:v1:";
+
 export function MountedVaultsSettings(p: Props) {
   const [mounts, setMounts] = useState<MountedVaultView[]>([]);
   const [keyStatus, setKeyStatus] = useState<SealedKeyStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
 
   // Mount form state
   const [mode, setMode] = useState<"local" | "invite">("local");
   const [localPath, setLocalPath] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [serverUrl, setServerUrl] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [linkPrefix, setLinkPrefix] = useState("");
   const [password, setPassword] = useState("");
@@ -28,6 +32,8 @@ export function MountedVaultsSettings(p: Props) {
   // Sealed keypair init form
   const [keyPassphrase, setKeyPassphrase] = useState("");
   const [keyBusy, setKeyBusy] = useState(false);
+
+  const isMemberInvite = inviteCode.trim().startsWith(MEMBER_INVITE_PREFIX);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -78,10 +84,12 @@ export function MountedVaultsSettings(p: Props) {
         link_prefix: linkPrefix.trim(),
         local_path: mode === "local" ? localPath.trim() : undefined,
         invite_code: mode === "invite" ? inviteCode.trim() : undefined,
+        server_url: mode === "invite" && isMemberInvite ? serverUrl.trim() : undefined,
         password,
       });
       setLocalPath("");
       setInviteCode("");
+      setServerUrl("");
       setDisplayName("");
       setLinkPrefix("");
       setPassword("");
@@ -104,6 +112,24 @@ export function MountedVaultsSettings(p: Props) {
       p.onToast?.(`Unmounted "${m.display_name}"`);
     } catch (e) {
       setErr(errorText(e));
+    }
+  };
+
+  const handleSyncMount = async (m: MountedVaultView) => {
+    setErr(null);
+    setSyncingId(m.shared_vault_id);
+    try {
+      const r = await backend.syncNow(m.shared_vault_id);
+      await load();
+      p.onMountsChanged();
+      p.onToast?.(`Synced "${m.display_name}": pulled ${r.pulled}, pushed ${r.pushed}.`);
+    } catch (e) {
+      const msg = errorText(e);
+      setErr(msg);
+      await load();
+      p.onMountsChanged();
+    } finally {
+      setSyncingId(null);
     }
   };
 
@@ -172,9 +198,25 @@ export function MountedVaultsSettings(p: Props) {
                   <span className="shared-badge">[[{m.link_prefix}:…]]</span>
                 </div>
                 <div className="row gap-sm">
-                  <span className={`tiny ${m.open ? "ok-text" : "warn-text"}`}>
-                    {m.open ? (m.has_sync ? "● Synced" : "● Local") : "⚠ Error"}
+                  <span className={`tiny ${!m.open || m.sync_error ? "warn-text" : "ok-text"}`}>
+                    {!m.open
+                      ? "⚠ Error"
+                      : m.sync_error
+                        ? "⚠ Sync error"
+                        : m.has_sync
+                          ? "● Synced"
+                          : "● Local"}
                   </span>
+                  {m.open && m.has_sync && (
+                    <button
+                      type="button"
+                      className="small"
+                      disabled={syncingId === m.shared_vault_id}
+                      onClick={() => handleSyncMount(m)}
+                    >
+                      {syncingId === m.shared_vault_id ? "Syncing…" : "Sync"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="small danger"
@@ -185,10 +227,12 @@ export function MountedVaultsSettings(p: Props) {
                 </div>
               </div>
               {m.error && <div className="error tiny">{m.error}</div>}
+              {m.sync_error && <div className="error tiny">Sync: {m.sync_error}</div>}
               <div className="row gap-sm wrap tiny muted">
                 <span>
                   {m.outlines.length} outline(s) · {m.pages.length} page(s)
                 </span>
+                {m.sync_role && <span>· {m.sync_role}</span>}
                 {m.pending_sealed_secrets > 0 && (
                   <span>· 🔒 {m.pending_sealed_secrets} pending secret(s)</span>
                 )}
@@ -244,12 +288,23 @@ export function MountedVaultsSettings(p: Props) {
               </button>
             </div>
           ) : (
-            <input
-              type="text"
-              value={inviteCode}
-              onChange={(e) => setInviteCode(e.target.value)}
-              placeholder="rvault-invite:v1:…"
-            />
+            <>
+              <input
+                type="text"
+                value={inviteCode}
+                onChange={(e) => setInviteCode(e.target.value)}
+                placeholder="rvault-invite:v1:… or rvault-join:v1:…"
+              />
+              {isMemberInvite && (
+                <input
+                  type="url"
+                  value={serverUrl}
+                  onChange={(e) => setServerUrl(e.target.value)}
+                  placeholder="Sync server URL (https://sync.example.com)"
+                  required
+                />
+              )}
+            </>
           )}
 
           <div className="row gap-sm">
@@ -281,7 +336,9 @@ export function MountedVaultsSettings(p: Props) {
               busy ||
               !linkPrefix.trim() ||
               !password ||
-              (mode === "local" ? !localPath.trim() : !inviteCode.trim())
+              (mode === "local"
+                ? !localPath.trim()
+                : !inviteCode.trim() || (isMemberInvite && !serverUrl.trim()))
             }
           >
             {busy ? "Mounting…" : "Mount Shared Vault"}

@@ -95,7 +95,7 @@ Switching vaults to read a shared outline is inconvenient. Instead, **mount** th
 1. Unlock your primary vault and open **Settings → Shared Mounts**.
 2. Under **Mount a Shared Vault**, choose one source:
    - **Existing Local File**: press **Browse…** and choose the shared vault's `.vault` file, or type its path. The desktop app stores vaults in the folders listed under [where your vaults live](install.md#where-your-vaults-live). If the file is somewhere else and is not yet in your vault list, add it first with **Open Existing Vault…**.
-   - **Sync Invite Code**: paste an `rvault-invite:v1:` code for a vault that already exists on the server. This field does not accept a member's `rvault-join:v1:` invite; use [Joining a shared vault](#joining-a-shared-vault) for those.
+   - **Sync Invite Code**: paste either an admin `rvault-invite:v1:` code or a member `rvault-join:v1:` invite. When you paste a `rvault-join:v1:` member invite, a **Sync server URL** field appears so the app can redeem the invite and mount the vault directly inside your primary vault.
 3. Optionally enter a **Display name (optional)**, for example "Team Wiki". If you leave it empty, the vault's own name is used.
 4. Enter a **link prefix**, for example `Team`. This is the name used in cross-vault links. Each mount needs a different prefix (upper and lower case count as the same), and a prefix cannot contain `:`, `[` or `]`.
 5. Enter the **Shared vault password** and press **Mount Shared Vault**.
@@ -107,12 +107,12 @@ What you get:
 - Unlocking your primary vault opens its mounted vaults automatically, including on your other devices once the mount has synced. Locking the primary vault closes them too.
 - The sidebar shows a **Shared · …** section for each mount, listing its outline pages and normal pages, with **+ Outline** and **+ Page** buttons. If you are viewing backlinks, switch the sidebar back to **Pages**.
 - Shared pages and outlines open in ordinary tabs, marked with a **Shared · …** badge. There is no vault switching. If the item is already open, the app selects its existing tab.
-- Each mount in **Settings → Shared Mounts** shows **● Synced** or **● Local**, the number of outlines and pages, and how many sealed secrets are waiting. If a mount cannot be opened, its card shows **⚠ Error** and the reason; your primary vault and other mounts still open.
+- Each mount in **Settings → Shared Mounts** shows **● Synced**, **● Local**, or **⚠ Sync error** (with the error message and a **Sync** button to retry), the number of outlines and pages, and how many sealed secrets are waiting. If a mount cannot be opened, its card shows **⚠ Error** and the reason; your primary vault and other mounts still open.
 - **Unmount** removes the mount from your primary vault. It does not delete the shared vault, and it does not revoke anyone's access.
 
 Mounted shared vaults are managed from your primary personal vault. The shared vault keeps its own key and sync stream, so members of the shared vault never get access to your primary vault. A primary vault needs sync of its own only if you want its mounts to appear on your other devices automatically. A local-only mount is available only on the device where you mounted it.
 
-A vault you open directly syncs automatically a few seconds after each change. While your primary vault is unlocked, mounted vaults listen to the sync server for changes made by other devices.
+Both directly opened vaults and mounted shared vaults sync automatically a few seconds after each local change (including outline edits, page edits, and publishing a drop-box public key), on manual **Sync**, periodically, and when the app returns to the foreground. While your primary vault is unlocked, mounted vaults also listen to the sync server for live updates from other devices.
 
 ## One-way cross-vault links
 
@@ -152,12 +152,12 @@ The app checks an open vault's access when you unlock it, when the server sends 
 
 | This device's role | Local copy |
 |---|---|
-| **Member**, opened directly in the app | Deleted when the app learns that the member was revoked or the vault was wiped. Quick Unlock data for that vault is cleared too. |
+| **Member** (opened directly, mounted in a primary vault, or synced with the CLI) | Deleted when the app or CLI learns that the member was revoked or the vault was wiped. For directly opened vaults, Quick Unlock data is cleared; for mounted vaults, the mount entry is also removed from the primary vault and its tabs close. |
 | **Owner** | Kept, both when a member is revoked and when the shared vault is wiped from the server. The owner can still open it with the master password and decide what to do with it. |
 | **Unknown** | Kept. The app does not delete a vault unless it has confirmed that this device holds it as a member. Older vaults learn their role from the server on a successful check-in while access is still active. |
 
 Only an explicit revocation or wipe signal deletes a member copy. Being offline, a timeout, or an ordinary authentication or server error does not delete it. A revoked member who is offline can keep using the local copy until the app next reaches the server.
 
-When a mounted vault loses access, its live updates stop. Unmount it from **Settings → Shared Mounts** if you no longer want it listed. The agent CLI reports a sync error when its access ends; see [safety notes](agent-workflow.md#safety-notes).
+Mounted vaults and CLI copies follow the same rules as directly opened vaults: a confirmed member copy is deleted when the server reports `token_revoked` or `vault_wiped`, while an owner copy or a copy whose role is unknown is kept (sync stops and the error is shown).
 
 Revoking a member stops that member's sync token. It does not change the vault's master password or data key, so treat revocation as removing access through the server, and change any secrets the member could read if that matters. A revoked member who kept an earlier copy could still read that copy.
