@@ -163,14 +163,25 @@ interface Fold {
   ds: number;
   de: number;
   id: string;
-  kind: "secret" | "attachment";
+  kind: "secret" | "attachment" | "link-open" | "link-close";
+}
+
+/** A resolved wiki link whose Markdown markers are hidden (page-text and view offsets). */
+interface HiddenLink {
+  s: number;
+  e: number;
+  ds: number;
+  de: number;
 }
 
 /** What the text area shows: the page text with secret references folded into chips. */
 export interface FoldedView {
   text: string;
   folds: Fold[];
+  hiddenLinks?: HiddenLink[];
 }
+
+const isLinkMarker = (f: Fold) => f.kind === "link-open" || f.kind === "link-close";
 
 /**
  * Fold every `[[secret:<id>|Label]]` in the page text into `🔒 Label` and every
@@ -213,26 +224,164 @@ export function foldSecrets(stored: string, names: ChipNames = {}): FoldedView {
   return { text, folds };
 }
 
-/** Page-text offset → view offset. Inside a reference: its start or end. */
-export function toView(v: FoldedView, i: number, bias: "start" | "end" = "end"): number {
-  let delta = 0;
-  for (const f of v.folds) {
-    if (i <= f.s) break;
-    if (i < f.e) return bias === "start" ? f.ds : f.de;
-    delta = f.de - f.e;
-  }
-  return i + delta;
+/** Logical lines touched by a selection, as inclusive page-text offsets. */
+export function activeLinkLines(stored: string, start: number, end: number): { start: number; end: number } {
+  const a = Math.max(0, Math.min(start, stored.length));
+  const b = Math.max(a, Math.min(end, stored.length));
+  const lineStart = a === 0 ? 0 : stored.lastIndexOf("\n", a - 1) + 1;
+  // Selecting whole lines ends just after a newline; the next line is not included.
+  const probe = b > a && stored[b - 1] === "\n" ? b - 1 : b;
+  const nl = stored.indexOf("\n", probe);
+  return { start: lineStart, end: nl < 0 ? stored.length : nl };
 }
 
-/** View offset → page-text offset. Inside a chip: the reference's start or end. */
-export function toStored(v: FoldedView, d: number, bias: "start" | "end" = "end"): number {
-  let delta = 0;
-  for (const f of v.folds) {
+/**
+ * Hide the markers of resolved explicit wiki links, except on the lines holding
+ * the caret or selection. Aliases show the same label as in Preview. Both the
+ * textarea and its backdrop use this text, so the caret stays aligned.
+ */
+export function hideWikiLinks(
+  stored: string,
+  base: FoldedView,
+  links: readonly LinkSpan[],
+  active: { start: number; end: number } | null,
+): FoldedView {
+  const pieces: { s: number; e: number; text: string; id: string; kind: Fold["kind"] }[] = [];
+  const chips = base.folds;
+  let chip = 0;
+  let lastEnd = 0;
+  const chosen: { s: number; e: number; open: number; close: number }[] = [];
+  const sorted = links.some((l, i) => i > 0 && links[i - 1].start_utf16 > l.start_utf16)
+    ? [...links].sort((a, b) => a.start_utf16 - b.start_utf16)
+    : links;
+
+  for (const l of sorted) {
+    if (!l.explicit || !isResolvedLink(l)) continue;
+    const s = l.start_utf16;
+    const e = l.end_utf16;
+    if (s < lastEnd || s < 0 || e > stored.length || e - s < 5) continue;
+    // The active lines show the original Markdown for editing.
+    if (active && s >= active.start && s <= active.end) continue;
+    const raw = stored.slice(s, e);
+    if (!raw.startsWith("[[") || !raw.endsWith("]]")) continue;
+    const inner = raw.slice(2, -2);
+    if (/[\]\n]/.test(inner) || /^(secret:|attachment:)/i.test(inner)) continue;
+    while (chip < chips.length && chips[chip].e <= s) chip += 1;
+    if (chip < chips.length && chips[chip].s < e) continue;
+
+    let open = s + 2;
+    let close = e - 2;
+    const bar = inner.indexOf("|");
+    if (bar >= 0) {
+      if (bar < inner.length - 1) open = s + 2 + bar + 1;
+      else if (bar > 0) close = s + 2 + bar;
+    }
+    if (open >= close) continue;
+    chosen.push({ s, e, open, close });
+    lastEnd = e;
+  }
+  if (chosen.length === 0) return base;
+
+  for (const f of chips) pieces.push({ s: f.s, e: f.e, text: base.text.slice(f.ds, f.de), id: f.id, kind: f.kind });
+  for (const l of chosen) {
+    pieces.push({ s: l.s, e: l.open, text: "", id: "", kind: "link-open" });
+    pieces.push({ s: l.close, e: l.e, text: "", id: "", kind: "link-close" });
+  }
+  pieces.sort((a, b) => a.s - b.s);
+
+  const folds: Fold[] = [];
+  let text = "";
+  let pos = 0;
+  for (const p of pieces) {
+    text += stored.slice(pos, p.s);
+    const ds = text.length;
+    text += p.text;
+    folds.push({ s: p.s, e: p.e, ds, de: text.length, id: p.id, kind: p.kind });
+    pos = p.e;
+  }
+  text += stored.slice(pos);
+  const byStart = new Map(folds.map((f) => [f.s, f]));
+  const hiddenLinks = chosen.map((l) => ({
+    s: l.s,
+    e: l.e,
+    ds: byStart.get(l.s)!.ds,
+    de: byStart.get(l.close)!.ds,
+  }));
+  return { text, folds, hiddenLinks };
+}
+
+/** Page-text offset → view offset. Inside a reference: its start or end. */
+export function toView(v: FoldedView, i: number, bias: "start" | "end" = "end"): number {
+  // Last fold starting before i.
+  let lo = 0;
+  let hi = v.folds.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (v.folds[mid].s < i) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo === 0) return i;
+  const f = v.folds[lo - 1];
+  if (i < f.e) return bias === "start" ? f.ds : f.de;
+  return i + f.de - f.e;
+}
+
+/**
+ * View offset → page-text offset. Inside a chip: the reference's start or end.
+ * At hidden link markers the caret sits outside the link (before its opening
+ * or after its closing markers), unless `edge` asks for a specific side.
+ */
+export function toStored(
+  v: FoldedView,
+  d: number,
+  bias: "start" | "end" = "end",
+  edge: "outside" | "before" | "after" = "outside",
+): number {
+  // First fold that can still affect d.
+  let lo = 0;
+  let hi = v.folds.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const f = v.folds[mid];
+    const finished = isLinkMarker(f) ? f.ds < d : f.ds < d && f.de <= d;
+    if (finished) lo = mid + 1;
+    else hi = mid;
+  }
+  let delta = lo > 0 ? v.folds[lo - 1].e - v.folds[lo - 1].de : 0;
+  for (let k = lo; k < v.folds.length; k += 1) {
+    const f = v.folds[k];
+    if (isLinkMarker(f) && d === f.ds) {
+      const cross = edge === "after" || (edge === "outside" && f.kind === "link-close");
+      if (!cross) return f.s;
+      delta = f.e - f.de;
+      continue;
+    }
     if (d <= f.ds) break;
     if (d < f.de) return bias === "start" ? f.s : f.e;
     delta = f.e - f.de;
   }
   return d + delta;
+}
+
+/**
+ * Page-text range for a view selection. Deleting or copying visible characters
+ * keeps the hidden markers of a link unless the whole displayed link is included.
+ */
+export function viewRangeToStored(v: FoldedView, start: number, end: number): [number, number] {
+  if (!v.hiddenLinks?.length) return [toStored(v, start, "start"), toStored(v, end, "end")];
+  if (start === end) {
+    const at = toStored(v, start, "end");
+    return [at, at];
+  }
+  let from = toStored(v, start, "start", "after");
+  let to = toStored(v, end, "end", "before");
+  for (const l of v.hiddenLinks) {
+    if (l.de > l.ds && start <= l.ds && end >= l.de) {
+      from = Math.min(from, l.s);
+      to = Math.max(to, l.e);
+    }
+  }
+  return [from, to];
 }
 
 /**
@@ -260,8 +409,7 @@ export function applyViewEdit(stored: string, v: FoldedView, next: string, caret
     // Pure insertion: never inside a reference.
     from = to = toStored(v, prefix, "end");
   } else {
-    from = toStored(v, prefix, "start");
-    to = toStored(v, oldEnd, "end");
+    [from, to] = viewRangeToStored(v, prefix, oldEnd);
   }
   return { stored: stored.slice(0, from) + inserted + stored.slice(to), caret: from + inserted.length };
 }
@@ -338,7 +486,8 @@ function offsetAtPoint(root: HTMLElement, x: number, y: number): number | null {
 /** Find secret chips and http(s) URLs in the (folded) view text. */
 function inlineTargets(view: FoldedView): { s: number; e: number; cls: string; action: Action }[] {
   const text = view.text;
-  const out: { s: number; e: number; cls: string; action: Action }[] = view.folds.map((f) => ({
+  const chips = view.folds.filter((f): f is Fold & { kind: "secret" | "attachment" } => f.kind === "secret" || f.kind === "attachment");
+  const out: { s: number; e: number; cls: string; action: Action }[] = chips.map((f) => ({
     s: f.ds,
     e: f.de,
     cls: f.kind === "attachment" ? "hl-chip hl-attach" : "hl-chip",
@@ -387,7 +536,8 @@ function segments(view: FoldedView, links: LinkSpan[], candidates: [number, numb
  * chips, and attachment links (`[name](attachment:<id>)`) as `📎 name` chips;
  * clicking one opens that secret / attachment in the drawer. A plain click on a
  * link opens it in a new tab (Cmd/Ctrl-click: this tab; Option/Alt-click, or
- * arrowing into it, edits the link instead). Paste is plain text;
+ * arrowing into it, edits the link instead). Resolved wiki links hide their
+ * brackets except on the lines containing the caret or selection. Paste is plain text;
  * Cmd/Ctrl+Shift+V converts HTML.
  */
 export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref) {
@@ -456,39 +606,185 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   );
   const namesRef = useRef(names);
   namesRef.current = names;
-  const view = useMemo(() => foldSecrets(props.value, names), [props.value, names]);
+  const baseView = useMemo(() => foldSecrets(props.value, names), [props.value, names]);
+  /** Active lines (page-text offsets); null before focus and after blur. */
+  const [active, setActive] = useState<{ start: number; end: number } | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const view = useMemo(() => hideWikiLinks(props.value, baseView, props.links, active), [props.value, baseView, props.links, active]);
   const viewRef = useRef(view);
   viewRef.current = view;
-  /** Caret (page-text offset) to restore after React rewrote the text area. */
-  const pendingCaret = useRef<number | null>(null);
+  const valueRef = useRef(props.value);
+  valueRef.current = props.value;
+
+  type Caret = { start: number; end: number; direction: "forward" | "backward" | "none" };
+  /** Latest caret in page-text offsets, used to restore it when markers appear or disappear. */
+  const knownCaret = useRef<{ caret: Caret; value: string; view: FoldedView; ds: number; de: number } | null>(null);
+  /** Caret (page-text offsets) to restore after React rewrote the text area. */
+  const pendingCaret = useRef<{ caret: Caret; input?: string; top: number; left: number; displayOnly: boolean } | null>(null);
+  const composing = useRef(false);
+  const mouseHeld = useRef(false);
+  const pointerTimer = useRef<number | null>(null);
+
+  const rememberCaret = (caret: Caret | null) => {
+    const el = ta.current;
+    knownCaret.current = caret && el
+      ? { caret, value: valueRef.current, view: viewRef.current, ds: el.selectionStart, de: el.selectionEnd }
+      : null;
+  };
+
+  const readCaret = (el: HTMLTextAreaElement): Caret => {
+    const v = viewRef.current;
+    const known = knownCaret.current;
+    // Several page-text positions can coincide in the folded view. Keep the
+    // exact one while the displayed selection has not moved.
+    if (known && known.value === valueRef.current && known.view.text === v.text &&
+        known.ds === el.selectionStart && known.de === el.selectionEnd &&
+        ((known.caret.start === known.caret.end) === (el.selectionStart === el.selectionEnd))) {
+      return { ...known.caret, direction: el.selectionDirection };
+    }
+    const [start, end] = viewRangeToStored(v, el.selectionStart, el.selectionEnd);
+    return { start, end, direction: el.selectionDirection };
+  };
+
+  const setActiveFrom = (caret: Caret | null, text: string) => {
+    const next = caret ? activeLinkLines(text, caret.start, caret.end) : null;
+    const cur = activeRef.current;
+    if (next === null ? cur === null : cur !== null && cur.start === next.start && cur.end === next.end) return false;
+    activeRef.current = next;
+    setActive(next);
+    return true;
+  };
+
+  /** Show the markers on the lines now holding the caret or selection. */
+  const syncCaret = (el: HTMLTextAreaElement) => {
+    if (composing.current || mouseHeld.current || pendingCaret.current) return;
+    if (el.value !== viewRef.current.text) return;
+    const caret = readCaret(el);
+    rememberCaret(caret);
+    if (setActiveFrom(caret, valueRef.current)) {
+      pendingCaret.current = { caret, top: el.scrollTop, left: el.scrollLeft, displayOnly: true };
+    }
+  };
 
   /** Apply what the text area now shows to the page text. */
   const commitView = (next: string, caret: number) => {
     const v = viewRef.current;
-    if (v.folds.length === 0) {
-      props.onChange(next);
-      return;
-    }
-    const r = applyViewEdit(props.value, v, next, caret);
+    const el = ta.current;
+    const r = v.folds.length === 0 ? { stored: next, caret } : applyViewEdit(props.value, v, next, caret);
+    const at: Caret = { start: r.caret, end: r.caret, direction: "none" };
+    knownCaret.current = null;
+    const activeChanged = setActiveFrom(at, r.stored);
     // When the result folds back to exactly what is shown, the caret stays put.
-    if (foldSecrets(r.stored, namesRef.current).text !== next) pendingCaret.current = r.caret;
+    pendingCaret.current = {
+      caret: at,
+      input: next,
+      top: el?.scrollTop ?? 0,
+      left: el?.scrollLeft ?? 0,
+      displayOnly: false,
+    };
+    if (r.stored === props.value && !activeChanged) pendingCaret.current = null;
     props.onChange(r.stored);
   };
 
+  const lastCaret = useRef(0);
+  const lastRendered = useRef({ value: props.value, view });
   useLayoutEffect(() => {
     const el = ta.current;
-    const at = pendingCaret.current;
-    if (!el || at === null || el.value !== view.text) return;
+    if (!el) return;
+    const prev = lastRendered.current;
+    lastRendered.current = { value: props.value, view };
+    let p = pendingCaret.current;
     pendingCaret.current = null;
-    const d = toView(view, Math.min(at, props.value.length), "end");
-    el.setSelectionRange(d, d);
-  }, [view, props.value]);
+
+    // Links can arrive after a scan and change the display without an edit.
+    if (!p && prev.value === props.value && prev.view.text !== view.text && knownCaret.current) {
+      p = { caret: knownCaret.current.caret, top: el.scrollTop, left: el.scrollLeft, displayOnly: true };
+    }
+
+    // The parent replaced the page or its text.
+    if (!p && prev.value !== props.value) {
+      knownCaret.current = null;
+      if (document.activeElement === el) {
+        const caret = readCaret(el);
+        rememberCaret(caret);
+        setActiveFrom(caret, props.value);
+      } else {
+        setActiveFrom(null, props.value);
+      }
+      return;
+    }
+    if (!p) {
+      // Async scan: keep the remembered caret valid for the new view.
+      if (prev.view !== view && knownCaret.current && prev.view.text === view.text) {
+        knownCaret.current = { ...knownCaret.current, view };
+      }
+      return;
+    }
+    if (el.value !== view.text) return;
+
+    if (!(p.input !== undefined && p.input === view.text)) {
+      const len = props.value.length;
+      const st = Math.min(p.caret.start, len);
+      const en = Math.min(p.caret.end, len);
+      const s = toView(view, st, st === en ? "end" : "start");
+      const e = st === en ? s : toView(view, en, "end");
+      if (el.selectionStart !== s || el.selectionEnd !== e || (s !== e && el.selectionDirection !== p.caret.direction)) {
+        el.setSelectionRange(s, e, p.caret.direction);
+      }
+      if (p.displayOnly && !composing.current) {
+        if (el.scrollTop !== p.top) el.scrollTop = p.top;
+        if (el.scrollLeft !== p.left) el.scrollLeft = p.left;
+      }
+      if (back.current) {
+        back.current.scrollTop = el.scrollTop;
+        back.current.scrollLeft = el.scrollLeft;
+      }
+    }
+    lastCaret.current = el.selectionStart;
+    if (p.input !== undefined && p.input === view.text) {
+      knownCaret.current = null;
+      rememberCaret(readCaret(el));
+    } else {
+      rememberCaret(p.caret);
+    }
+  });
+
+  // selectionchange also covers touch selection handles on iOS.
+  const syncCaretRef = useRef(syncCaret);
+  syncCaretRef.current = syncCaret;
+  useEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    const selectionChanged = () => {
+      if (document.activeElement === el) syncCaretRef.current(el);
+    };
+    const release = () => {
+      if (!mouseHeld.current) return;
+      // Let click (and the browser's double-click selection) use the layout
+      // that was under the pointer before revealing or hiding markers.
+      if (pointerTimer.current !== null) window.clearTimeout(pointerTimer.current);
+      pointerTimer.current = window.setTimeout(() => {
+        pointerTimer.current = null;
+        mouseHeld.current = false;
+        if (document.activeElement === el) syncCaretRef.current(el);
+      }, 0);
+    };
+    document.addEventListener("selectionchange", selectionChanged);
+    window.addEventListener("pointerup", release, true);
+    window.addEventListener("pointercancel", release, true);
+    return () => {
+      document.removeEventListener("selectionchange", selectionChanged);
+      window.removeEventListener("pointerup", release, true);
+      window.removeEventListener("pointercancel", release, true);
+      if (pointerTimer.current !== null) window.clearTimeout(pointerTimer.current);
+      pointerTimer.current = null;
+      mouseHeld.current = false;
+    };
+  }, []);
 
   /** Page-text range for a view range. */
-  const storedRange = (s: number, e: number): [number, number] => {
-    const v = viewRef.current;
-    return [toStored(v, s, "start"), toStored(v, e, "end")];
-  };
+  const storedRange = (s: number, e: number): [number, number] => viewRangeToStored(viewRef.current, s, e);
 
   const insert = (text: string) => {
     const el = ta.current;
@@ -571,6 +867,12 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     const from = Math.max(0, Math.min(toView(v, jump.from, "start"), len));
     const to = Math.max(from, Math.min(toView(v, jump.to, "end"), len));
     el.setSelectionRange(from, to);
+    const jumpCaret: Caret = { start: jump.from, end: jump.to, direction: "forward" };
+    knownCaret.current = null;
+    rememberCaret(jumpCaret);
+    if (jump.from !== jump.to && document.activeElement === el && setActiveFrom(jumpCaret, props.value)) {
+      pendingCaret.current = { caret: jumpCaret, top: el.scrollTop, left: el.scrollLeft, displayOnly: true };
+    }
 
     // Measure on the backdrop layer, which lays the text out exactly like the textarea.
     let rects: FlashRect[] = [];
@@ -688,6 +990,7 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mouseHeld.current && pointerTimer.current === null) mouseHeld.current = false;
     if (ac && acMatches.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -749,25 +1052,27 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     if (!document.execCommand("delete")) insert("");
   };
   const onDragStart = (e: React.DragEvent<HTMLTextAreaElement>) => {
+    mouseHeld.current = false;
     const text = storedSelection(e.currentTarget);
     if (text !== null) e.dataTransfer.setData("text/plain", text);
   };
 
   // A chip is one unit: a caret that lands inside it moves to its edge, in the
   // direction it was travelling.
-  const lastCaret = useRef(0);
   const onSelect = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget;
     const at = el.selectionStart;
-    if (at !== el.selectionEnd) return;
-    const f = viewRef.current.folds.find((x) => at > x.ds && at < x.de);
-    let to = at;
-    if (f) {
-      const prev = lastCaret.current;
-      to = prev >= f.de ? f.ds : prev <= f.ds ? f.de : at - f.ds < f.de - at ? f.ds : f.de;
-      el.setSelectionRange(to, to);
+    if (at === el.selectionEnd) {
+      const f = viewRef.current.folds.find((x) => at > x.ds && at < x.de);
+      let to = at;
+      if (f) {
+        const prev = lastCaret.current;
+        to = prev >= f.de ? f.ds : prev <= f.ds ? f.de : at - f.ds < f.de - at ? f.ds : f.de;
+        el.setSelectionRange(to, to);
+      }
+      lastCaret.current = to;
     }
-    lastCaret.current = to;
+    if (document.activeElement === el) syncCaret(el);
   };
 
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -809,8 +1114,57 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
     return null;
   };
 
+  /** Word under the first press of a possible double-click, before the line revealed its markers. */
+  const firstPress = useRef<{ start: number; end: number; value: string; shown: string } | null>(null);
+  const correctDoubleClick = useRef<{ start: number; end: number } | null>(null);
+
   const onMouseDown = (e: React.MouseEvent<HTMLTextAreaElement>) => {
     downAt.current = { x: e.clientX, y: e.clientY };
+    correctDoubleClick.current = null;
+    if (e.button !== 0) return;
+    if (e.detail === 1) firstPress.current = null;
+    else if (e.detail === 2) {
+      const first = firstPress.current;
+      if (first && first.value === props.value && first.shown !== viewRef.current.text) {
+        correctDoubleClick.current = { start: first.start, end: first.end };
+      }
+    }
+  };
+
+  const onMouseUp = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    const v = viewRef.current;
+    if (e.button !== 0 || e.detail !== 1 || el.selectionStart !== el.selectionEnd || el.value !== v.text) return;
+    const text = v.text;
+    let st = el.selectionStart;
+    let en = st;
+    if (!isWordChar(text[st]) && !isWordChar(text[st - 1])) return;
+    while (st > 0 && isWordChar(text[st - 1])) st -= 1;
+    while (en < text.length && isWordChar(text[en])) en += 1;
+    firstPress.current = {
+      start: toStored(v, st, "start", "after"),
+      end: toStored(v, en, "end", "before"),
+      value: props.value,
+      shown: text,
+    };
+  };
+
+  const onDoubleClick = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+    const original = correctDoubleClick.current;
+    correctDoubleClick.current = null;
+    if (!original) return;
+    const el = e.currentTarget;
+    // The first click revealed the line and shifted its text. Select the word
+    // that was under the pointer when the first click landed.
+    const v = viewRef.current;
+    const ds = toView(v, original.start, "end");
+    const de = toView(v, original.end, "start");
+    el.setSelectionRange(ds, Math.max(ds, de), "forward");
+    knownCaret.current = null;
+    // The pointer release may still be deferred; select now and sync afterwards.
+    const caret: Caret = { start: original.start, end: original.end, direction: "forward" };
+    rememberCaret(caret);
+    if (!mouseHeld.current) syncCaret(el);
   };
 
   const onClick = (e: React.MouseEvent<HTMLTextAreaElement>) => {
@@ -1014,9 +1368,49 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         onCut={onCut}
         onDragStart={onDragStart}
         onSelect={onSelect}
-        onFocus={() => {
+        onFocus={(e) => {
           hadCaret.current = true;
+          syncCaret(e.currentTarget);
         }}
+        onBlur={(e) => {
+          const el = e.currentTarget;
+          if (pointerTimer.current !== null) {
+            window.clearTimeout(pointerTimer.current);
+            pointerTimer.current = null;
+          }
+          mouseHeld.current = false;
+          composing.current = false;
+          if (activeRef.current !== null) {
+            const pending = pendingCaret.current;
+            const caret = pending ? pending.caret : readCaret(el);
+            rememberCaret(caret);
+            if (setActiveFrom(null, valueRef.current)) {
+              pendingCaret.current = { caret, top: el.scrollTop, left: el.scrollLeft, displayOnly: true };
+            }
+          }
+        }}
+        onPointerDown={(e) => {
+          // Touch interaction follows selectionchange directly.
+          if (e.pointerType === "mouse" && e.button === 0) {
+            if (pointerTimer.current !== null) {
+              window.clearTimeout(pointerTimer.current);
+              pointerTimer.current = null;
+            }
+            mouseHeld.current = true;
+          }
+        }}
+        onCompositionStart={() => {
+          composing.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          composing.current = false;
+          const el = e.currentTarget;
+          window.setTimeout(() => {
+            if (document.activeElement === el) syncCaretRef.current(el);
+          }, 0);
+        }}
+        onDoubleClick={onDoubleClick}
+        onMouseUp={onMouseUp}
         onScroll={syncScroll}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
