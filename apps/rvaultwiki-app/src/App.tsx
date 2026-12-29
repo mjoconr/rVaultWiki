@@ -10,6 +10,7 @@ import type {
   MountedVaultUpdateEvent,
   MountedVaultView,
   MountedVaultWipedEvent,
+  MountsReconciledEvent,
   OpenTab,
   OutlineSummary,
   Page,
@@ -1948,6 +1949,7 @@ export default function App() {
     let alive = true;
     let unlistenUpdate: (() => void) | undefined;
     let unlistenWiped: (() => void) | undefined;
+    let unlistenReconciled: (() => void) | undefined;
     listen<MountedVaultUpdateEvent>("mounted-vault-updated", (ev) => {
       if (!alive) return;
       void refreshMountsAndOutlines();
@@ -1997,10 +1999,38 @@ export default function App() {
       })
       .catch(() => {});
 
+    listen<MountsReconciledEvent>("mounts-reconciled", (ev) => {
+      if (!alive) return;
+      const closedIds = ev.payload.closed;
+      if (closedIds.length > 0) {
+        const closedSet = new Set(closedIds);
+        setExtraTabs((prev) => prev.filter((t) => !t.vaultId || !closedSet.has(t.vaultId)));
+        setActiveExtraKey((prev) => {
+          if (!prev) return prev;
+          for (const cid of closedIds) {
+            if (prev.includes(`:${cid}:`)) return null;
+          }
+          return prev;
+        });
+        if (draftRef.current?.vaultId && closedSet.has(draftRef.current.vaultId)) {
+          const fallback = ui.active_tab_page_id ?? vault.default_page_id;
+          if (fallback) void loadPage(fallback).catch(() => {});
+        }
+      }
+      void refreshMountsAndOutlines();
+      setOutlineRefreshTick((n) => n + 1);
+    })
+      .then((fn) => {
+        if (alive) unlistenReconciled = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     return () => {
       alive = false;
       unlistenUpdate?.();
       unlistenWiped?.();
+      unlistenReconciled?.();
     };
   }, [vault, ui.active_tab_page_id, loadPage, refreshMountsAndOutlines, toast]);
 

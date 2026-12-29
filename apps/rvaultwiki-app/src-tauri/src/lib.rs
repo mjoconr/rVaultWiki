@@ -2165,6 +2165,8 @@ async fn sync_now(
     };
     // The server accepted our token: a watcher parked after a 401 may retry.
     state.live.wake();
+    // Reconcile mounted shared vaults in case this sync added, changed, or removed any.
+    mounts::reconcile_mounts(&app).await;
     Ok(report)
 }
 

@@ -576,6 +576,12 @@ export interface MountedVaultWipedEvent {
   reason: "token_revoked" | "vault_wiped";
 }
 
+export interface MountsReconciledEvent {
+  opened: string[];
+  closed: string[];
+  updated: string[];
+}
+
 export interface SealedKeyStatus {
   has_private_key: boolean;
   key_id: string | null;

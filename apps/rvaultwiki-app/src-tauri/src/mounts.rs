@@ -35,6 +35,7 @@ use crate::{app_data, blocking, checked_vault_path, friendly, AppState, CmdResul
 
 pub const MOUNTED_VAULT_UPDATED_EVENT: &str = "mounted-vault-updated";
 pub const MOUNTED_VAULT_WIPED_EVENT: &str = "mounted-vault-wiped";
+pub const MOUNTS_RECONCILED_EVENT: &str = "mounts-reconciled";
 
 const MOUNT_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const MOUNT_BACKOFF: &[u64] = &[2, 5, 10, 30, 60];
@@ -68,6 +69,88 @@ pub struct MountedVaultWipedEvent {
     pub vault_name: String,
     /// `token_revoked` or `vault_wiped`.
     pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct MountsReconciledEvent {
+    pub opened: Vec<String>,
+    pub closed: Vec<String>,
+    pub updated: Vec<String>,
+}
+
+impl MountsReconciledEvent {
+    pub fn is_empty(&self) -> bool {
+        self.opened.is_empty() && self.closed.is_empty() && self.updated.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenMountSnapshot {
+    pub mount: VaultMount,
+    pub open: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReconcilePlan {
+    pub to_open: Vec<VaultMount>,
+    pub to_close: Vec<String>,
+    pub to_update_sync: Vec<VaultMount>,
+    pub to_update_meta: Vec<VaultMount>,
+}
+
+impl ReconcilePlan {
+    pub fn is_empty(&self) -> bool {
+        self.to_open.is_empty()
+            && self.to_close.is_empty()
+            && self.to_update_sync.is_empty()
+            && self.to_update_meta.is_empty()
+    }
+}
+
+pub(crate) fn plan_mount_reconcile(
+    desired: &[VaultMount],
+    current: &HashMap<String, OpenMountSnapshot>,
+) -> ReconcilePlan {
+    let mut desired_map: HashMap<String, VaultMount> = HashMap::new();
+    for m in desired {
+        match desired_map.get(&m.shared_vault_id) {
+            Some(existing) if existing.modified_at > m.modified_at => {}
+            _ => {
+                desired_map.insert(m.shared_vault_id.clone(), m.clone());
+            }
+        }
+    }
+
+    let mut plan = ReconcilePlan::default();
+    for (vid, mount) in &desired_map {
+        match current.get(vid) {
+            None => plan.to_open.push(mount.clone()),
+            Some(cur) => {
+                if !cur.open || cur.mount.data_key_b64 != mount.data_key_b64 {
+                    plan.to_open.push(mount.clone());
+                } else if cur.mount.sync_server_url != mount.sync_server_url
+                    || cur.mount.sync_token != mount.sync_token
+                {
+                    plan.to_update_sync.push(mount.clone());
+                } else if cur.mount != *mount {
+                    plan.to_update_meta.push(mount.clone());
+                }
+            }
+        }
+    }
+    for vid in current.keys() {
+        if !desired_map.contains_key(vid) {
+            plan.to_close.push(vid.clone());
+        }
+    }
+    plan.to_open
+        .sort_by(|a, b| a.shared_vault_id.cmp(&b.shared_vault_id));
+    plan.to_close.sort();
+    plan.to_update_sync
+        .sort_by(|a, b| a.shared_vault_id.cmp(&b.shared_vault_id));
+    plan.to_update_meta
+        .sort_by(|a, b| a.shared_vault_id.cmp(&b.shared_vault_id));
+    plan
 }
 
 /// Frontend-safe summary of one mounted shared vault (never exposes data key or sync token).
@@ -234,20 +317,180 @@ pub async fn open_all_mounts(app: &AppHandle) {
     }
 }
 
+/// Reconcile the primary vault's `VaultMount` records against currently open
+/// mounted vaults after a primary-vault sync or live update.
+///
+/// Opens newly synced mounts (downloading them if missing locally), closes
+/// mounts that were unmounted on another device, refreshes changed metadata or
+/// sync settings, restarts watchers/status checks as needed, and emits
+/// `mounts-reconciled` when anything changed.
+pub async fn reconcile_mounts(app: &AppHandle) -> MountsReconciledEvent {
+    let state = app.state::<AppState>();
+    let (primary_id, desired): (Option<String>, Vec<VaultMount>) = {
+        let guard = state.vault.lock().await;
+        match guard.as_ref() {
+            Some(v) if !v.is_member_vault() => (Some(v.vault_id().to_string()), v.list_mounts()),
+            Some(v) => (Some(v.vault_id().to_string()), Vec::new()),
+            None => (None, Vec::new()),
+        }
+    };
+    let Some(primary_id) = primary_id else {
+        return MountsReconciledEvent::default();
+    };
+
+    let current: HashMap<String, OpenMountSnapshot> = {
+        let map = state.mounted_vaults.lock().await;
+        map.iter()
+            .map(|(vid, st)| {
+                (
+                    vid.clone(),
+                    OpenMountSnapshot {
+                        mount: st.mount.clone(),
+                        open: st.vault.is_some(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    let plan = plan_mount_reconcile(&desired, &current);
+    if plan.is_empty() {
+        return MountsReconciledEvent::default();
+    }
+
+    // Open any new or reopened mounts without holding any state locks.
+    let mut newly_opened: Vec<(String, MountedVaultState)> = Vec::with_capacity(plan.to_open.len());
+    for mount in plan.to_open {
+        let vid = mount.shared_vault_id.clone();
+        let st = open_single_mount(app, mount).await;
+        newly_opened.push((vid, st));
+    }
+
+    let mut event = MountsReconciledEvent::default();
+    let mut watchers_to_start: Vec<(String, SyncConfig, Arc<LiveSync>)> = Vec::new();
+    let mut watchers_changed = false;
+
+    // Lock ordering: state.vault FIRST, state.mounted_vaults SECOND.
+    {
+        let primary_guard = state.vault.lock().await;
+        let still_same_primary = primary_guard
+            .as_ref()
+            .map(|v| v.vault_id() == primary_id)
+            .unwrap_or(false);
+        if !still_same_primary {
+            return MountsReconciledEvent::default();
+        }
+        let mut map = state.mounted_vaults.lock().await;
+
+        for vid in plan.to_close {
+            if let Some(old) = map.remove(&vid) {
+                old.stop_watcher();
+                event.closed.push(vid);
+                watchers_changed = true;
+            }
+        }
+
+        for (vid, st) in newly_opened {
+            let was_present = map.contains_key(&vid);
+            if let Some(old) = map.insert(vid.clone(), st) {
+                old.stop_watcher();
+            }
+            if let Some(inserted) = map.get(&vid) {
+                if let Some(v) = inserted.vault.as_ref() {
+                    if let Ok(Some(cfg)) = v.sync_config() {
+                        watchers_to_start.push((vid.clone(), cfg, inserted.live.clone()));
+                    }
+                }
+            }
+            if was_present {
+                event.updated.push(vid);
+            } else {
+                event.opened.push(vid);
+            }
+            watchers_changed = true;
+        }
+
+        for mount in plan.to_update_sync {
+            let vid = mount.shared_vault_id.clone();
+            if let Some(st) = map.get_mut(&vid) {
+                st.stop_watcher();
+                st.live = Arc::new(LiveSync::default());
+                if let Some(v) = st.vault.as_mut() {
+                    match (
+                        mount.sync_server_url.as_deref(),
+                        mount.sync_token.as_deref(),
+                    ) {
+                        (Some(url), Some(tok))
+                            if !url.trim().is_empty() && !tok.trim().is_empty() =>
+                        {
+                            let cfg = SyncConfig {
+                                server_url: url.trim().trim_end_matches('/').to_string(),
+                                token: tok.trim().to_string(),
+                            };
+                            let _ = v.set_sync_config(&cfg);
+                            watchers_to_start.push((vid.clone(), cfg, st.live.clone()));
+                        }
+                        _ => {
+                            let _ = v.clear_sync_config();
+                        }
+                    }
+                }
+                st.mount = mount;
+                st.sync_error = None;
+                event.updated.push(vid);
+                watchers_changed = true;
+            }
+        }
+
+        for mount in plan.to_update_meta {
+            let vid = mount.shared_vault_id.clone();
+            if let Some(st) = map.get_mut(&vid) {
+                st.mount = mount;
+                event.updated.push(vid);
+            }
+        }
+    }
+
+    for (vid, cfg, live) in watchers_to_start {
+        start_mount_watcher(app.clone(), vid, cfg, live);
+    }
+    if watchers_changed {
+        shared::restart_status_checks(app).await;
+    }
+    if !event.is_empty() {
+        let _ = app.emit(MOUNTS_RECONCILED_EVENT, event.clone());
+    }
+    event
+}
+
 async fn open_single_mount(app: &AppHandle, mount: VaultMount) -> MountedVaultState {
-    let live = Arc::new(LiveSync::default());
-    let path = match mount_vault_path(app, &mount.shared_vault_id) {
-        Ok(p) => p,
+    let dir = match mounts_dir(app) {
+        Ok(d) => d,
         Err(e) => {
             return MountedVaultState {
                 mount,
                 vault: None,
                 error: Some(e),
                 sync_error: None,
-                live,
+                live: Arc::new(LiveSync::default()),
             };
         }
     };
+    open_single_mount_in_dir(&dir, mount).await
+}
+
+async fn open_single_mount_in_dir(dir: &Path, mount: VaultMount) -> MountedVaultState {
+    let live = Arc::new(LiveSync::default());
+    if !sync::valid_vault_id(&mount.shared_vault_id) {
+        return MountedVaultState {
+            mount,
+            vault: None,
+            error: Some("Invalid shared vault ID".into()),
+            sync_error: None,
+            live,
+        };
+    }
+    let path = dir.join(format!("{}.vault", mount.shared_vault_id));
     let raw_key = match crypto::unb64(&mount.data_key_b64) {
         Ok(k) if k.len() == 32 => Zeroizing::new(k),
         _ => {
@@ -933,5 +1176,171 @@ mod tests {
         assert!(view.open);
         assert_eq!(view.sync_role, None);
         assert_eq!(view.sync_error.as_deref(), Some("offline"));
+    }
+
+    fn make_mount(vid: &str, name: &str, prefix: &str, key: &str) -> VaultMount {
+        VaultMount {
+            id: format!("mount_{vid}"),
+            shared_vault_id: vid.into(),
+            display_name: name.into(),
+            link_prefix: prefix.into(),
+            data_key_b64: key.into(),
+            sync_server_url: None,
+            sync_token: None,
+            created_at: 1,
+            modified_at: 1,
+            device_id: "dev-a".into(),
+        }
+    }
+
+    #[test]
+    fn plan_mount_reconcile_detects_new_removed_and_changed_mounts() {
+        let m1 = make_mount("v1", "Team", "Team", "k1");
+        let m2 = make_mount("v2", "Agents", "Agents", "k2");
+        let m3 = make_mount("v3", "Docs", "Docs", "k3");
+
+        let mut current = HashMap::new();
+        current.insert(
+            "v1".into(),
+            OpenMountSnapshot {
+                mount: m1.clone(),
+                open: true,
+            },
+        );
+        current.insert(
+            "v2".into(),
+            OpenMountSnapshot {
+                mount: m2.clone(),
+                open: true,
+            },
+        );
+
+        let p0 = plan_mount_reconcile(&[m1.clone(), m2.clone()], &current);
+        assert!(p0.is_empty());
+
+        let mut m1_renamed = m1.clone();
+        m1_renamed.display_name = "Team Renamed".into();
+        let p1 = plan_mount_reconcile(&[m1_renamed.clone(), m3.clone()], &current);
+        assert_eq!(p1.to_open, vec![m3.clone()]);
+        assert_eq!(p1.to_close, vec!["v2".to_string()]);
+        assert!(p1.to_update_sync.is_empty());
+        assert_eq!(p1.to_update_meta, vec![m1_renamed]);
+
+        let mut m1_sync = m1.clone();
+        m1_sync.sync_server_url = Some("https://sync.example.com".into());
+        m1_sync.sync_token = Some("tok-1".into());
+        let p2 = plan_mount_reconcile(&[m1_sync.clone(), m2.clone()], &current);
+        assert!(p2.to_open.is_empty());
+        assert!(p2.to_close.is_empty());
+        assert_eq!(p2.to_update_sync, vec![m1_sync]);
+
+        current.get_mut("v2").unwrap().open = false;
+        let p3 = plan_mount_reconcile(&[m1.clone(), m2.clone()], &current);
+        assert_eq!(p3.to_open, vec![m2]);
+    }
+
+    #[tokio::test]
+    async fn reconcile_opens_new_mount_refreshes_meta_and_closes_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mounts_dir_b = dir.path().join("mounts-b");
+        std::fs::create_dir_all(&mounts_dir_b).unwrap();
+
+        let shared_v =
+            Vault::create(dir.path().join("shared-a.vault"), "Agents", "pw-12345678").unwrap();
+        let shared_id = shared_v.vault_id().to_string();
+        let shared_key = crypto::b64(&shared_v.export_data_key());
+        std::fs::copy(
+            dir.path().join("shared-a.vault"),
+            mounts_dir_b.join(format!("{shared_id}.vault")),
+        )
+        .unwrap();
+
+        let mut primary_a =
+            Vault::create(dir.path().join("primary-a.vault"), "Primary", "pw-12345678").unwrap();
+        let saved = primary_a
+            .save_mount(VaultMount {
+                id: VaultMount::new_id(),
+                shared_vault_id: shared_id.clone(),
+                display_name: "Agents".into(),
+                link_prefix: "Agents".into(),
+                data_key_b64: shared_key,
+                sync_server_url: None,
+                sync_token: None,
+                created_at: 0,
+                modified_at: 0,
+                device_id: String::new(),
+            })
+            .unwrap();
+
+        let mut open_b: HashMap<String, MountedVaultState> = HashMap::new();
+
+        // 1. After sync brings the mount record to Device B, reconcile opens it.
+        let current: HashMap<String, OpenMountSnapshot> = open_b
+            .iter()
+            .map(|(vid, st)| {
+                (
+                    vid.clone(),
+                    OpenMountSnapshot {
+                        mount: st.mount.clone(),
+                        open: st.vault.is_some(),
+                    },
+                )
+            })
+            .collect();
+        let plan = plan_mount_reconcile(&primary_a.list_mounts(), &current);
+        assert_eq!(plan.to_open.len(), 1);
+        for m in plan.to_open {
+            let vid = m.shared_vault_id.clone();
+            let st = open_single_mount_in_dir(&mounts_dir_b, m).await;
+            assert!(st.vault.is_some(), "mount should open: {:?}", st.error);
+            open_b.insert(vid, st);
+        }
+        assert_eq!(open_b.len(), 1);
+        assert_eq!(open_b[&shared_id].mount.link_prefix, "Agents");
+
+        // 2. Device A renames the mount prefix; Device B reconciles in place.
+        let mut updated = saved.clone();
+        updated.link_prefix = "Bots".into();
+        primary_a.save_mount(updated).unwrap();
+        let current2: HashMap<String, OpenMountSnapshot> = open_b
+            .iter()
+            .map(|(vid, st)| {
+                (
+                    vid.clone(),
+                    OpenMountSnapshot {
+                        mount: st.mount.clone(),
+                        open: st.vault.is_some(),
+                    },
+                )
+            })
+            .collect();
+        let plan2 = plan_mount_reconcile(&primary_a.list_mounts(), &current2);
+        assert_eq!(plan2.to_update_meta.len(), 1);
+        for m in plan2.to_update_meta {
+            let vid = m.shared_vault_id.clone();
+            open_b.get_mut(&vid).unwrap().mount = m;
+        }
+        assert_eq!(open_b[&shared_id].mount.link_prefix, "Bots");
+
+        // 3. Device A unmounts; Device B reconciles and closes it.
+        primary_a.delete_mount(&saved.id).unwrap();
+        let current3: HashMap<String, OpenMountSnapshot> = open_b
+            .iter()
+            .map(|(vid, st)| {
+                (
+                    vid.clone(),
+                    OpenMountSnapshot {
+                        mount: st.mount.clone(),
+                        open: st.vault.is_some(),
+                    },
+                )
+            })
+            .collect();
+        let plan3 = plan_mount_reconcile(&primary_a.list_mounts(), &current3);
+        assert_eq!(plan3.to_close, vec![shared_id.clone()]);
+        for vid in plan3.to_close {
+            open_b.remove(&vid);
+        }
+        assert!(open_b.is_empty());
     }
 }
