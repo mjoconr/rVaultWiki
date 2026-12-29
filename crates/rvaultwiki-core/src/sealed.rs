@@ -118,9 +118,7 @@ impl SealedKeypair {
     /// Reconstruct a keypair from raw 32-byte X25519 secret key bytes.
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != 32 {
-            return Err(Error::Invalid(
-                "sealed private key must be 32 bytes".into(),
-            ));
+            return Err(Error::Invalid("sealed private key must be 32 bytes".into()));
         }
         let mut raw = Zeroizing::new([0u8; 32]);
         raw.copy_from_slice(bytes);
@@ -369,9 +367,7 @@ pub fn unseal_record(
     }
     let eph_raw = crypto::unb64(&record.ephemeral_public_key)?;
     if eph_raw.len() != 32 {
-        return Err(Error::Invalid(
-            "invalid ephemeral public key length".into(),
-        ));
+        return Err(Error::Invalid("invalid ephemeral public key length".into()));
     }
     let mut eph = [0u8; 32];
     eph.copy_from_slice(&eph_raw);

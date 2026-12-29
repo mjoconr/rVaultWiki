@@ -427,7 +427,6 @@ impl Default for UiState {
     }
 }
 
-
 /// Status tag for an [`OutlineNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -699,7 +698,10 @@ impl std::fmt::Debug for VaultMount {
             .field("link_prefix", &self.link_prefix)
             .field("data_key_b64", &"<redacted>")
             .field("sync_server_url", &self.sync_server_url)
-            .field("sync_token", &self.sync_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "sync_token",
+                &self.sync_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish_non_exhaustive()
     }
 }

@@ -46,10 +46,16 @@ pub fn parse_timestamp_ms(input: &str) -> Result<i64, String> {
         if tparts.len() < 2 || tparts.len() > 3 {
             return Err(format!("invalid time in \"{s}\""));
         }
-        let hour: i64 = tparts[0].parse().map_err(|_| format!("invalid hour in \"{s}\""))?;
-        let min: i64 = tparts[1].parse().map_err(|_| format!("invalid minute in \"{s}\""))?;
+        let hour: i64 = tparts[0]
+            .parse()
+            .map_err(|_| format!("invalid hour in \"{s}\""))?;
+        let min: i64 = tparts[1]
+            .parse()
+            .map_err(|_| format!("invalid minute in \"{s}\""))?;
         let sec: i64 = if tparts.len() == 3 {
-            tparts[2].parse().map_err(|_| format!("invalid second in \"{s}\""))?
+            tparts[2]
+                .parse()
+                .map_err(|_| format!("invalid second in \"{s}\""))?
         } else {
             0
         };
@@ -75,8 +81,12 @@ fn split_tz(s: &str) -> Result<(&str, i64), String> {
             None if off.len() == 4 => (&off[..2], &off[2..]),
             _ => return Err(format!("invalid timezone offset \"{off}\"")),
         };
-        let h: i64 = oh.parse().map_err(|_| format!("invalid tz hour \"{off}\""))?;
-        let m: i64 = om.parse().map_err(|_| format!("invalid tz minute \"{off}\""))?;
+        let h: i64 = oh
+            .parse()
+            .map_err(|_| format!("invalid tz hour \"{off}\""))?;
+        let m: i64 = om
+            .parse()
+            .map_err(|_| format!("invalid tz minute \"{off}\""))?;
         return Ok((time_part, sign * (h * 3600 + m * 60)));
     }
     Ok((s, 0))
@@ -112,8 +122,14 @@ mod tests {
     fn parses_iso8601_and_raw_ms() {
         assert_eq!(parse_timestamp_ms("1970-01-01T00:00:00Z").unwrap(), 0);
         assert_eq!(parse_timestamp_ms("2026-06-11").unwrap(), 1_781_136_000_000);
-        assert_eq!(parse_timestamp_ms("2000-02-29T00:00:00Z").unwrap(), 951_782_400_000);
-        assert_eq!(parse_timestamp_ms("2000-02-29T10:30:00+10:30").unwrap(), 951_782_400_000);
+        assert_eq!(
+            parse_timestamp_ms("2000-02-29T00:00:00Z").unwrap(),
+            951_782_400_000
+        );
+        assert_eq!(
+            parse_timestamp_ms("2000-02-29T10:30:00+10:30").unwrap(),
+            951_782_400_000
+        );
         assert_eq!(parse_timestamp_ms("123456").unwrap(), 123456);
     }
 }

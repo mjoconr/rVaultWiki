@@ -26,11 +26,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::{self, KdfParams, KeyBundle, SecretKey};
 use crate::invite::SyncInvite;
 use crate::model::*;
-use crate::sealed::{self, SealedKeypair, SealedSecretPayload, SEALED_SECRET_VERSION};
 use crate::outline::{
     self, OutlineArchiveResult, OutlineChangesResult, OutlineMutationOutcome, OutlinePruneReport,
     OutlineSearchHit, OutlineTimelineFilter, OutlineTree,
 };
+use crate::sealed::{self, SealedKeypair, SealedSecretPayload, SEALED_SECRET_VERSION};
 use crate::secrets::{self, SecretCandidate, SecretMeta};
 use crate::sync::{valid_vault_id, validate_server_url, Envelope};
 use crate::wiki::{LinkCache, LinkMatcher, LinkRules, LinkSpan, PageRef, SearchHit, SearchIndex};
@@ -112,7 +112,16 @@ enum Decoded {
 }
 
 /// Record kinds this version understands (`RecordPayload`'s serde tags).
-const KNOWN_RECORD_KINDS: &[&str] = &["page", "secret", "attachment", "meta", "outline_node", "outline_rev", "sealed_secret", "vault_mount"];
+const KNOWN_RECORD_KINDS: &[&str] = &[
+    "page",
+    "secret",
+    "attachment",
+    "meta",
+    "outline_node",
+    "outline_rev",
+    "sealed_secret",
+    "vault_mount",
+];
 
 /// Only the `kind` tag of a record (the `data` is skipped, not copied).
 #[derive(Deserialize)]
@@ -765,7 +774,9 @@ impl Vault {
         if matches!(&payload, RecordPayload::VaultMount(_))
             && !record_id.starts_with(VAULT_MOUNT_PREFIX)
         {
-            return Err(Error::Invalid("vault mount id must start with mount_".into()));
+            return Err(Error::Invalid(
+                "vault mount id must start with mount_".into(),
+            ));
         }
         Ok(Decoded::Known(Box::new(payload)))
     }
@@ -2102,7 +2113,11 @@ impl Vault {
                 // We deleted, they edited -> keep their edit (never lose notes).
                 take_remote(self)?;
                 if let RecordPayload::OutlineNode(ref remote_node) = remote {
-                    if self.store_outline_tombstone_conflict_rev(remote_node, &local.device_id, local.updated_at)? {
+                    if self.store_outline_tombstone_conflict_rev(
+                        remote_node,
+                        &local.device_id,
+                        local.updated_at,
+                    )? {
                         rep.conflict_copies += 1;
                     }
                 } else if matches!(remote, RecordPayload::OutlineRev(_)) {
@@ -2122,7 +2137,11 @@ impl Vault {
                 if let Ok(RecordPayload::OutlineNode(local_node)) =
                     self.decrypt_payload(&e.record_id, &local.ciphertext)
                 {
-                    if self.store_outline_tombstone_conflict_rev(&local_node, &e.device_id, e.updated_at)? {
+                    if self.store_outline_tombstone_conflict_rev(
+                        &local_node,
+                        &e.device_id,
+                        e.updated_at,
+                    )? {
                         rep.conflict_copies += 1;
                     }
                 }
@@ -2146,7 +2165,10 @@ impl Vault {
                     return Ok(());
                 }
                 match (local_payload, remote) {
-                    (RecordPayload::OutlineNode(local_node), RecordPayload::OutlineNode(remote_node)) => {
+                    (
+                        RecordPayload::OutlineNode(local_node),
+                        RecordPayload::OutlineNode(remote_node),
+                    ) => {
                         rep.conflicts += 1;
                         // Delete-vs-edit always preserves the non-deleted edited node.
                         let local_wins = if local_node.deleted != remote_node.deleted {
@@ -2461,11 +2483,7 @@ impl Vault {
         Ok(seq)
     }
 
-    fn write_outline_node_and_rev(
-        &mut self,
-        node: &OutlineNode,
-        rev: &OutlineRev,
-    ) -> Result<()> {
+    fn write_outline_node_and_rev(&mut self, node: &OutlineNode, rev: &OutlineRev) -> Result<()> {
         self.conn.execute_batch("BEGIN")?;
         let res = (|| -> Result<()> {
             self.ensure_outline_version_in_tx(node.modified_at)?;
@@ -2595,7 +2613,11 @@ impl Vault {
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         let warnings = Self::outline_text_warnings(text);
-        Ok(OutlineMutationOutcome::Saved { node, rev, warnings })
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings,
+        })
     }
 
     /// Edit an outline node's text with optional optimistic concurrency (`expect_rev`).
@@ -2687,7 +2709,11 @@ impl Vault {
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         let warnings = Self::outline_text_warnings(new_text);
-        Ok(OutlineMutationOutcome::Saved { node, rev, warnings })
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings,
+        })
     }
 
     /// Change an outline node's status with optional optimistic concurrency (`expect_rev`).
@@ -2818,12 +2844,8 @@ impl Vault {
             ));
         }
 
-        let new_order_key = self.compute_sibling_order_key(
-            Some(new_parent_id),
-            Some(id),
-            before_id,
-            after_id,
-        )?;
+        let new_order_key =
+            self.compute_sibling_order_key(Some(new_parent_id), Some(id), before_id, after_id)?;
 
         if let Some(exp) = expect_rev {
             if exp != current.head_rev {
@@ -2965,7 +2987,11 @@ impl Vault {
     }
 
     /// Soft-delete an outline node (`deleted = true`) and record a `delete` revision.
-    pub fn delete_outline_node(&mut self, id: &str, author: &str) -> Result<OutlineMutationOutcome> {
+    pub fn delete_outline_node(
+        &mut self,
+        id: &str,
+        author: &str,
+    ) -> Result<OutlineMutationOutcome> {
         self.check_outline_writable()?;
         let author = author.trim();
         let author = if author.is_empty() { "Owner" } else { author };
@@ -3286,7 +3312,9 @@ impl Vault {
                 if row.deleted {
                     continue;
                 }
-                if let Ok(RecordPayload::OutlineRev(rev)) = self.decrypt_payload(rev_id, &row.ciphertext) {
+                if let Ok(RecordPayload::OutlineRev(rev)) =
+                    self.decrypt_payload(rev_id, &row.ciphertext)
+                {
                     changes.push(rev);
                 }
             }
@@ -3350,14 +3378,18 @@ impl Vault {
             let mut stmt = self.conn.prepare(
                 "SELECT record_id, ciphertext, dirty FROM records WHERE deleted = 0 AND record_id LIKE 'rev_%'",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
 
         let mut by_node: HashMap<String, Vec<(OutlineRev, bool)>> = HashMap::new();
         for (id, ct, dirty) in rows {
             if let Ok(RecordPayload::OutlineRev(rev)) = self.decrypt_payload(&id, &ct) {
-                by_node.entry(rev.node_id.clone()).or_default().push((rev, dirty));
+                by_node
+                    .entry(rev.node_id.clone())
+                    .or_default()
+                    .push((rev, dirty));
             }
         }
 
@@ -3369,9 +3401,8 @@ impl Vault {
                 b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id))
             });
             for (idx, (rev, dirty)) in list.iter().enumerate() {
-                let is_protected = *dirty
-                    || rev.op == OutlineOp::Conflict
-                    || head_revs.contains(&rev.id);
+                let is_protected =
+                    *dirty || rev.op == OutlineOp::Conflict || head_revs.contains(&rev.id);
                 if is_protected {
                     protected_count += 1;
                     continue;
@@ -3451,7 +3482,6 @@ impl Vault {
         Ok(true)
     }
 
-
     // --------------------------------------------------------- sealed secrets
 
     /// Return the published X25519 recipient public key metadata for write-only
@@ -3525,10 +3555,14 @@ impl Vault {
         self.check_outline_writable()?;
         let label = label.trim();
         if label.is_empty() {
-            return Err(Error::Invalid("sealed secret label must not be empty".into()));
+            return Err(Error::Invalid(
+                "sealed secret label must not be empty".into(),
+            ));
         }
         if payload.value.is_empty() {
-            return Err(Error::Invalid("sealed secret value must not be empty".into()));
+            return Err(Error::Invalid(
+                "sealed secret value must not be empty".into(),
+            ));
         }
         let author = author.trim();
         let author = if author.is_empty() { "Owner" } else { author };
@@ -3649,10 +3683,14 @@ impl Vault {
         }
         let secret_label = secret_label.trim();
         if secret_label.is_empty() {
-            return Err(Error::Invalid("sealed secret label must not be empty".into()));
+            return Err(Error::Invalid(
+                "sealed secret label must not be empty".into(),
+            ));
         }
         if payload.value.is_empty() {
-            return Err(Error::Invalid("sealed secret value must not be empty".into()));
+            return Err(Error::Invalid(
+                "sealed secret value must not be empty".into(),
+            ));
         }
         let author = author.trim();
         let author = if author.is_empty() { "Owner" } else { author };
@@ -3767,11 +3805,23 @@ impl Vault {
         self.conn.execute_batch("BEGIN")?;
         let res = (|| -> Result<()> {
             self.ensure_outline_version_in_tx(ts)?;
-            self.store_local(&secret_id, &RecordPayload::SealedSecret(secret_rec), ts_secret)?;
-            self.store_local(&node.id, &RecordPayload::OutlineNode(node.clone()), ts_secret)?;
+            self.store_local(
+                &secret_id,
+                &RecordPayload::SealedSecret(secret_rec),
+                ts_secret,
+            )?;
+            self.store_local(
+                &node.id,
+                &RecordPayload::OutlineNode(node.clone()),
+                ts_secret,
+            )?;
             self.store_local(&create_rev_id, &RecordPayload::OutlineRev(create_rev), ts)?;
             self.record_rev_arrival(&create_rev_id)?;
-            self.store_local(&secret_rev.id, &RecordPayload::OutlineRev(secret_rev.clone()), ts_secret)?;
+            self.store_local(
+                &secret_rev.id,
+                &RecordPayload::OutlineRev(secret_rev.clone()),
+                ts_secret,
+            )?;
             self.record_rev_arrival(&secret_rev.id)?;
             Ok(())
         })();
@@ -3823,10 +3873,14 @@ impl Vault {
         }
         let secret_label = secret_label.trim();
         if secret_label.is_empty() {
-            return Err(Error::Invalid("sealed secret label must not be empty".into()));
+            return Err(Error::Invalid(
+                "sealed secret label must not be empty".into(),
+            ));
         }
         if payload.value.is_empty() {
-            return Err(Error::Invalid("sealed secret value must not be empty".into()));
+            return Err(Error::Invalid(
+                "sealed secret value must not be empty".into(),
+            ));
         }
         let author = author.trim();
         let author = if author.is_empty() { "Owner" } else { author };
@@ -3916,10 +3970,7 @@ impl Vault {
             None
         };
 
-        let secret_base_rev = edit_rev
-            .as_ref()
-            .map(|r| r.id.clone())
-            .unwrap_or(base_rev);
+        let secret_base_rev = edit_rev.as_ref().map(|r| r.id.clone()).unwrap_or(base_rev);
         let secret_rev_id = OutlineRev::new_id();
         let secret_rev = OutlineRev {
             id: secret_rev_id.clone(),
@@ -3967,13 +4018,25 @@ impl Vault {
         self.conn.execute_batch("BEGIN")?;
         let res = (|| -> Result<()> {
             self.ensure_outline_version_in_tx(ts)?;
-            self.store_local(&secret_id, &RecordPayload::SealedSecret(secret_rec), ts_secret)?;
-            self.store_local(&node.id, &RecordPayload::OutlineNode(node.clone()), ts_secret)?;
+            self.store_local(
+                &secret_id,
+                &RecordPayload::SealedSecret(secret_rec),
+                ts_secret,
+            )?;
+            self.store_local(
+                &node.id,
+                &RecordPayload::OutlineNode(node.clone()),
+                ts_secret,
+            )?;
             if let Some(ref er) = edit_rev {
                 self.store_local(&er.id, &RecordPayload::OutlineRev(er.clone()), ts)?;
                 self.record_rev_arrival(&er.id)?;
             }
-            self.store_local(&secret_rev.id, &RecordPayload::OutlineRev(secret_rev.clone()), ts_secret)?;
+            self.store_local(
+                &secret_rev.id,
+                &RecordPayload::OutlineRev(secret_rev.clone()),
+                ts_secret,
+            )?;
             self.record_rev_arrival(&secret_rev.id)?;
             Ok(())
         })();
@@ -4031,7 +4094,11 @@ impl Vault {
                 key_id: rec.key_id,
             });
         }
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
@@ -4052,7 +4119,9 @@ impl Vault {
             .ok_or_else(|| Error::NotFound(format!("sealed secret {secret_id}")))?;
         let payload = self.decrypt_payload(secret_id, &row.ciphertext)?;
         let RecordPayload::SealedSecret(rec) = payload else {
-            return Err(Error::Invalid(format!("record {secret_id} is not a sealed secret")));
+            return Err(Error::Invalid(format!(
+                "record {secret_id} is not a sealed secret"
+            )));
         };
         let plain = sealed::unseal_record(private_key, &self.vault_id, &rec)?;
         Ok((rec, plain))
@@ -4078,7 +4147,9 @@ impl Vault {
             .ok_or_else(|| Error::NotFound(format!("sealed secret {secret_id}")))?;
         let payload = self.decrypt_payload(secret_id, &row.ciphertext)?;
         let RecordPayload::SealedSecret(rec) = payload else {
-            return Err(Error::Invalid(format!("record {secret_id} is not a sealed secret")));
+            return Err(Error::Invalid(format!(
+                "record {secret_id} is not a sealed secret"
+            )));
         };
 
         let ts = now_ms().max(row.updated_at + 1);
@@ -4193,9 +4264,7 @@ impl Vault {
             return Err(Error::Invalid("invalid shared vault id".into()));
         }
         if mount.shared_vault_id == self.vault_id {
-            return Err(Error::Invalid(
-                "a vault cannot mount itself".into(),
-            ));
+            return Err(Error::Invalid("a vault cannot mount itself".into()));
         }
         mount.display_name = mount.display_name.trim().to_string();
         if mount.display_name.is_empty() {
@@ -4431,8 +4500,16 @@ mod unlinked_tests {
         let dst_path = dir.path().join("dst.vault");
 
         let mut src = Vault::create(&src_path, "Shared Hub", "hub-pass-123").unwrap();
-        src.add_outline_node(None, "Root Plan", OutlineStatus::Open, "owner", Vec::new(), None, None)
-            .unwrap();
+        src.add_outline_node(
+            None,
+            "Root Plan",
+            OutlineStatus::Open,
+            "owner",
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
         let bundle = src.key_bundle().clone();
         let raw_key = src.export_data_key();
 
@@ -4451,7 +4528,9 @@ mod unlinked_tests {
         let mut v = Vault::create(&path, "Primary", "owner-pass-123").unwrap();
 
         let kp = crate::sealed::SealedKeypair::generate();
-        let wrapped = kp.wrap("owner-pass-123", KdfParams::insecure_for_tests()).unwrap();
+        let wrapped = kp
+            .wrap("owner-pass-123", KdfParams::insecure_for_tests())
+            .unwrap();
         v.set_sealed_private_key(Some(wrapped.clone())).unwrap();
         drop(v);
 

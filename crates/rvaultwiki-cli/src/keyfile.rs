@@ -53,7 +53,12 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
         return Ok(raw);
     }
     let text = std::str::from_utf8(&raw)
-        .map_err(|_| format!("key file {} must be 32 raw bytes, 64-char hex, or base64", path.display()))?
+        .map_err(|_| {
+            format!(
+                "key file {} must be 32 raw bytes, 64-char hex, or base64",
+                path.display()
+            )
+        })?
         .trim();
     if text.len() == 64 && text.chars().all(|c| c.is_ascii_hexdigit()) {
         let mut out = Zeroizing::new(Vec::with_capacity(32));
@@ -67,7 +72,12 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(text)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text))
-        .map_err(|_| format!("key file {} must be 32 raw bytes, 64-char hex, or base64", path.display()))?;
+        .map_err(|_| {
+            format!(
+                "key file {} must be 32 raw bytes, 64-char hex, or base64",
+                path.display()
+            )
+        })?;
     if decoded.len() != 32 {
         return Err(format!(
             "key file {} decoded to {} bytes (expected 32)",

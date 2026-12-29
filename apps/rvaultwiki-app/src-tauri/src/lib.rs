@@ -668,7 +668,9 @@ pub(crate) fn local_vault_with_id(dir: &Path, vault_id: &str) -> Option<PathBuf>
     scan(dir).or_else(|| scan(&vaults::member_dir(dir)))
 }
 
-pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> CmdResult<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|e| e.to_string())
@@ -693,7 +695,9 @@ macro_rules! with_target_vault {
             None => true,
             Some(vid) => {
                 let guard = $state.vault.lock().await;
-                let primary = guard.as_ref().ok_or_else(|| "Vault is locked".to_string())?;
+                let primary = guard
+                    .as_ref()
+                    .ok_or_else(|| "Vault is locked".to_string())?;
                 primary.vault_id() == vid
             }
         };
@@ -1039,17 +1043,28 @@ async fn export_vault_backup(state: State<'_, AppState>, dest_path: String) -> C
 // ------------------------------------------------------------------ pages
 
 #[tauri::command]
-async fn list_pages(state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<Vec<PageRef>> {
+async fn list_pages(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+) -> CmdResult<Vec<PageRef>> {
     with_target_vault!(state, vault_id, v => Ok(v.list_pages()))
 }
 
 #[tauri::command]
-async fn recent_pages(state: State<'_, AppState>, limit: Option<usize>, vault_id: Option<String>) -> CmdResult<Vec<PageRef>> {
+async fn recent_pages(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    vault_id: Option<String>,
+) -> CmdResult<Vec<PageRef>> {
     with_target_vault!(state, vault_id, v => Ok(v.recent_pages(limit.unwrap_or(20).min(200))))
 }
 
 #[tauri::command]
-async fn get_page(state: State<'_, AppState>, id: String, vault_id: Option<String>) -> CmdResult<PageBundle> {
+async fn get_page(
+    state: State<'_, AppState>,
+    id: String,
+    vault_id: Option<String>,
+) -> CmdResult<PageBundle> {
     let id = parse_id(&id)?;
     with_target_vault!(state, vault_id, v => bundle(v, id))
 }
@@ -1086,7 +1101,11 @@ async fn create_page(
 }
 
 #[tauri::command]
-async fn save_page(state: State<'_, AppState>, update: PageUpdate, vault_id: Option<String>) -> CmdResult<PageBundle> {
+async fn save_page(
+    state: State<'_, AppState>,
+    update: PageUpdate,
+    vault_id: Option<String>,
+) -> CmdResult<PageBundle> {
     with_target_vault!(state, vault_id, v => {
         let edit = PageEdit {
             id: update.id,
@@ -1114,7 +1133,11 @@ async fn save_page(state: State<'_, AppState>, update: PageUpdate, vault_id: Opt
 }
 
 #[tauri::command]
-async fn delete_page(state: State<'_, AppState>, id: String, vault_id: Option<String>) -> CmdResult<VaultInfo> {
+async fn delete_page(
+    state: State<'_, AppState>,
+    id: String,
+    vault_id: Option<String>,
+) -> CmdResult<VaultInfo> {
     let id = parse_id(&id)?;
     with_target_vault!(state, vault_id, v => {
         v.delete_page(id).map_err(friendly)?;
@@ -1289,7 +1312,11 @@ async fn search(
 // ------------------------------------------------------------------ secrets
 
 #[tauri::command]
-async fn list_secrets(state: State<'_, AppState>, page_id: String, vault_id: Option<String>) -> CmdResult<Vec<SecretView>> {
+async fn list_secrets(
+    state: State<'_, AppState>,
+    page_id: String,
+    vault_id: Option<String>,
+) -> CmdResult<Vec<SecretView>> {
     let id = parse_id(&page_id)?;
     with_target_vault!(state, vault_id, v => Ok(v.secrets_for(id).into_iter().map(SecretView::from).collect()))
 }
@@ -1866,7 +1893,11 @@ pub(crate) async fn after_password_unlock(app: &AppHandle, state: &AppState) {
 }
 
 /// Gate for `reveal_secret` / `copy_secret`.
-pub(crate) async fn require_secret_access(app: &AppHandle, state: &AppState, id: Uuid) -> CmdResult<()> {
+pub(crate) async fn require_secret_access(
+    app: &AppHandle,
+    state: &AppState,
+    id: Uuid,
+) -> CmdResult<()> {
     let (mode, _, _) = secret_auth_mode(app, state).await?;
     if state.with_secret_auth(|a| a.allow(id, mode.fast(), Instant::now())) {
         Ok(())
@@ -2099,7 +2130,11 @@ async fn clear_sync_config(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 }
 
 #[tauri::command]
-async fn sync_now(app: AppHandle, state: State<'_, AppState>, vault_id: Option<String>) -> CmdResult<SyncReport> {
+async fn sync_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+) -> CmdResult<SyncReport> {
     if let Some(ref vid) = vault_id {
         let is_primary = {
             let guard = state.vault.lock().await;
@@ -2520,8 +2555,13 @@ fn view_menu<R: tauri::Runtime>(h: &AppHandle<R>) -> tauri::Result<tauri::menu::
     } else {
         ("&View", "Ctrl+Alt+S")
     };
-    let sidebar =
-        tauri::menu::MenuItem::with_id(h, SIDEBAR_MENU_ID, "Hide Sidebar", true, Some(accelerator))?;
+    let sidebar = tauri::menu::MenuItem::with_id(
+        h,
+        SIDEBAR_MENU_ID,
+        "Hide Sidebar",
+        true,
+        Some(accelerator),
+    )?;
     tauri::menu::Submenu::with_id_and_items(h, VIEW_MENU_ID, title, true, &[&sidebar])
 }
 

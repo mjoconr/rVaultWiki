@@ -29,7 +29,10 @@ fn digit_of(b: u8) -> usize {
 /// Generated keys never end with `'0'`, ensuring there is always space to
 /// prepend or bisect without rewriting neighbour nodes.
 pub fn order_key_between(prev: Option<&str>, next: Option<&str>) -> String {
-    match (prev.filter(|s| !s.is_empty()), next.filter(|s| !s.is_empty())) {
+    match (
+        prev.filter(|s| !s.is_empty()),
+        next.filter(|s| !s.is_empty()),
+    ) {
         (None, None) => (ALPHABET[MID_IDX] as char).to_string(),
         (Some(a), None) => key_after(a),
         (None, Some(b)) => key_before(b),
@@ -176,10 +179,7 @@ pub fn build_outline_tree(
 
     let mut children_map: HashMap<Option<&str>, Vec<&OutlineNode>> = HashMap::new();
     for &n in by_id.values() {
-        let parent_key = n
-            .parent_id
-            .as_deref()
-            .filter(|pid| by_id.contains_key(pid));
+        let parent_key = n.parent_id.as_deref().filter(|pid| by_id.contains_key(pid));
         if n.parent_id.is_none() {
             children_map.entry(None).or_default().push(n);
         } else if let Some(pid) = parent_key {

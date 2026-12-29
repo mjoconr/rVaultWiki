@@ -19,8 +19,12 @@ fn run_json(vault: &std::path::Path, key: &std::path::Path, args: &[&str]) -> (i
         .expect("spawn rvaultwiki-cli");
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let v: Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("invalid json ({e}): stdout={stdout} stderr={}", String::from_utf8_lossy(&out.stderr)));
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid json ({e}): stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
     (code, v)
 }
 
@@ -45,7 +49,10 @@ fn help_includes_examples_on_root_and_subcommands() {
         let out = cli().args(&args).output().unwrap();
         assert!(out.status.success(), "help failed for {args:?}");
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("Examples:"), "missing Examples in {args:?}: {text}");
+        assert!(
+            text.contains("Examples:"),
+            "missing Examples in {args:?}: {text}"
+        );
     }
 }
 
@@ -97,7 +104,15 @@ fn end_to_end_outline_workflow_and_pruning() {
     let (code, root_res) = run_json(
         &vault,
         &key,
-        &["add", "--text", "Operations Plan", "--status", "info", "--author", "Owner"],
+        &[
+            "add",
+            "--text",
+            "Operations Plan",
+            "--status",
+            "info",
+            "--author",
+            "Owner",
+        ],
     );
     assert_eq!(code, 0, "{root_res}");
     let root_id = root_res["data"]["node"]["id"].as_str().unwrap().to_string();
@@ -120,7 +135,10 @@ fn end_to_end_outline_workflow_and_pruning() {
     );
     assert_eq!(code, 0, "{c1_res}");
     let c1_id = c1_res["data"]["node"]["id"].as_str().unwrap().to_string();
-    let c1_rev = c1_res["data"]["node"]["head_rev"].as_str().unwrap().to_string();
+    let c1_rev = c1_res["data"]["node"]["head_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let (code, c2_res) = run_json(
         &vault,
@@ -136,9 +154,15 @@ fn end_to_end_outline_workflow_and_pruning() {
         ],
     );
     assert_eq!(code, 0, "{c2_res}");
-    assert!(!c2_res["warnings"].as_array().unwrap().is_empty(), "expected concision warnings");
+    assert!(
+        !c2_res["warnings"].as_array().unwrap().is_empty(),
+        "expected concision warnings"
+    );
     let c2_id = c2_res["data"]["node"]["id"].as_str().unwrap().to_string();
-    let c2_rev = c2_res["data"]["node"]["head_rev"].as_str().unwrap().to_string();
+    let c2_rev = c2_res["data"]["node"]["head_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // 4. edit with valid --expect-rev
     let (code, edit_res) = run_json(
@@ -156,7 +180,10 @@ fn end_to_end_outline_workflow_and_pruning() {
         ],
     );
     assert_eq!(code, 0, "{edit_res}");
-    let c1_rev2 = edit_res["data"]["node"]["head_rev"].as_str().unwrap().to_string();
+    let c1_rev2 = edit_res["data"]["node"]["head_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(c1_rev, c1_rev2);
 
     // 5. edit with stale --expect-rev -> exit 2 + conflict rev
@@ -201,7 +228,15 @@ fn end_to_end_outline_workflow_and_pruning() {
     let (code, st_res) = run_json(
         &vault,
         &key,
-        &["status", &c1_id, "done", "--expect-rev", &c1_rev2, "--author", "Owner"],
+        &[
+            "status",
+            &c1_id,
+            "done",
+            "--expect-rev",
+            &c1_rev2,
+            "--author",
+            "Owner",
+        ],
     );
     assert_eq!(code, 0, "{st_res}");
     assert_eq!(st_res["data"]["node"]["status"], "done");
@@ -230,7 +265,11 @@ fn end_to_end_outline_workflow_and_pruning() {
     assert_eq!(code, 0, "{res_res}");
 
     let cursor_str = cursor1.to_string();
-    let (code, cs2) = run_json(&vault, &key, &["changes-since", "--cursor", &cursor_str, "--no-sync"]);
+    let (code, cs2) = run_json(
+        &vault,
+        &key,
+        &["changes-since", "--cursor", &cursor_str, "--no-sync"],
+    );
     assert_eq!(code, 0, "{cs2}");
     assert_eq!(cs2["data"]["changes"].as_array().unwrap().len(), 2);
 
@@ -246,10 +285,17 @@ fn end_to_end_outline_workflow_and_pruning() {
     assert_eq!(pr["data"]["candidate_count"], 0);
 
     // 12. archive branch to Markdown page
-    let (code, arch) = run_json(&vault, &key, &["archive", &root_id, "--page-name", "Archived Ops"]);
+    let (code, arch) = run_json(
+        &vault,
+        &key,
+        &["archive", &root_id, "--page-name", "Archived Ops"],
+    );
     assert_eq!(code, 0, "{arch}");
     assert_eq!(arch["data"]["page"]["display_name"], "Archived Ops");
-    assert_eq!(arch["data"]["archived_node_ids"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        arch["data"]["archived_node_ids"].as_array().unwrap().len(),
+        3
+    );
 }
 
 fn run_json_stdin(
@@ -296,7 +342,11 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
     assert_eq!(code, 0, "{v}");
 
     // Add a root outline node
-    let (code, v) = run_json(&vault_path, &key_path, &["add", "--text", "Provisioning", "--status", "open"]);
+    let (code, v) = run_json(
+        &vault_path,
+        &key_path,
+        &["add", "--text", "Provisioning", "--status", "open"],
+    );
     assert_eq!(code, 0, "{v}");
     let root_id = v["data"]["node"]["id"].as_str().unwrap().to_string();
 
@@ -305,7 +355,12 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
     let (code, v, stdout, stderr) = run_json_stdin(
         &vault_path,
         &key_path,
-        &["secret", "init-key", "--out-private-key", priv_key_path.to_str().unwrap()],
+        &[
+            "secret",
+            "init-key",
+            "--out-private-key",
+            priv_key_path.to_str().unwrap(),
+        ],
         &format!("{owner_pass}\n"),
     );
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
@@ -317,7 +372,11 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&priv_key_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&priv_key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "expected 0600 permissions on private key file");
     }
 
@@ -336,7 +395,16 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
     let (code, v, _, _) = run_json_stdin(
         &vault_path,
         &key_path,
-        &["secret", "drop", "--node", &root_id, "--label", "SSH root", "--pin-key-id", "0000"],
+        &[
+            "secret",
+            "drop",
+            "--node",
+            &root_id,
+            "--label",
+            "SSH root",
+            "--pin-key-id",
+            "0000",
+        ],
         "TopSecret-Drop-111\n",
     );
     assert_ne!(code, 0);
@@ -349,13 +417,20 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
         &vault_path,
         &key_path,
         &[
-            "secret", "drop",
-            "--node", &root_id,
-            "--label", "SSH root",
-            "--pin-key-id", &key_id,
-            "--username", "root",
-            "--url", "ssh://node-a.example.test",
-            "--author", "Agent A",
+            "secret",
+            "drop",
+            "--node",
+            &root_id,
+            "--label",
+            "SSH root",
+            "--pin-key-id",
+            &key_id,
+            "--username",
+            "root",
+            "--url",
+            "ssh://node-a.example.test",
+            "--author",
+            "Agent A",
             "--no-sync",
         ],
         &format!("{s1}\n"),
@@ -373,13 +448,19 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
         &key_path,
         &[
             "add",
-            "--parent", &root_id,
-            "--text", "Provisioned worker B",
-            "--author", "Agent B",
+            "--parent",
+            &root_id,
+            "--text",
+            "Provisioned worker B",
+            "--author",
+            "Agent B",
             "--attach-secret",
-            "--secret-label", "Worker B token",
-            "--secret-kind", "api-key",
-            "--pin-key-id", &key_id,
+            "--secret-label",
+            "Worker B token",
+            "--secret-kind",
+            "api-key",
+            "--pin-key-id",
+            &key_id,
         ],
         &format!("{s2}\n"),
     );
@@ -395,13 +476,19 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
         &vault_path,
         &key_path,
         &[
-            "edit", &child_id,
-            "--text", "Provisioned worker B (rotated)",
-            "--expect-rev", &child_rev,
-            "--author", "Agent B",
+            "edit",
+            &child_id,
+            "--text",
+            "Provisioned worker B (rotated)",
+            "--expect-rev",
+            &child_rev,
+            "--author",
+            "Agent B",
             "--attach-secret",
-            "--secret-label", "Worker B rotated",
-            "--pin-key-id", &key_id,
+            "--secret-label",
+            "Worker B rotated",
+            "--pin-key-id",
+            &key_id,
         ],
         &format!("{s3}\n"),
     );
@@ -416,7 +503,11 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
     let list_str = serde_json::to_string(&v).unwrap();
     assert!(!list_str.contains(s1) && !list_str.contains(s2) && !list_str.contains(s3));
 
-    let (code, v) = run_json(&vault_path, &key_path, &["secret", "list", "--node", &child_id]);
+    let (code, v) = run_json(
+        &vault_path,
+        &key_path,
+        &["secret", "list", "--node", &child_id],
+    );
     assert_eq!(code, 0);
     assert_eq!(v["data"].as_array().unwrap().len(), 2);
 
@@ -438,10 +529,37 @@ fn sealed_secret_cli_end_to_end_and_no_plaintext_leakage() {
         raw_key
     } else {
         let s = std::str::from_utf8(&raw_key).unwrap().trim();
-        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     };
     let vault = rvaultwiki_core::Vault::open_with_key(&vault_path, &key_bytes).unwrap();
-    assert_eq!(vault.unseal_sealed_secret(&secret_id_1, &kp).unwrap().1.value.as_str(), s1);
-    assert_eq!(vault.unseal_sealed_secret(&secret_id_2, &kp).unwrap().1.value.as_str(), s2);
-    assert_eq!(vault.unseal_sealed_secret(&secret_id_3, &kp).unwrap().1.value.as_str(), s3);
+    assert_eq!(
+        vault
+            .unseal_sealed_secret(&secret_id_1, &kp)
+            .unwrap()
+            .1
+            .value
+            .as_str(),
+        s1
+    );
+    assert_eq!(
+        vault
+            .unseal_sealed_secret(&secret_id_2, &kp)
+            .unwrap()
+            .1
+            .value
+            .as_str(),
+        s2
+    );
+    assert_eq!(
+        vault
+            .unseal_sealed_secret(&secret_id_3, &kp)
+            .unwrap()
+            .1
+            .value
+            .as_str(),
+        s3
+    );
 }

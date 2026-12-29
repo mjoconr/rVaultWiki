@@ -318,13 +318,8 @@ fn start_mount_watcher(app: AppHandle, vault_id: String, cfg: SyncConfig, live: 
     live.stop();
     let wake = live.wake.clone();
     let live_for_task = live.clone();
-    let handle = tauri::async_runtime::spawn(watch_mounted(
-        app,
-        wake,
-        vault_id,
-        cfg,
-        live_for_task,
-    ));
+    let handle =
+        tauri::async_runtime::spawn(watch_mounted(app, wake, vault_id, cfg, live_for_task));
     live.install(handle);
 }
 
@@ -354,7 +349,8 @@ async fn watch_mounted(
                 attempt = 0;
                 loop {
                     match stream.next_event().await {
-                        Ok(Some(SyncEvent::Ready { seq })) | Ok(Some(SyncEvent::Update { seq, .. })) => {
+                        Ok(Some(SyncEvent::Ready { seq }))
+                        | Ok(Some(SyncEvent::Update { seq, .. })) => {
                             let state = app.state::<AppState>();
                             let Some(_running) = live.try_begin_quiet() else {
                                 continue;
@@ -438,7 +434,9 @@ pub async fn mount_shared_vault(
     }
     let link_prefix = normalize_link_prefix(&req.link_prefix);
     if link_prefix.is_empty() {
-        return Err("Enter a short link prefix (e.g. 'Team' or 'Ops') for cross-vault links.".into());
+        return Err(
+            "Enter a short link prefix (e.g. 'Team' or 'Ops') for cross-vault links.".into(),
+        );
     }
 
     // Verify primary vault is open and eligible (private/owner).
@@ -473,7 +471,8 @@ pub async fn mount_shared_vault(
             copy_vault_file(&src, &dest)?;
             let d = dest.clone();
             let k = key.clone();
-            let mut reopened = blocking(move || Vault::open_with_key(&d, &k).map_err(friendly)).await??;
+            let mut reopened =
+                blocking(move || Vault::open_with_key(&d, &k).map_err(friendly)).await??;
             if let Some(cfg) = sync_cfg {
                 let _ = reopened.set_sync_config(&cfg);
             }
@@ -584,10 +583,7 @@ pub async fn mount_shared_vault(
 }
 
 #[tauri::command]
-pub async fn unmount_shared_vault(
-    state: State<'_, AppState>,
-    mount_id: String,
-) -> CmdResult<()> {
+pub async fn unmount_shared_vault(state: State<'_, AppState>, mount_id: String) -> CmdResult<()> {
     state.touch();
     // Lock order: primary first, then mounted_vaults.
     let shared_vault_id = {
@@ -626,10 +622,11 @@ pub async fn sync_mounted_vault(
         let st = map
             .get_mut(vault_id)
             .ok_or_else(|| "Mounted vault not found".to_string())?;
-        let v = st
-            .vault
-            .as_mut()
-            .ok_or_else(|| st.error.clone().unwrap_or_else(|| "Mounted vault is not open".into()))?;
+        let v = st.vault.as_mut().ok_or_else(|| {
+            st.error
+                .clone()
+                .unwrap_or_else(|| "Mounted vault is not open".into())
+        })?;
         let cfg = v
             .sync_config()
             .map_err(friendly)?

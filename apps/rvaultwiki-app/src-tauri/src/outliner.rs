@@ -90,10 +90,11 @@ async fn with_target_vault<T>(
     let st = map
         .get_mut(vid)
         .ok_or_else(|| "Mounted vault not found".to_string())?;
-    let v = st
-        .vault
-        .as_mut()
-        .ok_or_else(|| st.error.clone().unwrap_or_else(|| "Mounted vault is not open".into()))?;
+    let v = st.vault.as_mut().ok_or_else(|| {
+        st.error
+            .clone()
+            .unwrap_or_else(|| "Mounted vault is not open".into())
+    })?;
     f(v)
 }
 
@@ -477,9 +478,13 @@ pub async fn init_sealed_secret_key(
             )
         } else {
             let kp = SealedKeypair::generate();
-            let wrapped = kp.wrap(&passphrase, KdfParams::recommended()).map_err(friendly)?;
+            let wrapped = kp
+                .wrap(&passphrase, KdfParams::recommended())
+                .map_err(friendly)?;
             let pub_meta = kp.to_meta();
-            primary.set_sealed_private_key(Some(wrapped)).map_err(friendly)?;
+            primary
+                .set_sealed_private_key(Some(wrapped))
+                .map_err(friendly)?;
             if let Ok(mut cache) = state.sealed_keypair.lock() {
                 *cache = Some(kp);
             }
@@ -533,10 +538,11 @@ pub async fn publish_sealed_secret_key(
     let st = map
         .get_mut(&target_vault_id)
         .ok_or("Mounted vault not found")?;
-    let v = st
-        .vault
-        .as_mut()
-        .ok_or_else(|| st.error.clone().unwrap_or_else(|| "Mounted vault is not open".into()))?;
+    let v = st.vault.as_mut().ok_or_else(|| {
+        st.error
+            .clone()
+            .unwrap_or_else(|| "Mounted vault is not open".into())
+    })?;
     v.set_sealed_secret_public_key(pub_meta).map_err(friendly)?;
     Ok(status)
 }
@@ -551,7 +557,9 @@ pub async fn list_sealed_secrets(
     if let Some(vid) = vault_id {
         return with_target_vault(&state, Some(&vid), |v| {
             let vname = v.meta().vault_name.clone();
-            let list = v.list_sealed_secrets(node_id.as_deref()).map_err(friendly)?;
+            let list = v
+                .list_sealed_secrets(node_id.as_deref())
+                .map_err(friendly)?;
             Ok(list
                 .into_iter()
                 .map(|summary| {
@@ -576,7 +584,9 @@ pub async fn list_sealed_secrets(
         let vname = primary.meta().vault_name.clone();
         if let Ok(list) = primary.list_sealed_secrets(node_id.as_deref()) {
             for summary in list {
-                let node_text = primary.outline_node(&summary.node_id).map(|n| n.text.clone());
+                let node_text = primary
+                    .outline_node(&summary.node_id)
+                    .map(|n| n.text.clone());
                 items.push(SealedSecretItem {
                     summary,
                     vault_id: primary.vault_id().to_string(),
@@ -611,10 +621,7 @@ pub async fn list_sealed_secrets(
 /// Ensure the owner's X25519 keypair is unwrapped in memory (unwrapping with
 /// `passphrase` if provided, or failing with `SEALED_KEY_LOCKED` so the UI
 /// prompts for the passphrase).
-async fn ensure_unwrapped_keypair(
-    state: &AppState,
-    passphrase: Option<&str>,
-) -> CmdResult<()> {
+async fn ensure_unwrapped_keypair(state: &AppState, passphrase: Option<&str>) -> CmdResult<()> {
     if state
         .sealed_keypair
         .lock()
@@ -761,7 +768,10 @@ pub async fn move_sealed_secret_to_primary(
             p.id
         } else {
             primary
-                .create_page(&page_name, "# Collected secrets\n\nSecrets collected from shared coordination outlines.\n")
+                .create_page(
+                    &page_name,
+                    "# Collected secrets\n\nSecrets collected from shared coordination outlines.\n",
+                )
                 .map_err(friendly)?
                 .id
         };
@@ -778,7 +788,11 @@ pub async fn move_sealed_secret_to_primary(
             let notes = if payload.notes.trim().is_empty() {
                 format!("Collected from {} {idempotency_tag}", rec.author)
             } else {
-                format!("{}\nCollected from {} {idempotency_tag}", payload.notes.trim(), rec.author)
+                format!(
+                    "{}\nCollected from {} {idempotency_tag}",
+                    payload.notes.trim(),
+                    rec.author
+                )
             };
             let s = primary
                 .add_secret_full(

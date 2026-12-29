@@ -136,7 +136,9 @@ fn sealed_crypto_round_trip_and_aad_and_low_order_checks() {
     assert!(seal_secret(&low_order_pk, "v", "s", "n", &low_order_fp, &payload).is_err());
 
     // Wrapped private key round-trip
-    let wrapped = kp.wrap("owner-pass-123", KdfParams::insecure_for_tests()).unwrap();
+    let wrapped = kp
+        .wrap("owner-pass-123", KdfParams::insecure_for_tests())
+        .unwrap();
     assert!(SealedKeypair::unwrap(&wrapped, "wrong-pass").is_err());
     let unwrapped = SealedKeypair::unwrap(&wrapped, "owner-pass-123").unwrap();
     assert_eq!(unwrapped.key_id(), kp.key_id());
@@ -147,10 +149,20 @@ fn sealed_crypto_round_trip_and_aad_and_low_order_checks() {
 fn deposit_list_unseal_and_no_plaintext_leakage() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("coord.vault");
-    let mut vault = Vault::create_with_kdf(&path, "Coord", "test-pass", KdfParams::insecure_for_tests()).unwrap();
+    let mut vault =
+        Vault::create_with_kdf(&path, "Coord", "test-pass", KdfParams::insecure_for_tests())
+            .unwrap();
 
     let added = vault
-        .add_outline_node(None, "Provisioning Notes", OutlineStatus::Open, "agent-1", vec![], None, None)
+        .add_outline_node(
+            None,
+            "Provisioning Notes",
+            OutlineStatus::Open,
+            "agent-1",
+            vec![],
+            None,
+            None,
+        )
         .unwrap();
     let node_id = match added {
         rvaultwiki_core::outline::OutlineMutationOutcome::Saved { node, .. } => node.id,
@@ -161,7 +173,9 @@ fn deposit_list_unseal_and_no_plaintext_leakage() {
     let payload = sample_payload(secret_val);
 
     // Fails before public key is published
-    assert!(vault.deposit_sealed_secret(&node_id, "VM root", "agent-1", "deadbeef", &payload).is_err());
+    assert!(vault
+        .deposit_sealed_secret(&node_id, "VM root", "agent-1", "deadbeef", &payload)
+        .is_err());
 
     // Publish owner's public key
     let kp = SealedKeypair::generate();
@@ -171,8 +185,12 @@ fn deposit_list_unseal_and_no_plaintext_leakage() {
     assert_eq!(vault.sealed_secret_public_key().unwrap().key_id, key_id);
 
     // Fails with missing or mismatched pinned_key_id
-    assert!(vault.deposit_sealed_secret(&node_id, "VM root", "agent-1", "", &payload).is_err());
-    assert!(vault.deposit_sealed_secret(&node_id, "VM root", "agent-1", "0000", &payload).is_err());
+    assert!(vault
+        .deposit_sealed_secret(&node_id, "VM root", "agent-1", "", &payload)
+        .is_err());
+    assert!(vault
+        .deposit_sealed_secret(&node_id, "VM root", "agent-1", "0000", &payload)
+        .is_err());
 
     // Tampered key_id vs public_key rejected by verify_key_meta & set_sealed_secret_public_key
     let tampered = SealedSecretKeyMeta {
@@ -188,7 +206,10 @@ fn deposit_list_unseal_and_no_plaintext_leakage() {
         .deposit_sealed_secret(&node_id, "VM root", "agent-1", &key_id, &payload)
         .unwrap();
     assert!(dep.secret_id.starts_with(SEALED_SECRET_PREFIX));
-    assert_eq!(dep.reference, format!("[[secret:{}|VM root]]", dep.secret_id));
+    assert_eq!(
+        dep.reference,
+        format!("[[secret:{}|VM root]]", dep.secret_id)
+    );
     assert!(dep.node.text.contains(&dep.reference));
     assert!(!dep.node.text.contains(secret_val));
     assert_eq!(dep.rev.op, OutlineOp::SecretAdd);
@@ -196,7 +217,9 @@ fn deposit_list_unseal_and_no_plaintext_leakage() {
     assert_eq!(dep.rev.secret_label.as_deref(), Some("VM root"));
 
     // Confirm NO secret plaintext in revisions or SearchIndex
-    let revs = vault.outline_timeline(&OutlineTimelineFilter::default()).unwrap();
+    let revs = vault
+        .outline_timeline(&OutlineTimelineFilter::default())
+        .unwrap();
     let rev_json = serde_json::to_string(&revs).unwrap();
     assert!(!rev_json.contains(secret_val));
     assert!(vault.search(secret_val, 20).is_empty());
@@ -227,7 +250,13 @@ fn consume_tombstone_prevents_stale_offline_resurrection_and_archive_warns() {
     let owner_path = dir.path().join("owner.vault");
     let agent_path = dir.path().join("agent.vault");
 
-    let mut owner = Vault::create_with_kdf(&owner_path, "Coord", "test-pass", KdfParams::insecure_for_tests()).unwrap();
+    let mut owner = Vault::create_with_kdf(
+        &owner_path,
+        "Coord",
+        "test-pass",
+        KdfParams::insecure_for_tests(),
+    )
+    .unwrap();
     let kp = SealedKeypair::generate();
     let key_id = kp.key_id();
     owner.set_sealed_secret_public_key(kp.to_meta()).unwrap();
@@ -264,13 +293,18 @@ fn consume_tombstone_prevents_stale_offline_resurrection_and_archive_warns() {
     // Owner unseals and consumes the secret
     let (_, plain) = owner.unseal_sealed_secret(&dep.secret_id, &kp).unwrap();
     assert_eq!(plain.value.as_str(), "Ephemeral-Pass-42");
-    owner.consume_sealed_secret(&dep.secret_id, "Owner").unwrap();
+    owner
+        .consume_sealed_secret(&dep.secret_id, "Owner")
+        .unwrap();
     assert!(owner.list_sealed_secrets(None).unwrap().is_empty());
     assert!(owner.unseal_sealed_secret(&dep.secret_id, &kp).is_err());
 
     // Verify SecretRemove revision was logged
-    let revs = owner.outline_timeline(&OutlineTimelineFilter::default()).unwrap();
-    assert!(revs.iter().any(|r| r.op == OutlineOp::SecretRemove && r.secret_id.as_deref() == Some(dep.secret_id.as_str())));
+    let revs = owner
+        .outline_timeline(&OutlineTimelineFilter::default())
+        .unwrap();
+    assert!(revs.iter().any(|r| r.op == OutlineOp::SecretRemove
+        && r.secret_id.as_deref() == Some(dep.secret_id.as_str())));
 
     // Stale offline copy re-applies its old ssec_ envelope to owner: MUST NOT resurrect!
     let stale_ssec: Vec<_> = agent_envelopes
@@ -291,7 +325,9 @@ fn consume_tombstone_prevents_stale_offline_resurrection_and_archive_warns() {
     let dep2 = owner
         .deposit_sealed_secret(&branch_id, "Uncollected", "agent-2", &key_id, &payload)
         .unwrap();
-    let arch = owner.archive_outline_branch(&branch_id, Some("Archived Worker"), "Owner").unwrap();
+    let arch = owner
+        .archive_outline_branch(&branch_id, Some("Archived Worker"), "Owner")
+        .unwrap();
     assert_eq!(arch.uncollected_secret_ids, vec![dep2.secret_id]);
     assert!(!arch.warnings.is_empty());
 }
@@ -300,16 +336,28 @@ fn consume_tombstone_prevents_stale_offline_resurrection_and_archive_warns() {
 fn edit_with_secret_is_atomic_and_conflict_does_not_store_secret() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("edit.vault");
-    let mut vault = Vault::create_with_kdf(&path, "Coord", "test-pass", KdfParams::insecure_for_tests()).unwrap();
+    let mut vault =
+        Vault::create_with_kdf(&path, "Coord", "test-pass", KdfParams::insecure_for_tests())
+            .unwrap();
     let kp = SealedKeypair::generate();
     let key_id = kp.key_id();
     vault.set_sealed_secret_public_key(kp.to_meta()).unwrap();
 
     let added = vault
-        .add_outline_node(None, "Provision DB", OutlineStatus::Open, "agent-1", vec![], None, None)
+        .add_outline_node(
+            None,
+            "Provision DB",
+            OutlineStatus::Open,
+            "agent-1",
+            vec![],
+            None,
+            None,
+        )
         .unwrap();
     let (node_id, head_rev) = match added {
-        rvaultwiki_core::outline::OutlineMutationOutcome::Saved { node, .. } => (node.id, node.head_rev),
+        rvaultwiki_core::outline::OutlineMutationOutcome::Saved { node, .. } => {
+            (node.id, node.head_rev)
+        }
         _ => panic!("expected Saved"),
     };
 
@@ -326,7 +374,10 @@ fn edit_with_secret_is_atomic_and_conflict_does_not_store_secret() {
             &payload,
         )
         .unwrap();
-    assert!(matches!(outcome, rvaultwiki_core::outline::OutlineMutationOutcome::Conflict { .. }));
+    assert!(matches!(
+        outcome,
+        rvaultwiki_core::outline::OutlineMutationOutcome::Conflict { .. }
+    ));
     assert!(dep.is_none());
     assert!(vault.list_sealed_secrets(None).unwrap().is_empty());
 
@@ -342,7 +393,10 @@ fn edit_with_secret_is_atomic_and_conflict_does_not_store_secret() {
             &payload,
         )
         .unwrap();
-    assert!(matches!(outcome2, rvaultwiki_core::outline::OutlineMutationOutcome::Saved { .. }));
+    assert!(matches!(
+        outcome2,
+        rvaultwiki_core::outline::OutlineMutationOutcome::Saved { .. }
+    ));
     let dep2 = dep2.unwrap();
     assert!(dep2.node.text.contains("Provision DB (done)"));
     assert!(dep2.node.text.contains(&dep2.reference));
