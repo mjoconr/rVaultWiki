@@ -364,6 +364,27 @@ impl Default for VaultMeta {
     }
 }
 
+/// A persisted non-primary-page tab (mounted vault page, mounted outline, or
+/// primary outline) stored inside local `UiState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedExtraTab {
+    /// Unique tab key (e.g. `outline:primary:<id>`, `outline:<vault_id>:<id>`, `page:<vault_id>:<id>`).
+    pub key: String,
+    /// `"page"` or `"outline"`.
+    pub kind: String,
+    /// Page UUID or outline node ID.
+    pub id: String,
+    /// Mounted shared vault ID (`None` for primary-vault outlines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    /// Cached title shown while the mount is still opening.
+    #[serde(default)]
+    pub title: String,
+    /// Cached mount display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_name: Option<String>,
+}
+
 /// Per-device UI state (open tabs etc.). Stored encrypted in the local vault
 /// file only, so every machine remembers its own tabs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +393,12 @@ pub struct UiState {
     pub open_tab_page_ids: Vec<Uuid>,
     #[serde(default)]
     pub active_tab_page_id: Option<Uuid>,
+    /// Open mounted-vault page tabs and outline tabs (primary or mounted).
+    #[serde(default)]
+    pub open_extra_tabs: Vec<PersistedExtraTab>,
+    /// Active extra tab key, if an outline or mounted page was active when closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_extra_tab_key: Option<String>,
     /// When the whole vault locks itself: once per app launch / calendar day
     /// (the default, also for older vault files) or after an idle timeout.
     #[serde(default = "default_lock_mode")]
@@ -419,6 +446,8 @@ impl Default for UiState {
         Self {
             open_tab_page_ids: Vec::new(),
             active_tab_page_id: None,
+            open_extra_tabs: Vec::new(),
+            active_extra_tab_key: None,
             lock_mode: default_lock_mode(),
             auto_lock_minutes: default_auto_lock(),
             secret_unlock_minutes: default_secret_unlock_minutes(),

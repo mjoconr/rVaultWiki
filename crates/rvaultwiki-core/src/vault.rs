@@ -4540,4 +4540,52 @@ mod unlinked_tests {
         let unwrapped = crate::sealed::SealedKeypair::unwrap(stored, "owner-pass-123").unwrap();
         assert_eq!(unwrapped.key_id(), kp.key_id());
     }
+
+    #[test]
+    fn ui_state_persists_mounted_page_and_outline_tabs_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabs.vault");
+        let mut v = Vault::create(&path, "Tabs", "pw-12345678").unwrap();
+        let mut ui = v.ui_state().unwrap();
+        ui.open_extra_tabs = vec![
+            PersistedExtraTab {
+                key: "page:shared-1:page-1".into(),
+                kind: "page".into(),
+                id: "page-1".into(),
+                vault_id: Some("shared-1".into()),
+                title: "Shared Notes".into(),
+                mount_name: Some("Agents".into()),
+            },
+            PersistedExtraTab {
+                key: "outline:shared-1:node-1".into(),
+                kind: "outline".into(),
+                id: "node-1".into(),
+                vault_id: Some("shared-1".into()),
+                title: "Agent Board".into(),
+                mount_name: Some("Agents".into()),
+            },
+        ];
+        ui.active_extra_tab_key = Some("outline:shared-1:node-1".into());
+        v.set_ui_state(&ui).unwrap();
+        drop(v);
+
+        let reopened = Vault::open(&path, "pw-12345678").unwrap();
+        let loaded = reopened.ui_state().unwrap();
+        assert_eq!(loaded.open_extra_tabs.len(), 2);
+        assert_eq!(
+            loaded.open_extra_tabs[0].vault_id.as_deref(),
+            Some("shared-1")
+        );
+        assert_eq!(loaded.open_extra_tabs[1].kind, "outline");
+        assert_eq!(
+            loaded.active_extra_tab_key.as_deref(),
+            Some("outline:shared-1:node-1")
+        );
+
+        // Older UiState JSON without extra-tab fields still deserializes cleanly.
+        let legacy: UiState =
+            serde_json::from_str(r#"{"open_tab_page_ids":[],"active_tab_page_id":null}"#).unwrap();
+        assert!(legacy.open_extra_tabs.is_empty());
+        assert_eq!(legacy.active_extra_tab_key, None);
+    }
 }
