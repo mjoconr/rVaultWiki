@@ -2,12 +2,15 @@ import { useCallback, useEffect, useState } from "react";
 import { backend, errorText } from "../api";
 import type { SealedSecretItem, UnsealedSecretView } from "../types";
 import { PasswordInput } from "./PasswordInput";
+import { confirmDialog } from "./PromptDialog";
 
 interface Props {
   vaultId?: string;
   nodeId?: string | null;
   highlightSecretId?: string | null;
   phone?: boolean;
+  /** Vault owner on this device; only the owner may delete sealed secrets. */
+  isOwner?: boolean;
   onClose: () => void;
   onChanged?: () => void;
   onOpenPrimaryPage?: (pageId: string) => void;
@@ -37,6 +40,7 @@ export function SealedSecretsPanel(p: Props) {
   const [movingId, setMovingId] = useState<string | null>(null);
   const [targetPage, setTargetPage] = useState("Collected secrets");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Inline passphrase prompt when the owner's X25519 private key hasn't been unwrapped yet.
   const [pendingAction, setPendingAction] = useState<{
@@ -117,6 +121,34 @@ export function SealedSecretsPanel(p: Props) {
       }
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const deleteItem = async (item: SealedSecretItem) => {
+    const ok = await confirmDialog({
+      title: "Delete sealed secret",
+      message: "Delete the sealed secret \u201c" + item.label + "\u201d? It will be removed from this vault and from your other devices when they sync. This cannot be undone.",
+      okLabel: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    setDeletingId(item.id);
+    setErr(null);
+    try {
+      await backend.deleteSealedSecret(item.id, item.vault_id);
+      setRevealed((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      if (movingId === item.id) setMovingId(null);
+      p.onToast?.("Deleted sealed secret \u201c" + item.label + "\u201d");
+      await load();
+      p.onChanged?.();
+    } catch (e) {
+      setErr(errorText(e));
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -255,6 +287,15 @@ export function SealedSecretsPanel(p: Props) {
                 >
                   Move to Primary
                 </button>
+                {p.isOwner && (
+                  <button
+                    className="small danger sealed-delete"
+                    disabled={isBusy || deletingId !== null}
+                    onClick={() => deleteItem(item)}
+                  >
+                    {deletingId === item.id ? "Deleting\u2026" : "Delete"}
+                  </button>
+                )}
               </div>
 
               {movingId === item.id && (

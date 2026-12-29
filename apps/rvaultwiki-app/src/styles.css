@@ -1232,3 +1232,360 @@ html.phone-layout .ctx-menu {
 @media print {
   html.phone-layout .safe-area.sheet-overlay { border: 0; padding: 0; }
 }
+
+/* ---------- compact outline ---------- */
+.outline-toolbar {
+  flex-wrap: nowrap;
+}
+.outline-toolbar-actions {
+  flex-wrap: nowrap;
+  align-items: center;
+  min-width: 0;
+}
+.outline-filter {
+  width: 160px;
+  min-width: 70px;
+  flex: 0 1 160px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+.outline-hide-done { font-size: 13px; padding: 4px 8px; }
+.outline-overflow-btn { min-width: 32px; padding: 4px 8px; }
+
+.outline-tree { gap: 0; font-size: 15px; }
+
+.outline-row {
+  position: relative;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  min-height: 30px;
+}
+.outline-caret {
+  width: 16px;
+  height: 22px;
+  font-size: 12px;
+}
+.outline-caret.leaf { cursor: default; }
+
+.status-mark {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--muted);
+}
+.status-mark:hover:not(:disabled) { background: rgba(128, 128, 128, 0.14); border: none; }
+.status-mark.status-open { color: var(--accent); }
+.status-mark.status-done { color: var(--ok); }
+.status-mark.status-blocked { color: var(--danger); font-weight: 700; }
+.status-mark.status-decided { color: #7c3aed; }
+.status-mark.status-info { color: var(--muted); font-size: 16px; }
+
+.outline-row-main {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+.outline-row-main .outline-edit-wrap { flex: 1 1 100%; }
+.outline-node-text { line-height: 1.4; }
+.outline-row.is-done .outline-node-text { color: var(--muted); }
+
+.status-word {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 0 5px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+.status-word-blocked { color: var(--danger); background: rgba(220, 38, 38, 0.12); }
+
+.outline-link-mark {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1;
+}
+.outline-link-mark:hover:not(:disabled) { background: transparent; text-decoration: underline; }
+
+/* Section headings: top-level info items that have children. */
+.outline-row.outline-section {
+  margin-top: 8px;
+  padding-top: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+.outline-branch:first-child > .outline-row.outline-section { margin-top: 0; }
+.outline-section-title {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: inherit;
+  text-align: left;
+  white-space: normal;
+}
+.outline-section-title:hover:not(:disabled) { background: transparent; border: none; }
+.outline-section .outline-caret { opacity: 0.9; }
+.outline-section-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-right: 26px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.outline-section-count.has-blocked { color: var(--danger); }
+
+/* Row actions overlay the right edge and only show when needed. */
+.outline-row-actions {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 2px;
+  border-radius: 6px;
+  background: var(--panel);
+  box-shadow: 0 0 0 1px var(--border);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s;
+}
+.outline-row:hover .outline-row-actions,
+.outline-row:focus-within .outline-row-actions,
+.outline-row.menu-open .outline-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+@media (hover: none) {
+  .outline-row-actions { display: none; }
+}
+.outline-row { -webkit-touch-callout: none; }
+.outline-row input { -webkit-touch-callout: default; }
+
+.outline-details-text { font-size: 15px; overflow-wrap: anywhere; }
+.outline-details-list {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+.outline-details-list dt { color: var(--muted); }
+.outline-details-list dd { margin: 0; overflow-wrap: anywhere; }
+.outline-details-links { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+
+/* Phone editing bar, pinned above the on-screen keyboard. */
+.outline-edit-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.08);
+}
+.outline-edit-bar button { flex: 1 1 0; min-width: 0; min-height: 40px; font-size: 16px; padding: 4px 6px; }
+.outline-edit-bar button.primary { flex: 1.3 1 0; }
+
+html.phone-layout .outline-tree { font-size: 16px; }
+html.phone-layout .outline-row { min-height: 44px; padding-top: 4px; padding-bottom: 4px; }
+html.phone-layout .status-mark { width: 28px; height: 32px; font-size: 16px; }
+html.phone-layout .outline-caret { width: 20px; height: 32px; }
+html.phone-layout .outline-section-count { padding-right: 0; }
+html.phone-layout .outline-toolbar { flex-wrap: wrap; }
+html.phone-layout .outline-toolbar-actions { flex: 1 1 100%; }
+html.phone-layout .outline-filter { flex: 1 1 auto; width: auto; font-size: 16px; }
+html.phone-layout .outline-hide-done,
+html.phone-layout .outline-toolbar-actions > button { min-height: 36px; }
+/* The bar sits at the bottom, so it needs the side insets (landscape notch)
+   and the bottom inset (home indicator), but not the top status-bar inset. */
+html.phone-layout .outline-edit-bar.safe-area {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+  padding-bottom: max(6px, calc(8px - var(--safe-area-bottom)));
+}
+html.phone-layout .outline-main.editing-active { padding-bottom: 72px; }
+
+@media (prefers-color-scheme: dark) {
+  .status-mark.status-decided { color: #b39dfb; }
+  .outline-row-actions { background: #1d2228; }
+}
+
+.outline-caret.leaf { width: 0; }
+.outline-link-mark { display: inline; }
+.outline-caret { font-size: 14px; }
+html.phone-layout .outline-toolbar-actions > button { white-space: nowrap; }
+html.phone-layout .outline-filter { flex: 1 1 60px; }
+
+/* ---------- on-screen keyboard (iPhone) ----------
+   --visible-height is the visual viewport height while the keyboard is open.
+   The app is sized to it so nothing editable sits behind the keyboard. */
+html.keyboard-open .app {
+  height: var(--visible-height, 100%);
+}
+html.keyboard-open .outline-edit-bar {
+  bottom: var(--keyboard-height, 0px);
+}
+/* Short visible area, e.g. a landscape phone with the keyboard open: hide the
+   top bar and tab strip and keep one slim title row. Side insets still come
+   from .app.phone, which uses the shared --safe-area-left/right variables. */
+html.keyboard-compact .app .toolbar,
+html.keyboard-compact .app .tabbar {
+  display: none;
+}
+html.keyboard-compact .app .page-head {
+  padding: max(2px, var(--safe-area-top)) 8px 2px;
+  gap: 4px;
+  min-height: 0;
+}
+html.keyboard-compact .app .page-head .page-title { font-size: 15px; padding-top: 0; padding-bottom: 0; }
+html.keyboard-compact .app .page-head button,
+html.keyboard-compact .app .page-head .icon-btn {
+  min-height: 28px;
+  min-width: 0;
+  padding: 2px 8px;
+  font-size: 13px;
+}
+html.keyboard-compact .app .banner { display: none; }
+html.keyboard-compact .app .outline-toolbar { padding-bottom: 4px; }
+html.keyboard-compact .app .outline-title { font-size: 15px; }
+
+/* Keep the editor's two layers on identical text metrics on iOS. */
+.editor-backdrop, .editor-input {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  font-kerning: none;
+  font-variant-ligatures: none;
+}
+.editor-input {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+/* ---------- outline title line: badge, title, Secrets, more ---------- */
+.outline-toolbar {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+.outline-title-group {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.outline-toolbar-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
+}
+.outline-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 30px;
+  padding: 2px 7px;
+  font-size: 15px;
+  line-height: 1;
+}
+.outline-secrets-count {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+.outline-toolbar .outline-filter {
+  width: 150px;
+  flex: 0 1 150px;
+}
+html.phone-layout .outline-toolbar { flex-wrap: nowrap; align-items: flex-start; }
+html.phone-layout .outline-toolbar-actions { flex: 0 0 auto; }
+html.phone-layout .outline-icon-btn { min-width: 38px; height: 36px; font-size: 17px; }
+html.phone-layout .outline-toolbar .outline-filter { width: 110px; flex-basis: 110px; }
+
+/* ---------- in-place editing: wrapping, auto-growing ---------- */
+.outline-edit-wrap { width: 100%; }
+textarea.outline-edit-input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 2px 6px;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.4;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  min-height: 0;
+}
+.outline-concision-hint {
+  margin-top: 2px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--warn);
+}
+html.phone-layout textarea.outline-edit-input { font-size: 16px; }
+html.phone-layout .outline-concision-hint { font-size: 14px; }
+
+/* ---------- content text size ----------
+   --content-scale only affects reading and editing content, never the chrome. */
+:root { --content-scale: 1; }
+.page-view { font-size: calc(14px * var(--content-scale, 1)); }
+.markdown code { font-size: calc(12.5px * var(--content-scale, 1)); }
+.editor-backdrop, .editor-input { font-size: calc(13px * var(--content-scale, 1)); }
+.app.phone .editor-backdrop, .app.phone .editor-input { font-size: calc(16px * var(--content-scale, 1)); }
+.outline-tree { font-size: calc(15px * var(--content-scale, 1)); }
+html.phone-layout .outline-tree { font-size: calc(16px * var(--content-scale, 1)); }
+.content-text-size input[type="range"] { flex: 1 1 120px; width: auto; min-width: 80px; }
+.content-text-size-value { min-width: 44px; text-align: right; }
+
+/* Stop iOS zooming the page when a field smaller than 16px is focused,
+   in portrait and in landscape (where the window is wider than 720px). */
+html.phone-layout input,
+html.phone-layout select,
+html.phone-layout textarea,
+html.phone-layout [contenteditable="true"] {
+  font-size: max(16px, 1em);
+}
+html.phone-layout textarea.outline-edit-input,
+html.phone-layout .outline-filter,
+html.phone-layout .outline-quick-add input { font-size: max(16px, calc(16px * var(--content-scale, 1))); }
+html { touch-action: manipulation; }
+
+/* input/select/textarea { font: inherit } resets line-height and beats the
+   shared editor rule, so the textarea could lay text out differently from the
+   backdrop that draws it. Pin both layers to the same line-height. */
+textarea.editor-input, div.editor-backdrop { line-height: 1.55; }
+.app.phone textarea.editor-input, .app.phone div.editor-backdrop { line-height: 1.5; }

@@ -723,6 +723,48 @@ pub async fn copy_sealed_secret(
     put_secret_on_clipboard(&app, &state, value, clear_after_secs)
 }
 
+/// Delete a pending sealed secret (owner only). Writes a tombstone, so the
+/// deletion syncs and a stale offline copy cannot bring the secret back.
+#[tauri::command]
+pub async fn delete_sealed_secret(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    secret_id: String,
+    author: Option<String>,
+) -> CmdResult<()> {
+    state.touch();
+    let target_is_primary = match vault_id.as_deref() {
+        None => true,
+        Some(vid) => {
+            let guard = state.vault.lock().await;
+            guard.as_ref().map(|v| v.vault_id() == vid).unwrap_or(false)
+        }
+    };
+    let role = if target_is_primary {
+        let guard = state.vault.lock().await;
+        guard
+            .as_ref()
+            .and_then(|v| v.membership().ok())
+            .and_then(|m| m.role)
+    } else {
+        let map = state.mounted_vaults.lock().await;
+        vault_id
+            .as_deref()
+            .and_then(|vid| map.get(vid))
+            .and_then(|st| st.vault.as_ref())
+            .and_then(|v| v.membership().ok())
+            .and_then(|m| m.role)
+    };
+    if role.map(|r| r.as_str()) == Some("member") {
+        return Err("Only the vault owner can delete sealed secrets.".into());
+    }
+    let who = author.unwrap_or_else(|| "Owner".to_string());
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.consume_sealed_secret(&secret_id, &who).map_err(friendly)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn move_sealed_secret_to_primary(
     app: AppHandle,
