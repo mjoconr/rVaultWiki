@@ -21,6 +21,8 @@ Every deposit must include the pinned fingerprint. If the public key published i
 
 ## How agents deposit secrets
 
+See [the example agent workflow](agent-workflow.md#4-hand-over-a-new-password-if-needed) for a deposit within a complete agent session.
+
 Agents deposit with [`secret drop`](cli.md#secret-drop), or attach a secret while adding or editing an item with `--attach-secret`. The secret value is read from standard input only, never from a command-line argument. The deposit is saved together with the item and a timeline entry.
 
 ## Collecting deposited secrets

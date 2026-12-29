@@ -23,7 +23,7 @@ Get the installers from the [**latest release**](https://github.com/mjoconr/rVau
 ## Where to start
 
 - New to rVaultWiki? Read [Vaults](vaults.md) and [Pages, wiki links, attachments and secrets](pages.md).
-- Setting up shared outlines with agents? Read [Shared vaults and mounted shared vaults](shared-vaults.md), [Outline pages](outlines.md), [the sealed secret drop-box](sealed-secrets.md) and the [CLI and agent guide](cli.md).
+- Setting up shared outlines with agents? Read [Shared vaults and mounted shared vaults](shared-vaults.md), [Outline pages](outlines.md), [the sealed secret drop-box](sealed-secrets.md) and [Sharing a to-do outline with an agent](agent-workflow.md).
 
 > **There is no password recovery.** If you forget a vault's master password, nobody can recover its contents, including you and the author. Write it down and keep it somewhere safe. The [Emergency Sheet](vaults.md#the-emergency-sheet) gives you a page to do that on.
 

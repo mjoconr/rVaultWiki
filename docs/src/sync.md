@@ -13,6 +13,8 @@ Installing the server, HTTPS setup, per-vault tokens and admin tools are describ
 
 If the server admin gives you a code that starts with `rvault-invite:v1:`, unlock the vault you want to sync, open **Settings → Sync → Use an Invite Code**, paste it and type your master password. The invite never contains a password or key, but its token is a credential, so send it over a private channel.
 
+To invite other people or agents to a synced vault, see [Shared vaults and mounted shared vaults](shared-vaults.md).
+
 ## Pairing an iPhone or iPad
 
 1. On the computer, with the vault unlocked and sync set up: **Settings → Sync → Pair iPhone (QR Code)**.

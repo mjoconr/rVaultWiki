@@ -11,4 +11,4 @@ This manual walks through rVaultWiki from creating a vault to sharing outline pa
 | [Outline pages, timeline and diffs](outlines.md) | Editing outlines on desktop and iPhone, status pills, concision warnings, timeline, archiving, pruning |
 | [The sealed secret drop-box](sealed-secrets.md) | Setting up your drop-box key, collecting passwords agents deposit |
 
-For agents and scripts, see the [CLI and agent guide](cli.md). For how the encryption works, see [Security and privacy](security.md).
+For agents and scripts, see [Installing the CLI](cli-install.md), [Sharing a to-do outline with an agent](agent-workflow.md) and the [CLI and agent guide](cli.md). For how the encryption works, see [Security and privacy](security.md).
