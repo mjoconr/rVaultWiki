@@ -317,7 +317,7 @@ export function Sidebar(p: {
     p.mode === "pages" ? p.pages.filter((x) => x.display_name.toLowerCase().includes(q)) : p.backlinks;
   const primaryOutlines = (p.outlines ?? []).filter((o) => o.title.toLowerCase().includes(q));
   return (
-    <aside className="sidebar">
+    <aside className="sidebar safe-area">
       {p.onClose && (
         <div className="drawer-head sidebar-head">
           <h3>Pages</h3>

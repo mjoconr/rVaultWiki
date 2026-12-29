@@ -223,7 +223,7 @@ export function LockScreen(props: {
   );
 
   return (
-    <div className="lock-screen">
+    <div className="lock-screen safe-area">
       <div className="lock-card">
         <div className="lock-brand">
           <span className="lock-logo">🔐</span>

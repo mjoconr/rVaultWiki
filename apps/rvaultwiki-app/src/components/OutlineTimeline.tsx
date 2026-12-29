@@ -163,7 +163,7 @@ export function OutlineTimeline(p: Props) {
   };
 
   return (
-    <aside className={`outline-drawer ${p.phone ? "outline-sheet" : ""}`} aria-label="Outline timeline">
+    <aside className={`outline-drawer ${p.phone ? "outline-sheet safe-area" : ""}`} aria-label="Outline timeline">
       <div className="drawer-head">
         <h3>Timeline &amp; Diffs</h3>
         <button className="icon-btn" onClick={p.onClose} aria-label="Close timeline">

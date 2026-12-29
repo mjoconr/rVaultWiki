@@ -80,7 +80,7 @@ function ScanOverlay(props: { onCancel: () => void; title?: string; sub?: string
     return () => document.documentElement.classList.remove("scanning");
   }, []);
   return createPortal(
-    <div className="scan-overlay" role="dialog" aria-label="Scan setup QR code">
+    <div className="scan-overlay safe-area" role="dialog" aria-label="Scan setup QR code">
       <div className="scan-top">
         <p>{props.title ?? "Point the camera at the QR code shown on your computer."}</p>
         <p className="scan-sub">{props.sub ?? "Settings → Sync → Pair iPhone (QR Code)"}</p>

@@ -710,7 +710,7 @@ export function OutlineView(p: Props) {
 
   return (
     <div className="outline-shell">
-      <div className="outline-main">
+      <div className="outline-main safe-area safe-area-content">
         <div className="outline-toolbar">
           <div className="outline-title-group">
             {p.mountName && <span className="shared-badge">Shared · {p.mountName}</span>}

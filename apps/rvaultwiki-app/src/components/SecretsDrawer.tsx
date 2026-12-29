@@ -304,7 +304,7 @@ export function SecretsDrawer(props: Props) {
   const n = props.candidates.length;
 
   return (
-    <aside className="drawer" hidden={!props.open} aria-hidden={!props.open}>
+    <aside className="drawer safe-area" hidden={!props.open} aria-hidden={!props.open}>
       <div className="drawer-head">
         <h3>🔑 Secrets</h3>
         <button className="icon-btn" onClick={props.onClose} aria-label="Close secrets">
