@@ -44,7 +44,7 @@ import { SecretAuthPrompt } from "./secretAuth";
 import { confirmDialog, isPromptDialogOpen, PromptDialogHost, promptText } from "./components/PromptDialog";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
 import { resolveOutlineLinks, resolveSharedLink } from "./lib/outlineLinks";
-import { markOutlineSeen, outlineChangedSinceSeen, seenPointFor } from "./lib/outlineSeen";
+import { markOutlineSeen, outlineChangedSinceSeen, readOutlineSeen, seenPointFor } from "./lib/outlineSeen";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
 interface Draft {
@@ -216,6 +216,10 @@ export default function App() {
   const [primaryOutlines, setPrimaryOutlines] = useState<OutlineSummary[]>([]);
   /** Bumped when a last-seen point is written, so the changed dots recompute. */
   const [outlineSeenTick, setOutlineSeenTick] = useState(0);
+  // Last-looked point from before the open outline's current visit, for item dots.
+  // Kept in sessionStorage as well, so a development remount (which resets state
+  // after the outline was already marked seen) does not lose it.
+  const [outlineVisitBaseline, setOutlineVisitBaseline] = useState<{ key: string; at: number | null } | null>(null);
   const [mountedVaults, setMountedVaults] = useState<MountedVaultView[]>([]);
   const [extraTabs, setExtraTabs] = useState<OpenTab[]>([]);
   // Updated as soon as a refresh returns, before React renders the new state.
@@ -1156,9 +1160,12 @@ export default function App() {
         } else if (!quiet && r.rejected === 0) {
           toast(`Synced ${mv.display_name}: pulled ${r.pulled}, pushed ${r.pushed}.`);
         }
+        // Every successful sync of a mounted vault redraws the outline, even
+        // when nothing new arrived, so a stale screen catches up. The outline
+        // holds the reload while the user is typing, like other sync refreshes.
+        void refreshMountsAndOutlines();
+        setOutlineRefreshTick((n) => n + 1);
         if (r.applied > 0 || r.conflicts > 0 || mv.sync_error) {
-          void refreshMountsAndOutlines();
-          setOutlineRefreshTick((n) => n + 1);
           const d = draftRef.current;
           if (d && d.vaultId === vaultId && !isDirty(d)) {
             await loadPage(d.id, vaultId).catch(() => {});
@@ -1216,8 +1223,10 @@ export default function App() {
           }
           if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
           else if (!quiet && r.rejected === 0) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
+          // A manual or scheduled sync redraws the open outline even at 0 pulled / 0 pushed.
+          void refreshMountsAndOutlines();
+          setOutlineRefreshTick((n) => n + 1);
           if (r.applied > 0) {
-            void refreshMountsAndOutlines();
             await refreshPages();
             const d = draftRef.current;
             if (d && !d.vaultId && !isDirty(d)) await loadPage(d.id).catch(() => {});
@@ -2278,7 +2287,48 @@ export default function App() {
   // Opening an outline marks it seen on this device, and keeps it seen while it stays open.
   useEffect(() => {
     const openTab = activeExtraKey ? extraTabs.find((t) => t.key === activeExtraKey) : undefined;
-    if (!openTab || openTab.kind !== "outline") return;
+    if (!openTab || openTab.kind !== "outline") {
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith("rvw.outlineVisit.")) sessionStorage.removeItem(k);
+        }
+      } catch {
+        // ignore
+      }
+      setOutlineVisitBaseline(null);
+      return;
+    }
+    // Read the last-looked point now, before this visit marks the outline seen.
+    // (A state updater would run later, after the mark below.)
+    const visitKey = `rvw.outlineVisit.${openTab.key}`;
+    let visitAt: number | null | undefined;
+    let visitStored = false;
+    try {
+      const stored = sessionStorage.getItem(visitKey);
+      if (stored != null) {
+        visitStored = true;
+        visitAt = stored === "null" ? null : Number(stored);
+      }
+    } catch {
+      // ignore
+    }
+    if (!visitStored) {
+      visitAt = readOutlineSeen(openTab.vaultId, openTab.id);
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith("rvw.outlineVisit.") && k !== visitKey) sessionStorage.removeItem(k);
+        }
+        sessionStorage.setItem(visitKey, visitAt == null ? "null" : String(visitAt));
+      } catch {
+        // ignore
+      }
+    }
+    const baselineAt = visitAt ?? null;
+    setOutlineVisitBaseline((prev) =>
+      prev && prev.key === openTab.key && prev.at === baselineAt ? prev : { key: openTab.key, at: baselineAt }
+    );
     const list = openTab.vaultId
       ? mountedVaults.find((m) => m.shared_vault_id === openTab.vaultId)?.outlines
       : primaryOutlines;
@@ -2483,6 +2533,18 @@ export default function App() {
         <section className="content">
           {activeExtraTab?.kind === "outline" ? (
             <OutlineView
+              key={activeExtraTab.key}
+              seenBeforeOpen={
+                outlineVisitBaseline && outlineVisitBaseline.key === activeExtraTab.key
+                  ? outlineVisitBaseline.at
+                  : undefined
+              }
+              localAuthor={
+                (activeExtraTab.vaultId
+                  ? mountedVaults.find((m) => m.shared_vault_id === activeExtraTab.vaultId)?.outlines
+                  : primaryOutlines
+                )?.find((o) => o.id === activeExtraTab.id)?.local_author ?? "Owner"
+              }
               vaultId={activeExtraTab.vaultId}
               outlineId={activeExtraTab.id}
               mountName={activeExtraTab.mountName}

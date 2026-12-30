@@ -511,6 +511,8 @@ export interface OutlineSummary {
   latest_local_change_at?: number | null;
   latest_other_change_at?: number | null;
   latest_other_author?: string | null;
+  /** Author name this device writes as in this vault. */
+  local_author?: string | null;
 }
 
 export type OutlineMutationOutcome =

@@ -36,3 +36,14 @@ test("phone caret column is at least 28 px wide and tall for every row", () => {
   assert.match(r.body, new RegExp("flex:\\s*0 0 " + width[1] + "px"));
 });
 
+test("outline row changed dots use a fixed right column separate from counts and hover actions", () => {
+  const body = (selector: string, pattern: RegExp) =>
+    rules.some((r) => r.selectors.includes(selector) && pattern.test(r.body));
+  assert.ok(body(".outline-row", /padding-right:\s*24px/));
+  assert.ok(body(".outline-row > .outline-row-changed-slot", /position:\s*absolute;.*right:\s*3px;.*width:\s*17px/));
+  assert.ok(body(".outline-row-changed-slot > .outline-item-changed-dot", /margin-left:\s*0/));
+  // The slot ends 20 px from the right edge; hover actions start at 22 px.
+  assert.ok(body(".outline-row > .outline-row-actions", /right:\s*22px/));
+  const view = readFileSync(new URL("../src/components/OutlineView.tsx", import.meta.url), "utf8");
+  assert.match(view, /<span className="outline-row-changed-slot">\s*\{\(section \|\| !isEditing\) && dotRows\.has\(node\.id\) && changedDot\}/);
+});
