@@ -14,6 +14,7 @@ import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { confirmDialog } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
 import { resolveSharedLink } from "../lib/outlineLinks";
+import { outlineEditBottomPadding, outlineEditScrollDelta, type OutlineEditGeometry } from "../lib/outlineEditScroll";
 import {
   dropToMove,
   outdentMove,
@@ -334,6 +335,8 @@ export function OutlineView(p: Props) {
       if (visible.length >= 12) break;
     }
     anchorRef.current = visible;
+    const editGeometryNow = editGeometry();
+    editedRowWasVisible.current = !!editGeometryNow && Math.abs(outlineEditScrollDelta(editGeometryNow)) <= 0.5;
     const ta = editInputRef.current;
     caretRef.current = ta
       ? {
@@ -343,6 +346,70 @@ export function OutlineView(p: Props) {
         }
       : null;
   };
+
+  const editGeometry = (): OutlineEditGeometry | null => {
+    const sc = mainRef.current;
+    const ta = editInputRef.current;
+    if (!p.phone || !sc || !ta || document.activeElement !== ta) return null;
+    const row = ta.closest<HTMLElement>("[data-node-id]") ?? ta;
+    const r = row.getBoundingClientRect();
+    const c = sc.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const bar = sc.parentElement?.querySelector<HTMLElement>(".outline-edit-bar");
+    const pill = sc.querySelector<HTMLElement>(".outline-updates-pill");
+    const containerTop = c.top + sc.clientTop;
+    let stickyBottom: number | null = null;
+    if (pill) {
+      const pr = pill.getBoundingClientRect();
+      // The pill only covers rows once it sticks to the top of the container.
+      if (pr.top <= containerTop + 8) stickyBottom = pr.bottom;
+    }
+    return {
+      rowTop: r.top,
+      rowBottom: r.bottom,
+      containerTop,
+      containerBottom: containerTop + sc.clientHeight,
+      viewportTop: vv?.offsetTop ?? 0,
+      viewportHeight: vv?.height ?? window.innerHeight,
+      toolbarTop: bar ? bar.getBoundingClientRect().top : null,
+      stickyBottom,
+    };
+  };
+
+  const updateEditPadding = () => {
+    const sc = mainRef.current;
+    if (!sc) return;
+    if (!p.phone || editingIdRef.current === null) {
+      sc.style.removeProperty("--outline-edit-padding");
+      return;
+    }
+    const vv = window.visualViewport;
+    const bar = sc.parentElement?.querySelector<HTMLElement>(".outline-edit-bar");
+    const br = bar?.getBoundingClientRect();
+    const padding = outlineEditBottomPadding({
+      viewportTop: vv?.offsetTop ?? 0,
+      viewportHeight: vv?.height ?? window.innerHeight,
+      toolbarHeight: br?.height ?? 60,
+      containerBottom: sc.getBoundingClientRect().bottom,
+      toolbarTop: br ? br.top : null,
+    });
+    sc.style.setProperty("--outline-edit-padding", padding + "px");
+  };
+
+  const revealEditedRow = () => {
+    if (!p.phone || dragRef.current?.active) return;
+    updateEditPadding();
+    const g = editGeometry();
+    const sc = mainRef.current;
+    if (!g || !sc) return;
+    const delta = outlineEditScrollDelta(g);
+    if (Math.abs(delta) > 0.5) sc.scrollTop = Math.max(0, sc.scrollTop + delta);
+  };
+
+  const scheduleEditReveal = useRef<() => void>(() => {});
+  const restoringEditFocus = useRef(false);
+  const pendingEditReveal = useRef(false);
+  const editedRowWasVisible = useRef(false);
 
   const restoreAnchor = () => {
     const sc = mainRef.current;
@@ -362,13 +429,26 @@ export function OutlineView(p: Props) {
     caretRef.current = null;
     const ta = editInputRef.current;
     if (caret && ta && caret.focused) {
-      if (document.activeElement !== ta) ta.focus({ preventScroll: true });
+      if (document.activeElement !== ta) {
+        restoringEditFocus.current = true;
+        try {
+          ta.focus({ preventScroll: true });
+        } finally {
+          restoringEditFocus.current = false;
+        }
+      }
       try {
         ta.setSelectionRange(caret.start, caret.end);
       } catch {
         // ignore
       }
     }
+    // Keep the edited row visible if a sync pushed it behind the keyboard.
+    // If the person had scrolled away from it, leave their position alone.
+    if (anchors && (editedRowWasVisible.current || pendingEditReveal.current) && ta && document.activeElement === ta) {
+      revealEditedRow();
+    }
+    editedRowWasVisible.current = false;
   };
 
   /** Reload after a local change, keeping the scroll anchored to a visible row. */
@@ -490,6 +570,96 @@ export function OutlineView(p: Props) {
       vv.removeEventListener("scroll", update);
     };
   }, [p.phone]);
+
+  // Reveal the edited row whenever it gains focus or the on-screen keyboard moves.
+  const revealEditedRowRef = useRef(revealEditedRow);
+  revealEditedRowRef.current = revealEditedRow;
+  const updateEditPaddingRef = useRef(updateEditPadding);
+  updateEditPaddingRef.current = updateEditPadding;
+
+  useEffect(() => {
+    if (!p.phone) return;
+    const vv = window.visualViewport;
+    let frame = 0;
+    let timers: number[] = [];
+    const cancel = () => {
+      pendingEditReveal.current = false;
+      window.cancelAnimationFrame(frame);
+      frame = 0;
+      for (const t of timers) window.clearTimeout(t);
+      timers = [];
+    };
+    const schedule = () => {
+      cancel();
+      pendingEditReveal.current = true;
+      revealEditedRowRef.current();
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        revealEditedRowRef.current();
+      });
+      // iOS animates the keyboard and may report its final size late.
+      timers = [150, 400].map((ms) =>
+        window.setTimeout(() => {
+          revealEditedRowRef.current();
+          if (ms === 400) pendingEditReveal.current = false;
+        }, ms)
+      );
+    };
+    scheduleEditReveal.current = schedule;
+    const onFocusIn = (e: FocusEvent) => {
+      if (e.target === editInputRef.current && !restoringEditFocus.current) schedule();
+    };
+    const onFocusOut = () => {
+      window.setTimeout(() => updateEditPaddingRef.current(), 0);
+    };
+    const onViewport = () => {
+      if (document.activeElement === editInputRef.current) schedule();
+      else updateEditPaddingRef.current();
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("focusout", onFocusOut);
+    vv?.addEventListener("resize", onViewport);
+    vv?.addEventListener("scroll", onViewport);
+    window.addEventListener("resize", onViewport);
+    window.addEventListener("orientationchange", onViewport);
+    window.addEventListener("rvw-keyboard", onViewport);
+    // Let the person scroll the outline themselves once they start a touch gesture.
+    const scroller = () => mainRef.current;
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.target instanceof Node && scroller()?.contains(e.target)) cancel();
+    };
+    document.addEventListener("touchmove", onTouchMove, { passive: true });
+    return () => {
+      cancel();
+      scheduleEditReveal.current = () => {};
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("focusout", onFocusOut);
+      vv?.removeEventListener("resize", onViewport);
+      vv?.removeEventListener("scroll", onViewport);
+      window.removeEventListener("resize", onViewport);
+      window.removeEventListener("orientationchange", onViewport);
+      window.removeEventListener("rvw-keyboard", onViewport);
+      document.removeEventListener("touchmove", onTouchMove);
+    };
+  }, [p.phone]);
+
+  useLayoutEffect(() => {
+    updateEditPaddingRef.current();
+  }, [editingId, keyboardInset, p.phone]);
+
+  useEffect(() => {
+    if (p.phone && editingId && editInputRef.current && document.activeElement === editInputRef.current) {
+      scheduleEditReveal.current();
+    }
+  }, [editingId, p.phone]);
+
+  // Keep the field visible as typed text wraps onto more lines.
+  const changeEditText = (el: HTMLTextAreaElement, value: string) => {
+    const before = editGeometry();
+    setEditText(value);
+    autosizeEdit(el);
+    if (before && Math.abs(outlineEditScrollDelta(before)) <= 0.5) revealEditedRow();
+  };
 
   const persistCollapsed = (next: Record<string, boolean>) => {
     setCollapsed(next);
@@ -1281,8 +1451,7 @@ export function OutlineView(p: Props) {
                   placeholder={draftNewIds.current.has(node.id) ? "New item" : undefined}
                   onChange={(e) => {
                     noteTyping();
-                    setEditText(e.target.value);
-                    autosizeEdit(e.currentTarget);
+                    changeEditText(e.currentTarget, e.target.value);
                   }}
                   onFocus={() => {
                     lastTypedAt.current = Date.now();

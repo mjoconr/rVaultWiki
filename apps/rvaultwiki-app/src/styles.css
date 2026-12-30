@@ -1443,7 +1443,7 @@ html.phone-layout .outline-edit-bar.safe-area {
   padding-top: 6px;
   padding-bottom: max(6px, calc(8px - var(--safe-area-bottom)));
 }
-html.phone-layout .outline-main.editing-active { padding-bottom: 72px; }
+html.phone-layout .outline-main.editing-active { padding-bottom: var(--outline-edit-padding, 72px); }
 
 @media (prefers-color-scheme: dark) {
   .status-mark.status-decided { color: #b39dfb; }
