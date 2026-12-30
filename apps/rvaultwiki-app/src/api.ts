@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AvailableVaultView,
   AttachmentInfo,
+  AttachmentSource,
   ImportOutcome,
   InviteOutcome,
   KnownVaults,
@@ -169,6 +170,8 @@ export const backend = {
 
   // attachments
   attachmentDataUrl: (id: Uuid) => invoke<string>("attachment_data_url", { id }),
+  readAttachmentSource: (sourcePath: string) =>
+    invoke<AttachmentSource>("read_attachment_source", { sourcePath }),
   addAttachmentFile: (pageId: Uuid, sourcePath: string) =>
     mutates(invoke<AttachmentInfo>("add_attachment_file", { pageId, sourcePath })),
   addAttachmentBytes: (pageId: Uuid, filename: string, dataB64: string) =>
