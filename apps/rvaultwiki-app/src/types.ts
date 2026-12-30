@@ -504,6 +504,7 @@ export interface OutlineTree {
 export interface OutlineSummary {
   id: string;
   title: string;
+  created_at?: number;
   node_count: number;
   modified_at: number;
   pending_sealed_secrets: number;

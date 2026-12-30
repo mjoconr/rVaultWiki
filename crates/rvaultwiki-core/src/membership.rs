@@ -82,6 +82,33 @@ impl Vault {
         self.set_local_encrypted("membership", MEMBERSHIP_AAD_ID, m)
     }
 
+    /// Remember the name the server reports for this device's membership.
+    pub fn set_member_label(&mut self, label: &str) -> Result<()> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Ok(());
+        }
+        let current: Option<String> = self.get_local_encrypted("member_label", "__member_label__")?;
+        if current.as_deref() == Some(label) {
+            return Ok(());
+        }
+        self.set_local_encrypted("member_label", "__member_label__", &label.to_string())
+    }
+
+    /// Author recorded for outline edits made in the app on this device.
+    pub fn outline_author(&self) -> String {
+        if self.is_member_vault() {
+            let label: Option<String> = self
+                .get_local_encrypted("member_label", "__member_label__")
+                .ok()
+                .flatten();
+            if let Some(label) = label.filter(|l| !l.trim().is_empty()) {
+                return label.trim().to_string();
+            }
+        }
+        "Owner".to_string()
+    }
+
     /// `true` when this device holds the vault as a shared-vault member.
     pub fn is_member_vault(&self) -> bool {
         self.membership().map(|m| m.is_member()).unwrap_or(false)
@@ -276,6 +303,9 @@ impl SyncClient {
 /// Returns `Ok(true)` if the stored `role` changed.
 pub fn apply_vault_status(v: &mut Vault, status: &VaultStatus) -> Result<bool> {
     let mut m = v.membership()?;
+    if SyncRole::parse(&status.role) == Some(SyncRole::Member) {
+        v.set_member_label(&status.label)?;
+    }
     let before = m.clone();
     if let Some(role) = SyncRole::parse(&status.role) {
         m.role = Some(role);

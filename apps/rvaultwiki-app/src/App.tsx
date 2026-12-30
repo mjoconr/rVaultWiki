@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
+import { orderIds, outlineOrderKey, readOrder, rememberOrder } from "./lib/navOrder";
 import type {
   ImportSummary,
   LinkSettings,
@@ -2287,6 +2288,22 @@ export default function App() {
     setOutlineSeenTick((n) => n + 1);
   }, [activeExtraKey, extraTabs, primaryOutlines, mountedVaults]);
 
+  // Record the initial order and append newly seen outlines, so editing an
+  // outline never moves it and new outlines stay at the end.
+  useEffect(() => {
+    if (!vault) return;
+    const groups: [string | undefined, OutlineSummary[]][] = [
+      [vault?.vault_id, primaryOutlines ?? []],
+      ...(mountedVaults ?? []).map((mv): [string | undefined, OutlineSummary[]] => [mv.shared_vault_id, mv.outlines ?? []]),
+    ];
+    for (const [vaultId, outlines] of groups) {
+      if (!outlines.length) continue;
+      const byId = new Map(outlines.map((o) => [o.id, o]));
+      const key = outlineOrderKey(vaultId);
+      rememberOrder(key, orderIds(outlines.map((o) => o.id), readOrder(key), (id) => byId.get(id)?.created_at));
+    }
+  }, [vault, primaryOutlines, mountedVaults]);
+
   // ---------------------------------------------------------------- render
 
   if (!vault) {
@@ -2409,6 +2426,8 @@ export default function App() {
         onNewVault={compactHead ? undefined : () => void startNewVault()}
       />
       <TabBar
+        key={vault.vault_id}
+        vaultId={vault.vault_id}
         tabs={tabs}
         active={activeExtraTab ? activeExtraTab.key : ui.active_tab_page_id}
         onSelect={(id) => {

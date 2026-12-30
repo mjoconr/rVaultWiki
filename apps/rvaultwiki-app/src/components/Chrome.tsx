@@ -1,9 +1,12 @@
+import type React from "react";
 // Toolbar, tab bar and sidebar.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import { backend } from "../api";
 import type { MountedVaultView, OutlineSummary, PageRef, SearchHit } from "../types";
 import { modKey, sidebarShortcut, useDebounced } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { moveInOrder, orderIds, outlineOrderKey, readOrder, rememberOrder, tabOrderKey, writeOrder } from "../lib/navOrder";
+import { useNavReorder, useOrderVersion } from "../lib/useNavReorder";
 
 export type SyncState = "off" | "idle" | "syncing" | "error";
 
@@ -249,19 +252,56 @@ export function TabBar(p: {
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
   onNew: () => void;
+  /** The open vault: tab order is saved on this device for this vault. */
+  vaultId?: string;
 }) {
+  useOrderVersion();
+  const reorder = useNavReorder("x");
+  const tabKey = tabOrderKey(p.vaultId);
+  const tabById = new Map(p.tabs.map((t) => [t.id, t]));
+  const orderedIds = orderIds(p.tabs.map((t) => t.id), readOrder(tabKey));
+  const orderedTabs = orderedIds.map((id) => tabById.get(id)!);
+  const orderedSignature = JSON.stringify(orderedIds);
+  const previousTabs = useRef<{ key: string; ids: string[] } | null>(null);
+
+  useEffect(() => {
+    const ids: string[] = JSON.parse(orderedSignature);
+    const prev = previousTabs.current;
+    previousTabs.current = { key: tabKey, ids };
+    // Closed tabs are forgotten, so opening one again puts it at the end.
+    const removed = new Set(
+      prev && prev.key === tabKey ? prev.ids.filter((id) => !ids.includes(id)) : [],
+    );
+    const saved = readOrder(tabKey);
+    if (!ids.length && !removed.size) return;
+    if (!saved && !ids.length) return;
+    const kept = (saved ?? []).filter((id) => !removed.has(id));
+    const next = saved ? orderIds(ids, kept) : ids;
+    // Preserve saved tabs that have not been restored yet during startup.
+    writeOrder(tabKey, kept);
+    rememberOrder(tabKey, next, true);
+  }, [tabKey, orderedSignature]);
+
+  const tabGroup = "tabs:" + tabKey;
+  const moveTab = (id: string, target: string, after: boolean) => {
+    rememberOrder(tabKey, moveInOrder(orderedIds, id, target, after), true);
+  };
+
   // The strip background is painted by .tabbar-bg, which never scrolls. In macOS
   // WKWebView the scrollable .tabbar can leave its own background unpainted (black)
   // until a click repaints it, so that layer stays transparent.
   return (
     <div className="tabbar-bg">
-      <nav className="tabbar" role="tablist">
-      {p.tabs.map((t) => (
+      <nav className="tabbar" role="tablist" data-reorder-container={tabGroup}>
+      {orderedTabs.map((t) => (
         <div
           key={t.id}
           role="tab"
           aria-selected={t.id === p.active}
-          className={`tab ${t.id === p.active ? "active" : ""} ${t.shared ? "tab-shared" : ""}`}
+          data-reorder-group={tabGroup}
+          data-reorder-id={t.id}
+          onPointerDown={(e) => reorder.start(e, tabGroup, t.id, moveTab)}
+          className={`tab ${t.id === p.active ? "active" : ""} ${t.shared ? "tab-shared" : ""} ${reorder.classes(tabGroup, t.id)}`}
           onClick={() => p.onSelect(t.id)}
           onAuxClick={(e) => e.button === 1 && p.onClose(t.id)}
           title={t.mountName ? `${t.title} (Shared · ${t.mountName})` : t.title}
@@ -275,6 +315,7 @@ export function TabBar(p: {
           {t.shared && <span className="tab-shared-pill">Shared</span>}
           <button
             className="tab-close"
+            data-reorder-ignore="true"
             aria-label={`Close ${t.title}`}
             onClick={(e) => {
               e.stopPropagation();
@@ -366,6 +407,8 @@ export function Sidebar(p: {
     readCollapsedSections(p.vaultId),
   );
   const [menu, setMenu] = useState<SidebarContextTarget | null>(null);
+  useOrderVersion();
+  const reorder = useNavReorder("y");
 
   // Long-press state for iPhone/touch context menus.
   const longPressTimer = useRef<number | null>(null);
@@ -402,6 +445,50 @@ export function Sidebar(p: {
   }, []);
 
   useEffect(() => clearLongPress, [clearLongPress]);
+
+  const sortedOutlines = (vaultId: string | undefined, outlines: OutlineSummary[]): OutlineSummary[] => {
+    const byId = new Map(outlines.map((o) => [o.id, o]));
+    const saved = readOrder(outlineOrderKey(vaultId));
+    return orderIds(outlines.map((o) => o.id), saved, (id) => byId.get(id)?.created_at)
+      .map((id) => byId.get(id)!);
+  };
+
+  const outlineReorderHandlers = (
+    vaultId: string | undefined,
+    outlines: OutlineSummary[],
+    o: OutlineSummary,
+    link: string,
+    open: () => void,
+  ) => {
+    const key = outlineOrderKey(vaultId);
+    const group = "sidebar:" + key;
+    const base = itemHandlers(link, open, open);
+    return {
+      ...base,
+      "data-reorder-group": group,
+      "data-reorder-id": o.id,
+      onPointerDown: (e: React.PointerEvent<HTMLLIElement>) =>
+        reorder.start(
+          e,
+          group,
+          o.id,
+          (id, target, after) => {
+            const ids = sortedOutlines(vaultId, outlines).map((x) => x.id);
+            rememberOrder(key, moveInOrder(ids, id, target, after));
+          },
+          (x, y) => openMenuAt(x, y, link, open),
+        ),
+      onContextMenu: (e: ReactMouseEvent) => {
+        e.preventDefault();
+        if (reorder.isTouchContextMenu(e)) return;
+        base.onContextMenu(e);
+      },
+      onTouchStart: undefined,
+      onTouchMove: undefined,
+      onTouchEnd: undefined,
+      onTouchCancel: undefined,
+    };
+  };
 
   const openMenuAt = useCallback(
     (x: number, y: number, wikiLink: string, onOpenNewTab: () => void) => {
@@ -463,7 +550,7 @@ export function Sidebar(p: {
   const filtering = q.length > 0;
   const list =
     p.mode === "pages" ? p.pages.filter((x) => x.display_name.toLowerCase().includes(q)) : p.backlinks;
-  const primaryOutlines = (p.outlines ?? []).filter((o) => o.title.toLowerCase().includes(q));
+  const primaryOutlines = sortedOutlines(p.vaultId, (p.outlines ?? [])).filter((o) => o.title.toLowerCase().includes(q));
 
   const isCollapsed = (key: string, hasFilteredMatches: boolean) =>
     filtering && hasFilteredMatches ? false : Boolean(collapsed[key]);
@@ -548,17 +635,19 @@ export function Sidebar(p: {
                   </div>
                 )}
                 {primaryOutlines.length > 0 && (
-                  <ul className="page-list">
+                  <ul className="page-list" data-reorder-container={"sidebar:" + outlineOrderKey(p.vaultId)}>
                     {primaryOutlines.map((o) => {
                       const key = `outline:primary:${o.id}`;
                       const link = `[[${o.title}]]`;
                       return (
                         <li
                           key={o.id}
-                          className={key === p.activeOutlineKey ? "active" : ""}
-                          {...itemHandlers(
+                          className={(key === p.activeOutlineKey ? "active " : "") + reorder.classes("sidebar:" + outlineOrderKey(p.vaultId), o.id)}
+                          {...outlineReorderHandlers(
+                            p.vaultId,
+                            (p.outlines ?? []),
+                            o,
                             link,
-                            () => p.onOpenOutline?.(o.id, undefined),
                             () => p.onOpenOutline?.(o.id, undefined),
                           )}
                         >
@@ -579,7 +668,7 @@ export function Sidebar(p: {
         {/* 2. Shared mounts (above Pages so they aren't buried under hundreds of pages) */}
         {p.mode === "pages" &&
           (p.mountedVaults ?? []).map((mv) => {
-            const mvOutlines = mv.outlines.filter((o) => o.title.toLowerCase().includes(q));
+            const mvOutlines = sortedOutlines(mv.shared_vault_id, mv.outlines).filter((o) => o.title.toLowerCase().includes(q));
             const mvPages = mv.pages.filter((pg) => pg.display_name.toLowerCase().includes(q));
             const totalCount = mv.outlines.length + mv.pages.length;
             const filteredCount = mvOutlines.length + mvPages.length;
@@ -626,17 +715,19 @@ export function Sidebar(p: {
                 </div>
                 {mv.error && <div className="error tiny">{mv.error}</div>}
                 {mv.open && !secCollapsed && (
-                  <ul className="page-list">
+                  <ul className="page-list" data-reorder-container={"sidebar:" + outlineOrderKey(mv.shared_vault_id)}>
                     {mvOutlines.map((o) => {
                       const key = `outline:${mv.shared_vault_id}:${o.id}`;
                       const link = `[[${mv.link_prefix}:${o.title}]]`;
                       return (
                         <li
                           key={o.id}
-                          className={key === p.activeOutlineKey ? "active" : ""}
-                          {...itemHandlers(
+                          className={(key === p.activeOutlineKey ? "active " : "") + reorder.classes("sidebar:" + outlineOrderKey(mv.shared_vault_id), o.id)}
+                          {...outlineReorderHandlers(
+                            mv.shared_vault_id,
+                            mv.outlines,
+                            o,
                             link,
-                            () => p.onOpenOutline?.(o.id, mv.shared_vault_id),
                             () => p.onOpenOutline?.(o.id, mv.shared_vault_id),
                           )}
                         >

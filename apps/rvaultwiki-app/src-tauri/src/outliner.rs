@@ -31,18 +31,26 @@ use crate::{friendly, put_secret_on_clipboard, require_secret_access, AppState, 
 pub struct OutlineSummary {
     pub id: String,
     pub title: String,
+    pub created_at: i64,
     pub node_count: usize,
     pub modified_at: i64,
     pub pending_sealed_secrets: usize,
-    /// Latest change made on this device by the local user (author "Owner").
+    /// Latest change made by the local user, on any device.
     pub latest_local_change_at: Option<i64>,
-    /// Latest change made by someone else: another device, an agent, or another author.
+    /// Latest change made by a different author: an agent or another person.
     pub latest_other_change_at: Option<i64>,
     /// Author of that latest change by someone else.
     pub latest_other_author: Option<String>,
 }
 
+/// Only the author matters: the local user editing on another device is still the local user.
+fn is_other_author(author: &str, local_author: &str) -> bool {
+    let author = author.trim();
+    !author.is_empty() && author.to_lowercase() != local_author.trim().to_lowercase()
+}
+
 pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
+    let local_author = v.outline_author();
     let secrets = v.list_sealed_secrets(None).unwrap_or_default();
     let mut roots = v.outline_roots(false);
     roots.sort_by_key(|a| std::cmp::Reverse(a.modified_at));
@@ -60,7 +68,6 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
                 }
             }
             let pending = secrets.iter().filter(|s| s.outline_id == root.id).count();
-            let local_device = v.device_id();
             let mut latest_local: Option<i64> = None;
             let mut latest_other: Option<i64> = None;
             let mut latest_other_author: Option<String> = None;
@@ -68,9 +75,8 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
                 if n.outline_id != root.id {
                     continue;
                 }
-                let other_device = !n.device_id.is_empty() && n.device_id != local_device;
-                let other_author = !n.modified_by.trim().is_empty() && n.modified_by.trim() != "Owner";
-                if other_device || other_author {
+                let other_author = is_other_author(&n.modified_by, &local_author);
+                if other_author {
                     if latest_other.is_none_or(|t| n.modified_at > t) {
                         latest_other = Some(n.modified_at);
                         latest_other_author = Some(n.modified_by.clone());
@@ -81,6 +87,7 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
             }
             OutlineSummary {
                 id: root.id.clone(),
+                created_at: root.created_at,
                 title: root.text.clone(),
                 node_count: count,
                 modified_at: latest,
@@ -161,11 +168,12 @@ pub async fn add_outline_node(
     after_id: Option<String>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
+        let who = author.unwrap_or_else(|| v.outline_author());
         v.add_outline_node(
             parent_id.as_deref(),
             &text,
             status.unwrap_or(OutlineStatus::Open),
-            author.as_deref().unwrap_or("Owner"),
+            &who,
             links.unwrap_or_default(),
             before_id.as_deref(),
             after_id.as_deref(),
@@ -185,10 +193,11 @@ pub async fn edit_outline_node(
     expect_rev: Option<String>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
+        let who = author.unwrap_or_else(|| v.outline_author());
         v.edit_outline_node(
             &id,
             &text,
-            author.as_deref().unwrap_or("Owner"),
+            &who,
             expect_rev.as_deref(),
         )
         .map_err(friendly)
@@ -206,10 +215,11 @@ pub async fn set_outline_status(
     expect_rev: Option<String>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
+        let who = author.unwrap_or_else(|| v.outline_author());
         v.set_outline_status(
             &id,
             status,
-            author.as_deref().unwrap_or("Owner"),
+            &who,
             expect_rev.as_deref(),
         )
         .map_err(friendly)
@@ -230,12 +240,13 @@ pub async fn move_outline_node(
     expect_rev: Option<String>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
+        let who = author.unwrap_or_else(|| v.outline_author());
         v.move_outline_node(
             &id,
             &new_parent_id,
             before_id.as_deref(),
             after_id.as_deref(),
-            author.as_deref().unwrap_or("Owner"),
+            &who,
             expect_rev.as_deref(),
         )
         .map_err(friendly)
@@ -251,7 +262,8 @@ pub async fn delete_outline_node(
     author: Option<String>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
-        v.delete_outline_node(&id, author.as_deref().unwrap_or("Owner"))
+        let who = author.unwrap_or_else(|| v.outline_author());
+        v.delete_outline_node(&id, &who)
             .map_err(friendly)
     })
     .await
@@ -266,7 +278,8 @@ pub async fn restore_outline_node(
     author: Option<String>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
-        let who = author.as_deref().unwrap_or("Owner");
+        let who_owned = author.unwrap_or_else(|| v.outline_author());
+        let who = who_owned.as_str();
         if let Some(ref text) = restore_text {
             // If deleted, undelete first, then apply the restored text as a new revision.
             if v.outline_node(&id).map(|n| n.deleted).unwrap_or(false) {
@@ -289,10 +302,11 @@ pub async fn archive_outline_branch(
     author: Option<String>,
 ) -> CmdResult<OutlineArchiveResult> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
+        let who = author.unwrap_or_else(|| v.outline_author());
         v.archive_outline_branch(
             &node_id,
             page_name.as_deref(),
-            author.as_deref().unwrap_or("Owner"),
+            &who,
         )
         .map_err(friendly)
     })
@@ -904,4 +918,31 @@ pub async fn move_sealed_secret_to_primary(
         secret_id: created_secret_id,
         already_moved,
     })
+}
+
+#[cfg(test)]
+mod changed_author_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_different_author_marks_an_outline_as_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vault::create(dir.path().join("demo.vault"), "Demo", "pw-12345678").unwrap();
+        v.enable_outlines().unwrap();
+        v.add_outline_node(None, "Demo outline", OutlineStatus::Open, "Owner", vec![], None, None).unwrap();
+        let mine = summaries_for_vault(&v);
+        assert_eq!(mine[0].latest_other_change_at, None);
+
+        v.add_outline_node(Some(&mine[0].id), "Agent note", OutlineStatus::Open, "Agent A", vec![], None, None).unwrap();
+        assert_eq!(summaries_for_vault(&v)[0].latest_other_author.as_deref(), Some("Agent A"));
+
+        v.set_membership(&rvaultwiki_core::membership::Membership {
+            role: Some(rvaultwiki_core::membership::SyncRole::Member),
+            ..Default::default()
+        }).unwrap();
+        v.set_member_label("Alex").unwrap();
+        assert_eq!(v.outline_author(), "Alex");
+        assert!(!is_other_author("alex", &v.outline_author()));
+        assert!(is_other_author("Owner", &v.outline_author()));
+    }
 }

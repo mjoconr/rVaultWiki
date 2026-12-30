@@ -1705,3 +1705,77 @@ body.outline-dragging { cursor: grabbing; user-select: none; -webkit-user-select
   font-size: 12px;
   cursor: pointer;
 }
+
+
+/* ---------- reordering outlines and tabs ---------- */
+[data-reorder-id] { -webkit-touch-callout: none; }
+.nav-reorder-dragging { opacity: 0.55; }
+.sidebar .page-list li.nav-drop-above { box-shadow: inset 0 2px 0 0 #2f6fd6; }
+.sidebar .page-list li.nav-drop-below { box-shadow: inset 0 -2px 0 0 #2f6fd6; }
+.tabbar .tab.nav-drop-left { box-shadow: inset 2px 0 0 0 #2f6fd6; }
+.tabbar .tab.nav-drop-right { box-shadow: inset -2px 0 0 0 #2f6fd6; }
+
+/* Dragging navigation and outline controls must not select their text. */
+.sidebar .page-list li,
+.sidebar .page-list li *,
+.sidebar .sidebar-section-head,
+.sidebar .sidebar-section-head *,
+.sidebar .seg,
+.sidebar .seg *,
+.sidebar .drawer-head,
+.tabbar-bg,
+.tabbar,
+.tabbar *,
+.outline-row,
+.outline-row .outline-drag-handle,
+.outline-row .outline-drag-handle *,
+.outline-row .outline-caret,
+.outline-row .status-mark,
+.outline-row .status-mark *,
+.outline-row .outline-row-actions,
+.outline-row .outline-row-actions *,
+.outline-row .outline-link-chip,
+.outline-row .outline-section-count,
+body.nav-reordering,
+body.nav-reordering * {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.sidebar .page-list li,
+.sidebar .sidebar-section-head {
+  -webkit-touch-callout: none;
+}
+.outline-row .outline-node-text,
+.sidebar input,
+.sidebar textarea,
+.sidebar select,
+.sidebar [contenteditable="true"],
+.sidebar [contenteditable="true"] *,
+.tabbar input,
+.tabbar textarea,
+.tabbar [contenteditable="true"],
+.outline-row input,
+.outline-row textarea,
+.outline-row [contenteditable="true"],
+.outline-row [contenteditable="true"] * {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Keep outline controls and content in separate columns. */
+.outline-row > .outline-drag-handle,
+.outline-row > .outline-caret,
+.outline-row > .status-mark {
+  flex-shrink: 0;
+  position: relative;
+}
+.outline-row > .outline-row-main {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+html.phone-layout .outline-row-main .outline-link-chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
