@@ -619,6 +619,12 @@ pub struct OutlineRev {
     pub secret_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_label: Option<String>,
+    /// Links before a change to an outline node's links (link edits only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_links: Option<Vec<OutlineLink>>,
+    /// Links after a change to an outline node's links (link edits only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_links: Option<Vec<OutlineLink>>,
 }
 
 impl OutlineRev {

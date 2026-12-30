@@ -446,7 +446,10 @@ export type OutlineOp =
 
 export interface OutlineLink {
   label: string;
-  url: string;
+  /** Link target: a web address, wiki page title, [[Page]] or node ID. */
+  target: string;
+  /** Older field name, kept for safety. */
+  url?: string;
 }
 
 export interface OutlineNode {
@@ -484,6 +487,8 @@ export interface OutlineRev {
   conflict_of?: string | null;
   secret_id?: string | null;
   secret_label?: string | null;
+  prev_links?: { label: string; target: string }[] | null;
+  new_links?: { label: string; target: string }[] | null;
 }
 
 export interface OutlineTreeNode {
@@ -502,6 +507,9 @@ export interface OutlineSummary {
   node_count: number;
   modified_at: number;
   pending_sealed_secrets: number;
+  latest_local_change_at?: number | null;
+  latest_other_change_at?: number | null;
+  latest_other_author?: string | null;
 }
 
 export type OutlineMutationOutcome =

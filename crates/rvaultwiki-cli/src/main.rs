@@ -220,22 +220,29 @@ enum Command {
         secret_notes: Option<String>,
     },
 
-    /// Edit an outline node's text with optimistic concurrency (--expect-rev).
+    /// Edit an outline node's text and/or links with optimistic concurrency (--expect-rev).
     #[command(
-        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Verify checksums daily\" --expect-rev rev_456 --author \"Agent A\"\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Rotated DB password\" --expect-rev rev_456 --attach-secret --secret-label \"DB root\" --pin-key-id <sha256-hex>"
+        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Verify checksums daily\" --expect-rev rev_456 --author \"Agent A\"\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Rotated DB password\" --expect-rev rev_456 --attach-secret --secret-label \"DB root\" --pin-key-id <sha256-hex>\n  rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --link \"Docs=https://example.com\" --link \"Spec=Design Notes\" --expect-rev rev_456\n  rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --clear-links --link \"Runbook=node_456\" --expect-rev rev_456"
     )]
     Edit {
         /// Node ID (`node_<uuid>`).
         id: String,
-        /// Replacement text.
+        /// Replacement text. Optional when changing links with --link or --clear-links.
         #[arg(long)]
-        text: String,
+        text: Option<String>,
         /// Expected current `head_rev` (`rev_<uuid>`) for optimistic concurrency.
         #[arg(long)]
         expect_rev: String,
         /// Author attribution.
         #[arg(long, default_value = "Owner")]
         author: String,
+        /// Add a link to an existing node, in `label=target` format. Repeatable.
+        /// Targets can be a web address, a wiki page title, or another node ID.
+        #[arg(long = "link")]
+        links: Vec<String>,
+        /// Remove all existing links from the node before adding any --link values.
+        #[arg(long)]
+        clear_links: bool,
         /// Atomically attach a write-only sealed secret (reads secret value from stdin).
         #[arg(long)]
         attach_secret: bool,
@@ -1679,6 +1686,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             text,
             expect_rev,
             author,
+            links,
+            clear_links,
             attach_secret,
             secret_label,
             pin_key_id,
@@ -1716,10 +1725,22 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     url: secret_url,
                     notes: secret_notes.unwrap_or_default(),
                 };
+                if !links.is_empty() || clear_links {
+                    return Err(CliError::with_hint(
+                        "--link and --clear-links cannot be combined with --attach-secret.",
+                        "Change the links in a separate edit command.",
+                    ));
+                }
+                let text = text.as_deref().ok_or_else(|| {
+                    CliError::with_hint(
+                        "Missing --text with --attach-secret.",
+                        "Example: printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --text \"Updated\" --expect-rev rev_456 --attach-secret --secret-label \"DB password\" --pin-key-id <sha256-hex>",
+                    )
+                })?;
                 let (outcome, dep) = vault
                     .edit_outline_node_with_secret(
                         &id,
-                        &text,
+                        text,
                         &author,
                         Some(&expect_rev),
                         label,
@@ -1745,9 +1766,30 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }
                     (other, _) => handle_mutation_outcome(json, other),
                 }
-            } else {
+            } else if !links.is_empty() || clear_links {
+                let added = parse_links(&links)?;
+                let mut next_links = if clear_links {
+                    Vec::new()
+                } else {
+                    vault
+                        .outline_node(&id)
+                        .map(|n| n.links.clone())
+                        .unwrap_or_default()
+                };
+                next_links.extend(added);
                 let outcome = vault
-                    .edit_outline_node(&id, &text, &author, Some(&expect_rev))
+                    .set_outline_links(&id, text.as_deref(), next_links, &author, Some(&expect_rev))
+                    .map_err(|e| CliError::msg(e.to_string()))?;
+                handle_mutation_outcome(json, outcome)
+            } else {
+                let text = text.as_deref().ok_or_else(|| {
+                    CliError::with_hint(
+                        "Nothing to change: pass --text, --link or --clear-links.",
+                        "Example: rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --link \"Docs=https://example.com\" --expect-rev rev_456",
+                    )
+                })?;
+                let outcome = vault
+                    .edit_outline_node(&id, text, &author, Some(&expect_rev))
                     .map_err(|e| CliError::msg(e.to_string()))?;
                 handle_mutation_outcome(json, outcome)
             }

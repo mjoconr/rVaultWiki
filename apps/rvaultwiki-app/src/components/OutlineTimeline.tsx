@@ -268,6 +268,20 @@ export function OutlineTimeline(p: Props) {
                 </div>
               ) : r.op === "move" ? (
                 <div className="small muted">Moved / reordered node</div>
+              ) : r.new_links ? (
+                <div className="small">
+                  {entry.diff && r.prev_text !== r.new_text ? <WordDiffView diff={entry.diff} /> : null}
+                  <div className="timeline-links-change">
+                    Links:{" "}
+                    {(r.prev_links ?? []).length === 0
+                      ? "none"
+                      : (r.prev_links ?? []).map((l) => `${l.label}=${l.target}`).join(", ")}
+                    {" → "}
+                    {(r.new_links ?? []).length === 0
+                      ? "none"
+                      : (r.new_links ?? []).map((l) => `${l.label}=${l.target}`).join(", ")}
+                  </div>
+                </div>
               ) : r.new_text ? (
                 <div className="small">{r.new_text}</div>
               ) : r.prev_text ? (

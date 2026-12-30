@@ -34,6 +34,12 @@ pub struct OutlineSummary {
     pub node_count: usize,
     pub modified_at: i64,
     pub pending_sealed_secrets: usize,
+    /// Latest change made on this device by the local user (author "Owner").
+    pub latest_local_change_at: Option<i64>,
+    /// Latest change made by someone else: another device, an agent, or another author.
+    pub latest_other_change_at: Option<i64>,
+    /// Author of that latest change by someone else.
+    pub latest_other_author: Option<String>,
 }
 
 pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
@@ -54,12 +60,34 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
                 }
             }
             let pending = secrets.iter().filter(|s| s.outline_id == root.id).count();
+            let local_device = v.device_id();
+            let mut latest_local: Option<i64> = None;
+            let mut latest_other: Option<i64> = None;
+            let mut latest_other_author: Option<String> = None;
+            for n in v.outline_nodes() {
+                if n.outline_id != root.id {
+                    continue;
+                }
+                let other_device = !n.device_id.is_empty() && n.device_id != local_device;
+                let other_author = !n.modified_by.trim().is_empty() && n.modified_by.trim() != "Owner";
+                if other_device || other_author {
+                    if latest_other.is_none_or(|t| n.modified_at > t) {
+                        latest_other = Some(n.modified_at);
+                        latest_other_author = Some(n.modified_by.clone());
+                    }
+                } else if latest_local.is_none_or(|t| n.modified_at > t) {
+                    latest_local = Some(n.modified_at);
+                }
+            }
             OutlineSummary {
                 id: root.id.clone(),
                 title: root.text.clone(),
                 node_count: count,
                 modified_at: latest,
                 pending_sealed_secrets: pending,
+                latest_local_change_at: latest_local,
+                latest_other_change_at: latest_other,
+                latest_other_author: latest_other_author,
             }
         })
         .collect()

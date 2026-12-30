@@ -12,6 +12,15 @@ import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { confirmDialog } from "./PromptDialog";
+import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
+import { resolveSharedLink } from "../lib/outlineLinks";
+import {
+  dropToMove,
+  outdentMove,
+  zoneForPointer,
+  type DropHint,
+  type DropTreeIndex,
+} from "../lib/outlineDrop";
 
 interface Props {
   vaultId?: string;
@@ -26,7 +35,17 @@ interface Props {
   onToast?: (msg: string) => void;
   /** Called after this outline was deleted, so the tab can be closed. */
   onOutlineDeleted?: () => void;
+  /** Open a wiki page or outline that an item links to. */
+  onOpenLinked?: (target: LinkedTarget) => void;
 }
+
+export type LinkedTarget =
+  | { kind: "outline"; id: string; vaultId?: string; title?: string }
+  | { kind: "page"; id: string; vaultId?: string }
+  | { kind: "node"; id: string; outlineId: string; vaultId?: string };
+
+/** Node to highlight after opening another outline from a node link. */
+let pendingNodeHighlight: string | null = null;
 
 const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
 
@@ -40,6 +59,8 @@ const STATUS_MARKS: Record<OutlineStatus, string> = {
 };
 
 const LONG_PRESS_MS = 500;
+/** Hold synced outline refreshes while an edit is focused and typing is recent. */
+const HOLD_REFRESH_IDLE_MS = 5000;
 const LONG_PRESS_MOVE_PX = 10;
 
 function countDescendants(tn: OutlineTreeNode): number {
@@ -101,55 +122,98 @@ function hasMultiSentence(text: string): boolean {
   return !!matches && matches.length > 0;
 }
 
-/** Render node text with `[[secret:ssec_...|Label]]` folded into masked chips. */
+/** Render node text with links clickable and `[[secret:ssec_...|Label]]` folded into masked chips. */
 function NodeTextDisplay({
   text,
   onClickText,
   onClickSecret,
+  onOpenUrl,
+  onOpenWiki,
+  onOpenNode,
 }: {
   text: string;
   onClickText: () => void;
   onClickSecret: (secretId: string) => void;
+  onOpenUrl: (url: string) => void;
+  onOpenWiki: (target: string) => void;
+  onOpenNode: (nodeId: string) => void;
 }) {
-  const parts: ({ kind: "text"; value: string } | { kind: "secret"; id: string; label: string })[] = [];
-  const re = /\[\[secret:([^|\]]+)(?:\|([^\]]*))?\]\]/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    if (m.index > last) {
-      parts.push({ kind: "text", value: text.slice(last, m.index) });
-    }
-    parts.push({
-      kind: "secret",
-      id: m[1],
-      label: (m[2] ?? "Sealed secret").trim() || "Sealed secret",
-    });
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) {
-    parts.push({ kind: "text", value: text.slice(last) });
-  }
-
+  const parts = splitOutlineText(text);
+  const stop = (e: React.SyntheticEvent) => {
+    e.stopPropagation();
+  };
   return (
     <span className="outline-node-text" onClick={onClickText}>
-      {parts.map((part, idx) =>
-        part.kind === "secret" ? (
-          <button
-            key={idx}
-            type="button"
-            className="sealed-chip"
-            onClick={(e) => {
-              e.stopPropagation();
-              onClickSecret(part.id);
-            }}
-            title="Open sealed secret"
-          >
-            🔒 {part.label}
-          </button>
-        ) : (
-          <span key={idx}>{part.value}</span>
-        )
-      )}
+      {parts.map((part, idx) => {
+        switch (part.kind) {
+          case "secret":
+            return (
+              <button
+                key={idx}
+                type="button"
+                className="sealed-chip"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onClickSecret(part.id);
+                }}
+                title="Open sealed secret"
+              >
+                🔒 {part.label}
+              </button>
+            );
+          case "url":
+            return (
+              <a
+                key={idx}
+                href={part.value}
+                className="outline-inline-link"
+                title={part.value}
+                onPointerDown={stop}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenUrl(part.value);
+                }}
+              >
+                {part.value}
+              </a>
+            );
+          case "wiki":
+            return (
+              <button
+                key={idx}
+                type="button"
+                className="outline-inline-link outline-wiki-link"
+                title={`Open ${part.target}`}
+                onPointerDown={stop}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenWiki(part.target);
+                }}
+              >
+                {part.value}
+              </button>
+            );
+          case "node":
+            return (
+              <button
+                key={idx}
+                type="button"
+                className="outline-inline-link outline-node-link"
+                title="Go to this item"
+                onPointerDown={stop}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenNode(part.value);
+                }}
+              >
+                {part.value}
+              </button>
+            );
+          default:
+            return <span key={idx}>{part.value}</span>;
+        }
+      })}
     </span>
   );
 }
@@ -159,15 +223,18 @@ interface FlatIndex {
   parentOf: Map<string, string | null>;
   siblingsOf: Map<string, OutlineTreeNode[]>;
   allIds: string[];
+  childrenOf: Map<string, string[]>;
 }
 
 function indexTree(roots: OutlineTreeNode[]): FlatIndex {
   const byId = new Map<string, OutlineTreeNode>();
   const parentOf = new Map<string, string | null>();
   const siblingsOf = new Map<string, OutlineTreeNode[]>();
+  const childrenOf = new Map<string, string[]>();
   const allIds: string[] = [];
 
   const walk = (nodes: OutlineTreeNode[], parentId: string | null) => {
+    if (parentId) childrenOf.set(parentId, nodes.map((n) => n.node.id));
     for (const tn of nodes) {
       byId.set(tn.node.id, tn);
       parentOf.set(tn.node.id, parentId);
@@ -177,7 +244,7 @@ function indexTree(roots: OutlineTreeNode[]): FlatIndex {
     }
   };
   walk(roots, null);
-  return { byId, parentOf, siblingsOf, allIds };
+  return { byId, parentOf, siblingsOf, allIds, childrenOf };
 }
 
 export function OutlineView(p: Props) {
@@ -229,6 +296,91 @@ export function OutlineView(p: Props) {
   } | null>(null);
 
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const mainRef = useRef<HTMLDivElement | null>(null);
+  /** Scroll anchor: rows visible before a reload, top-most first. */
+  const anchorRef = useRef<{ id: string; offset: number }[] | null>(null);
+  /** Caret and selection in the row being edited, saved across reloads. */
+  const caretRef = useRef<{ start: number; end: number; focused: boolean } | null>(null);
+  /** Newly added items that still hold the placeholder text and are being edited. */
+  const draftNewIds = useRef<Set<string>>(new Set());
+  /** head_rev of the row when editing began, so a remote change during the edit is detected. */
+  const editBaseRev = useRef<string | null>(null);
+  const [highlightId, setHighlightId] = useState<string | null>(null);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropHint, setDropHint] = useState<DropHint | null>(null);
+  const dragRef = useRef<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    active: boolean;
+    armed: boolean;
+    touch: boolean;
+    hint: DropHint | null;
+  } | null>(null);
+
+  const captureAnchor = () => {
+    const sc = mainRef.current;
+    if (!sc) {
+      anchorRef.current = null;
+      return;
+    }
+    const top = sc.getBoundingClientRect().top;
+    const rows = Array.from(sc.querySelectorAll<HTMLElement>("[data-node-id]"));
+    const visible: { id: string; offset: number }[] = [];
+    for (const row of rows) {
+      const r = row.getBoundingClientRect();
+      if (r.bottom > top + 1) visible.push({ id: row.dataset.nodeId!, offset: r.top - top });
+      if (visible.length >= 12) break;
+    }
+    anchorRef.current = visible;
+    const ta = editInputRef.current;
+    caretRef.current = ta
+      ? {
+          start: ta.selectionStart ?? 0,
+          end: ta.selectionEnd ?? 0,
+          focused: document.activeElement === ta,
+        }
+      : null;
+  };
+
+  const restoreAnchor = () => {
+    const sc = mainRef.current;
+    const anchors = anchorRef.current;
+    anchorRef.current = null;
+    if (sc && anchors) {
+      for (const a of anchors) {
+        const row = sc.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(a.id)}"]`);
+        if (!row) continue;
+        const top = sc.getBoundingClientRect().top;
+        const delta = row.getBoundingClientRect().top - top - a.offset;
+        if (Math.abs(delta) > 0.5) sc.scrollTop += delta;
+        break;
+      }
+    }
+    const caret = caretRef.current;
+    caretRef.current = null;
+    const ta = editInputRef.current;
+    if (caret && ta && caret.focused) {
+      if (document.activeElement !== ta) ta.focus({ preventScroll: true });
+      try {
+        ta.setSelectionRange(caret.start, caret.end);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  /** Reload after a local change, keeping the scroll anchored to a visible row. */
+  const reloadKeepingPlace = async () => {
+    captureAnchor();
+    await load();
+  };
+
+  const refreshInPlace = async () => {
+    captureAnchor();
+    await load();
+  };
 
   const load = useCallback(async () => {
     setErr(null);
@@ -254,7 +406,73 @@ export function OutlineView(p: Props) {
     setToolbarMenu(null);
     setDetailsId(null);
     load();
-  }, [load, p.refreshTick]);
+  }, [load]);
+
+  // A sync or another device's edit asks for a refresh. Reload the data only:
+  // keep the zoom, the row being edited (with its draft, caret and selection),
+  // open menus, and the scroll position anchored to a visible row.
+  const refreshTickSeen = useRef(p.refreshTick);
+  const [heldUpdates, setHeldUpdates] = useState(0);
+  const heldUpdatesRef = useRef(0);
+  const editingIdRef = useRef<string | null>(null);
+  editingIdRef.current = editingId;
+  const lastTypedAt = useRef(0);
+  const holdTimer = useRef<number | null>(null);
+
+  const applyHeldUpdates = () => {
+    if (holdTimer.current !== null) {
+      window.clearTimeout(holdTimer.current);
+      holdTimer.current = null;
+    }
+    if (heldUpdatesRef.current === 0) return;
+    heldUpdatesRef.current = 0;
+    setHeldUpdates(0);
+    void refreshInPlace();
+  };
+
+  /** Apply held refreshes once typing has been idle for about 5 seconds. */
+  const scheduleHeldApply = () => {
+    if (holdTimer.current !== null) window.clearTimeout(holdTimer.current);
+    const wait = Math.max(50, HOLD_REFRESH_IDLE_MS - (Date.now() - lastTypedAt.current));
+    holdTimer.current = window.setTimeout(() => {
+      holdTimer.current = null;
+      if (heldUpdatesRef.current === 0) return;
+      if (Date.now() - lastTypedAt.current < HOLD_REFRESH_IDLE_MS) {
+        scheduleHeldApply();
+        return;
+      }
+      applyHeldUpdates();
+    }, wait);
+  };
+
+  const noteTyping = () => {
+    lastTypedAt.current = Date.now();
+    if (heldUpdatesRef.current > 0) scheduleHeldApply();
+  };
+
+  useEffect(() => {
+    if (refreshTickSeen.current === p.refreshTick) return;
+    refreshTickSeen.current = p.refreshTick;
+    const busy =
+      editingIdRef.current !== null || Date.now() - lastTypedAt.current < HOLD_REFRESH_IDLE_MS;
+    if (busy) {
+      heldUpdatesRef.current += 1;
+      setHeldUpdates(heldUpdatesRef.current);
+      scheduleHeldApply();
+      return;
+    }
+    void refreshInPlace();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.refreshTick]);
+
+  useEffect(() => {
+      // Editing ended: apply anything that was waiting, unless typing stopped only a moment ago.
+    if (!editingId && heldUpdatesRef.current > 0) {
+      if (Date.now() - lastTypedAt.current >= HOLD_REFRESH_IDLE_MS) applyHeldUpdates();
+      else scheduleHeldApply();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingId]);
 
   // Keep the phone editing bar just above the on-screen keyboard.
   useEffect(() => {
@@ -339,35 +557,60 @@ export function OutlineView(p: Props) {
     if (editingId) autosizeEdit(editInputRef.current);
   }, [editingId, editText]);
 
+  useLayoutEffect(() => {
+    restoreAnchor();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tree]);
+
   const startEdit = (node: OutlineNode) => {
+    lastTypedAt.current = Date.now();
     setItemMenu(null);
     setEditingId(node.id);
-    setEditText(node.text);
+    editBaseRev.current = node.head_rev;
+    setEditText(draftNewIds.current.has(node.id) ? "" : node.text);
     setTimeout(() => editInputRef.current?.focus(), 0);
   };
 
-  const commitEdit = async (node: OutlineNode, addSiblingAfter = false) => {
+  const discardDraft = async (id: string) => {
+    draftNewIds.current.delete(id);
+    try {
+      await backend.deleteOutlineNode(id, p.vaultId);
+    } catch {
+      // The placeholder item may already be gone.
+    }
+    await reloadKeepingPlace();
+    p.onOutlineChanged?.();
+  };
+
+  const commitEdit = async (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
     const trimmed = editText.trim();
+    const isDraft = draftNewIds.current.has(node.id);
     setEditingId(null);
+    if (isDraft && !trimmed) {
+      // A new item left empty is discarded instead of keeping placeholder text.
+      await discardDraft(node.id);
+      return false;
+    }
+    if (isDraft) draftNewIds.current.delete(node.id);
     if (!trimmed || trimmed === node.text) {
       if (addSiblingAfter) {
         await handleAddSibling(node);
       }
-      return;
+      return true;
     }
     try {
       const out = await backend.editOutlineNode({
         vaultId: p.vaultId,
         id: node.id,
         text: trimmed,
-        expectRev: node.head_rev,
+        expectRev: editBaseRev.current ?? node.head_rev,
       });
       if (out.outcome === "conflict") {
         p.onToast?.("Edit conflicted with a remote change — conflict recorded in Timeline");
       } else if (out.outcome === "saved" && out.warnings.length > 0) {
         p.onToast?.(out.warnings[0]);
       }
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
       if (addSiblingAfter) {
         await handleAddSibling(node);
@@ -375,8 +618,8 @@ export function OutlineView(p: Props) {
     } catch (e) {
       setErr(errorText(e));
     }
+    return true;
   };
-
   const handleAddChild = async (parentId: string, initialText = "New item") => {
     try {
       const out = await backend.addOutlineNode({
@@ -384,10 +627,11 @@ export function OutlineView(p: Props) {
         parentId,
         text: initialText,
       });
+      if (out.outcome === "saved") draftNewIds.current.add(out.node.id);
       if (collapsed[parentId]) {
         persistCollapsed({ ...collapsed, [parentId]: false });
       }
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
         startEdit(out.node);
@@ -411,7 +655,8 @@ export function OutlineView(p: Props) {
         afterId: node.id,
         text: "New item",
       });
-      await load();
+      if (out.outcome === "saved") draftNewIds.current.add(out.node.id);
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
         startEdit(out.node);
@@ -436,7 +681,7 @@ export function OutlineView(p: Props) {
       if (collapsed[prevSibling.id]) {
         persistCollapsed({ ...collapsed, [prevSibling.id]: false });
       }
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
     } catch (e) {
       setErr(errorText(e));
@@ -444,19 +689,18 @@ export function OutlineView(p: Props) {
   };
 
   const handleOutdent = async (node: OutlineNode) => {
-    const parentId = flat.parentOf.get(node.id);
-    if (!parentId) return;
-    const grandParentId = flat.parentOf.get(parentId);
-    if (!grandParentId) return;
+    const idx = dropIndex();
+    const req = idx ? outdentMove(idx, node.id) : null;
+    if (!req) return;
     try {
       await backend.moveOutlineNode({
         vaultId: p.vaultId,
         id: node.id,
-        newParentId: grandParentId,
-        afterId: parentId,
+        newParentId: req.newParentId,
+        afterId: req.afterId,
         expectRev: node.head_rev,
       });
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
     } catch (e) {
       setErr(errorText(e));
@@ -481,7 +725,7 @@ export function OutlineView(p: Props) {
         afterId,
         expectRev: node.head_rev,
       });
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
     } catch (e) {
       setErr(errorText(e));
@@ -496,7 +740,7 @@ export function OutlineView(p: Props) {
         status,
         expectRev: node.head_rev,
       });
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
     } catch (e) {
       setErr(errorText(e));
@@ -515,7 +759,7 @@ export function OutlineView(p: Props) {
       await backend.deleteOutlineNode(node.id, p.vaultId);
       if (zoomNodeId === node.id) setZoomNodeId(null);
       p.onToast?.("Deleted item (reversible from Timeline)");
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
     } catch (e) {
       setErr(errorText(e));
@@ -532,7 +776,7 @@ export function OutlineView(p: Props) {
       const warn = res.warnings.length > 0 ? ` (${res.warnings[0]})` : "";
       p.onToast?.(`Archived branch to page "${res.page.display_name}"${warn}`);
       if (zoomNodeId === node.id) setZoomNodeId(null);
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
       p.onOpenArchivedPage?.(res.page.id, p.vaultId);
     } catch (e) {
@@ -574,7 +818,7 @@ export function OutlineView(p: Props) {
         parentId: activeRoot.node.id,
         text,
       });
-      await load();
+      await reloadKeepingPlace();
       p.onOutlineChanged?.();
     } catch (err2) {
       setErr(errorText(err2));
@@ -632,6 +876,270 @@ export function OutlineView(p: Props) {
     setItemMenu({ id, x, y });
   };
 
+  const dropIndex = (): DropTreeIndex | null => {
+    if (!rootTreeNode) return null;
+    return {
+      parentOf: flat.parentOf,
+      childrenOf: flat.childrenOf,
+      rootId: rootTreeNode.node.id,
+    };
+  };
+
+  /** Children drawn under a row right now (none while it is collapsed or filtered out). */
+  const visibleDropChildren = (id: string): string[] => {
+    const tn = flat.byId.get(id);
+    if (!tn) return [];
+    if (collapsed[id] && query === "") return [];
+    return tn.children.filter((c) => !isHidden(c)).map((c) => c.node.id);
+  };
+
+  const flashNode = (id: string) => {
+    setHighlightId(id);
+    window.setTimeout(() => setHighlightId((cur) => (cur === id ? null : cur)), 2200);
+  };
+
+  const revealNode = (id: string) => {
+    // Expand every ancestor and clear filters so the target row is visible.
+    const next = { ...collapsed };
+    let cur = flat.parentOf.get(id);
+    while (cur) {
+      next[cur] = false;
+      cur = flat.parentOf.get(cur);
+    }
+    persistCollapsed(next);
+    if (zoomNodeId && !isInZoom(id)) setZoomNodeId(null);
+    setFilterText("");
+    window.setTimeout(() => {
+      const row = mainRef.current?.querySelector<HTMLElement>(`[data-node-id="${CSS.escape(id)}"]`);
+      row?.scrollIntoView({ block: "center", behavior: "smooth" });
+      flashNode(id);
+    }, 30);
+  };
+
+  const isInZoom = (id: string) => {
+    if (!zoomNodeId) return true;
+    let cur: string | null | undefined = id;
+    while (cur) {
+      if (cur === zoomNodeId) return true;
+      cur = flat.parentOf.get(cur);
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (!tree || !pendingNodeHighlight) return;
+    const id = pendingNodeHighlight;
+    if (flat.byId.has(id)) {
+      pendingNodeHighlight = null;
+      revealNode(id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tree]);
+
+  const jumpToNode = async (nodeId: string) => {
+    if (flat.byId.has(nodeId)) {
+      revealNode(nodeId);
+      return;
+    }
+    try {
+      const all = await backend.getOutlineTree(undefined, p.vaultId, false);
+      const find = (nodes: OutlineTreeNode[]): OutlineNode | null => {
+        for (const tn of nodes) {
+          if (tn.node.id === nodeId) return tn.node;
+          const hit = find(tn.children);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const hit = find(all.roots);
+      if (!hit) {
+        p.onToast?.("That item is not in this vault, or it was deleted.");
+        return;
+      }
+      if (hit.outline_id === hit.id) {
+        p.onOpenLinked?.({ kind: "outline", id: hit.id, vaultId: p.vaultId, title: hit.text });
+        return;
+      }
+      pendingNodeHighlight = hit.id;
+      p.onOpenLinked?.({ kind: "outline", id: hit.outline_id, vaultId: p.vaultId });
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  const openWikiTarget = async (name: string) => {
+    try {
+      const [outlines, mounts] = await Promise.all([
+        p.vaultId ? Promise.resolve([] as { id: string; title: string; node_count: number; modified_at: number; pending_sealed_secrets: number }[]) : backend.listOutlines(),
+        backend.listMountedVaults(),
+      ]);
+      const shared = resolveSharedLink(name, p.vaultId, outlines, mounts);
+      if (shared?.kind === "outline") {
+        p.onOpenLinked?.({ kind: "outline", id: shared.id, vaultId: shared.vaultId, title: shared.title });
+        return;
+      }
+      if (shared?.kind === "page") {
+        p.onOpenLinked?.({ kind: "page", id: shared.id, vaultId: shared.vaultId });
+        return;
+      }
+      // Inside a mounted vault, look up the page in that vault only.
+      if (p.vaultId) {
+        const id = await backend.openPageByName(name, true, p.vaultId);
+        if (id) p.onOpenLinked?.({ kind: "page", id, vaultId: p.vaultId });
+        return;
+      }
+      const id = await backend.openPageByName(name, true);
+      if (id) p.onOpenLinked?.({ kind: "page", id });
+    } catch (e) {
+      p.onToast?.(errorText(e));
+    }
+  };
+
+  const openStoredLink = (raw: string) => {
+    const c = classifyLinkTarget(raw);
+    if (c.kind === "url") void backend.openUrl(c.target).catch((e) => p.onToast?.(errorText(e)));
+    else if (c.kind === "node") void jumpToNode(c.target);
+    else void openWikiTarget(c.target);
+  };
+
+  const applyMove = async (id: string, req: { newParentId: string; beforeId: string | null; afterId: string | null }) => {
+    const node = flat.byId.get(id)?.node;
+    if (!node) return;
+    try {
+      const out = await backend.moveOutlineNode({
+        vaultId: p.vaultId,
+        id,
+        newParentId: req.newParentId,
+        beforeId: req.beforeId,
+        afterId: req.afterId,
+        expectRev: node.head_rev,
+      });
+      if (out.outcome === "conflict") {
+        p.onToast?.("Move conflicted with a remote change — conflict recorded in Timeline");
+      }
+      if (req.newParentId && collapsed[req.newParentId]) {
+        persistCollapsed({ ...collapsed, [req.newParentId]: false });
+      }
+      await reloadKeepingPlace();
+      p.onOutlineChanged?.();
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
+  const hintAt = (x: number, y: number, sourceId: string): DropHint | null => {
+    const el = document.elementFromPoint(x, y) as HTMLElement | null;
+    const row = el?.closest<HTMLElement>(".outline-row[data-node-id]");
+    const idx = dropIndex();
+    if (!idx) return null;
+    let hint: DropHint | null = null;
+    if (row) {
+      const r = row.getBoundingClientRect();
+      const targetId = row.dataset.nodeId!;
+      hint = { targetId, zone: zoneForPointer(r.top, r.height, y) };
+    } else if (el?.closest(".outline-tree") && activeRoot) {
+      // Empty space in the tree: place as the last child of the visible root.
+      hint = { targetId: activeRoot.node.id, zone: "child" };
+    }
+    if (!hint) return null;
+    return dropToMove(idx, sourceId, hint, visibleDropChildren) ? hint : null;
+  };
+
+  const autoScroll = (y: number) => {
+    const sc = mainRef.current;
+    if (!sc) return;
+    const r = sc.getBoundingClientRect();
+    if (y < r.top + 36) sc.scrollTop -= 12;
+    else if (y > r.bottom - 36) sc.scrollTop += 12;
+  };
+
+  const endDrag = (commit: boolean) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    setDragId(null);
+    setDropHint(null);
+    document.body.classList.remove("outline-dragging");
+    if (!d || !d.active || !commit || !d.hint) return;
+    const idx = dropIndex();
+    if (!idx) return;
+    const req = dropToMove(idx, d.id, d.hint, visibleDropChildren);
+    if (req) void applyMove(d.id, req);
+  };
+
+  useEffect(() => {
+    const move = (e: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+      const dist = Math.hypot(e.clientX - d.startX, e.clientY - d.startY);
+      if (!d.active) {
+        if (d.touch) {
+          if (!d.armed) return;
+          if (dist < 6) return;
+        } else if (dist < 5) {
+          return;
+        }
+        d.active = true;
+        suppressClickRef.current = true;
+        setDragId(d.id);
+        setItemMenu(null);
+        document.body.classList.add("outline-dragging");
+      }
+      if (e.cancelable) e.preventDefault();
+      autoScroll(e.clientY);
+      const hint = hintAt(e.clientX, e.clientY, d.id);
+      d.hint = hint;
+      setDropHint(hint);
+    };
+    const up = (e: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+      const wasActive = d.active;
+      const armedTouch = d.touch && d.armed && !d.active;
+      const id = d.id;
+      endDrag(true);
+      if (armedTouch) {
+        suppressClickRef.current = true;
+        openItemMenu(id, d.startX, d.startY);
+      }
+      if (wasActive) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+    };
+    const cancel = (e: PointerEvent) => {
+      const d = dragRef.current;
+      if (!d || e.pointerId !== d.pointerId) return;
+      endDrag(false);
+    };
+    window.addEventListener("pointermove", move, { passive: false });
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    return () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+    };
+  });
+
+  const beginPointer = (e: React.PointerEvent, id: string) => {
+    if (editingId) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("input, textarea, .sealed-chip, .outline-inline-link, .outline-link-chip, .outline-caret, .status-mark, .outline-row-actions")) return;
+    const touch = e.pointerType === "touch" || e.pointerType === "pen";
+    dragRef.current = {
+      id,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      active: false,
+      armed: !touch,
+      touch,
+      hint: null,
+    };
+  };
+
   const renderBranch = (tn: OutlineTreeNode, depth: number) => {
     const { node, children } = tn;
     if (isHidden(tn)) return null;
@@ -661,14 +1169,18 @@ export function OutlineView(p: Props) {
       section ? "outline-section" : "",
       menuOpen ? "menu-open" : "",
       !section && node.status === "done" ? "is-done" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
+    ];
+
+    if (dragId === node.id) rowClasses.push("is-dragging");
+    if (highlightId === node.id) rowClasses.push("is-jump-target");
+    if (dropHint && dropHint.targetId === node.id) rowClasses.push(`drop-${dropHint.zone}`);
+    const rowClassName = rowClasses.filter(Boolean).join(" ");
 
     return (
       <div key={node.id} className="outline-branch">
         <div
-          className={rowClasses}
+          className={rowClassName}
+          data-node-id={node.id}
           style={{ paddingLeft: `${indentPx}px` }}
           title={section ? undefined : metaTitle}
           onContextMenu={(e) => {
@@ -676,6 +1188,7 @@ export function OutlineView(p: Props) {
             openItemMenu(node.id, e.clientX, e.clientY);
           }}
           onPointerDown={(e) => {
+            beginPointer(e, node.id);
             if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
             if ((e.target as HTMLElement).closest("input, .sealed-chip")) return;
             cancelLongPress();
@@ -684,7 +1197,9 @@ export function OutlineView(p: Props) {
             const timer = window.setTimeout(() => {
               if (longPressRef.current) longPressRef.current.fired = true;
               suppressClickRef.current = true;
-              openItemMenu(node.id, x, y);
+              // Arm dragging: moving now drags the item, lifting without moving opens the menu.
+              const d = dragRef.current;
+              if (d && d.id === node.id) d.armed = true;
             }, LONG_PRESS_MS);
             longPressRef.current = { timer, x, y, fired: false };
           }}
@@ -695,7 +1210,17 @@ export function OutlineView(p: Props) {
               cancelLongPress();
             }
           }}
-          onPointerUp={cancelLongPress}
+          onPointerUp={() => {
+            const lp = longPressRef.current;
+            const d = dragRef.current;
+            if (lp?.fired && d && d.touch && !d.active) {
+              // Lifted after a long press without dragging: show the item menu.
+              suppressClickRef.current = true;
+              openItemMenu(node.id, lp.x, lp.y);
+              dragRef.current = null;
+            }
+            cancelLongPress();
+          }}
           onPointerCancel={cancelLongPress}
           onClickCapture={(e) => {
             if (suppressClickRef.current) {
@@ -705,6 +1230,23 @@ export function OutlineView(p: Props) {
             }
           }}
         >
+          <button
+            type="button"
+            className="outline-drag-handle"
+            title="Drag to move"
+            aria-label="Drag to move"
+            tabIndex={-1}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              beginPointer(e, node.id);
+              const d = dragRef.current;
+              if (d && d.id === node.id) d.armed = true;
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span aria-hidden="true">⠿</span>
+          </button>
+
           <button
             type="button"
             className={`outline-caret ${children.length === 0 ? "leaf" : ""}`}
@@ -736,9 +1278,14 @@ export function OutlineView(p: Props) {
                   rows={1}
                   className="outline-edit-input"
                   value={editText}
+                  placeholder={draftNewIds.current.has(node.id) ? "New item" : undefined}
                   onChange={(e) => {
+                    noteTyping();
                     setEditText(e.target.value);
                     autosizeEdit(e.currentTarget);
+                  }}
+                  onFocus={() => {
+                    lastTypedAt.current = Date.now();
                   }}
                   onBlur={() => commitEdit(node, false)}
                   onKeyDown={(e) => {
@@ -749,11 +1296,31 @@ export function OutlineView(p: Props) {
                     } else if (e.key === "Escape") {
                       e.preventDefault();
                       setEditingId(null);
+                      if (draftNewIds.current.has(node.id) && !editText.trim()) {
+                        void discardDraft(node.id);
+                      }
                     } else if (e.key === "Tab") {
                       e.preventDefault();
-                      commitEdit(node, false).then(() =>
-                        e.shiftKey ? handleOutdent(node) : handleIndent(node)
-                      );
+                      e.stopPropagation();
+                      const outdent = e.shiftKey;
+                      const caret = e.currentTarget.selectionStart ?? editText.length;
+                      void commitEdit(node, false).then(async (kept) => {
+                        if (kept === false) return;
+                        if (outdent) await handleOutdent(node);
+                        else await handleIndent(node);
+                        // Stay in the same field so repeated Tab / Shift+Tab keeps working.
+                        setEditingId(node.id);
+                        window.setTimeout(() => {
+                          const ta = editInputRef.current;
+                          if (!ta) return;
+                          ta.focus({ preventScroll: true });
+                          try {
+                            ta.setSelectionRange(caret, caret);
+                          } catch {
+                            // ignore
+                          }
+                        }, 0);
+                      });
                     }
                   }}
                 />
@@ -779,24 +1346,35 @@ export function OutlineView(p: Props) {
                 onClickSecret={(secretId) =>
                   setDrawer({ kind: "secrets", nodeId: node.id, secretId })
                 }
+                onOpenUrl={(url) => void backend.openUrl(url).catch((e) => p.onToast?.(errorText(e)))}
+                onOpenWiki={(target) => void openWikiTarget(target)}
+                onOpenNode={(id) => void jumpToNode(id)}
               />
             )}
             {!section && !isEditing && node.status === "blocked" && (
               <span className="status-word status-word-blocked">Blocked</span>
             )}
-            {!section && !isEditing &&
-              node.links.map((lnk, i) => (
-                <button
-                  key={i}
-                  type="button"
-                  className="outline-link-mark"
-                  onClick={() => backend.openUrl(lnk.url)}
-                  title={lnk.label || lnk.url}
-                  aria-label={`Open link ${lnk.label || lnk.url}`}
-                >
-                  ↗
-                </button>
-              ))}
+            {!isEditing &&
+              node.links.map((lnk, i) => {
+                const target = storedLinkTarget(lnk);
+                const kind = classifyLinkTarget(target).kind;
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    className={`outline-link-chip outline-link-chip-${kind}`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openStoredLink(target);
+                    }}
+                    title={target}
+                    aria-label={`Open link ${lnk.label || target}`}
+                  >
+                    {kind === "url" ? "↗" : kind === "node" ? "↳" : "▤"} {lnk.label || target}
+                  </button>
+                );
+              })}
           </div>
 
           {section && (
@@ -811,20 +1389,22 @@ export function OutlineView(p: Props) {
                 <button
                   type="button"
                   className="icon-btn tiny"
-                  onClick={() => handleMoveVertical(node, -1)}
-                  title="Move up"
+                  onClick={() => handleOutdent(node)}
+                  title="Outdent (Shift+Tab)"
+                  aria-label="Outdent"
                   tabIndex={-1}
                 >
-                  ↑
+                  ⇤
                 </button>
                 <button
                   type="button"
                   className="icon-btn tiny"
-                  onClick={() => handleMoveVertical(node, 1)}
-                  title="Move down"
+                  onClick={() => handleIndent(node)}
+                  title="Indent (Tab)"
+                  aria-label="Indent"
                   tabIndex={-1}
                 >
-                  ↓
+                  ⇥
                 </button>
                 <button
                   type="button"
@@ -943,7 +1523,9 @@ export function OutlineView(p: Props) {
 
   return (
     <div className="outline-shell">
-      <div className={`outline-main safe-area safe-area-content${p.phone && editingNode ? " editing-active" : ""}`}>
+      <div
+        ref={mainRef}
+        className={`outline-main safe-area safe-area-content${p.phone && editingNode ? " editing-active" : ""}`}>
         <div className="outline-toolbar">
           <div className="outline-title-group">
             {p.mountName && <span className="shared-badge">Shared · {p.mountName}</span>}
@@ -1026,6 +1608,12 @@ export function OutlineView(p: Props) {
         )}
 
         {err && <div className="error small">{err}</div>}
+
+        {heldUpdates > 0 && (
+          <button type="button" className="outline-updates-pill" onMouseDown={(e) => e.preventDefault()} onPointerDown={(e) => e.preventDefault()} onClick={applyHeldUpdates}>
+            {heldUpdates} update{heldUpdates === 1 ? "" : "s"} waiting
+          </button>
+        )}
 
         <div className="outline-tree">
           {activeRoot ? (
@@ -1114,16 +1702,20 @@ export function OutlineView(p: Props) {
               <>
                 <dt>Links</dt>
                 <dd className="outline-details-links">
-                  {detailsNode.links.map((lnk, i) => (
-                    <button
-                      key={i}
-                      type="button"
-                      className="link-btn small"
-                      onClick={() => backend.openUrl(lnk.url)}
-                    >
-                      ↗ {lnk.label || lnk.url}
-                    </button>
-                  ))}
+                  {detailsNode.links.map((lnk, i) => {
+                    const target = storedLinkTarget(lnk);
+                    return (
+                      <button
+                        key={i}
+                        type="button"
+                        className="link-btn small"
+                        onClick={() => openStoredLink(target)}
+                        title={target}
+                      >
+                        ↗ {lnk.label || target}
+                      </button>
+                    );
+                  })}
                 </dd>
               </>
             )}
@@ -1162,8 +1754,6 @@ export function OutlineView(p: Props) {
         >
           <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleOutdent(editingNode)} aria-label="Outdent">⇤</button>
           <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleIndent(editingNode)} aria-label="Indent">⇥</button>
-          <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleMoveVertical(editingNode, -1)} aria-label="Move up">↑</button>
-          <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleMoveVertical(editingNode, 1)} aria-label="Move down">↓</button>
           <button
             type="button"
             onPointerDown={keepFocus}

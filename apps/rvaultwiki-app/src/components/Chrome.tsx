@@ -244,7 +244,7 @@ export function Toolbar(p: ToolbarProps) {
 }
 
 export function TabBar(p: {
-  tabs: { id: string; title: string; dirty: boolean; shared?: boolean; mountName?: string; kind?: "page" | "outline" }[];
+  tabs: { id: string; title: string; dirty: boolean; shared?: boolean; mountName?: string; kind?: "page" | "outline"; changed?: boolean }[];
   active: string | null;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
@@ -270,6 +270,7 @@ export function TabBar(p: {
             {t.dirty ? "• " : ""}
             {t.kind === "outline" ? "≡ " : ""}
             {t.title}
+            {t.changed && <span className="outline-changed-dot" title="Changed since you last looked" aria-label="Changed since you last looked" />}
           </span>
           {t.shared && <span className="tab-shared-pill">Shared</span>}
           <button
@@ -341,6 +342,8 @@ export function Sidebar(p: {
   mode: "pages" | "backlinks";
   vaultId?: string;
   pages: PageRef[];
+  /** Outline keys (`outline:<vault|primary>:<id>`) changed by someone else since last opened. */
+  changedOutlines?: Set<string>;
   outlines?: OutlineSummary[];
   mountedVaults?: MountedVaultView[];
   backlinks: PageRef[];
@@ -559,7 +562,7 @@ export function Sidebar(p: {
                             () => p.onOpenOutline?.(o.id, undefined),
                           )}
                         >
-                          <span>≡ {o.title}</span>
+                          <span>≡ {o.title}{p.changedOutlines?.has(key) && <span className="outline-changed-dot" title="Changed since you last looked" aria-label="Changed since you last looked" />}</span>
                           {o.pending_sealed_secrets > 0 && (
                             <span className="sidebar-secret-count">🔒 {o.pending_sealed_secrets}</span>
                           )}
@@ -637,7 +640,7 @@ export function Sidebar(p: {
                             () => p.onOpenOutline?.(o.id, mv.shared_vault_id),
                           )}
                         >
-                          <span>≡ {o.title}</span>
+                          <span>≡ {o.title}{p.changedOutlines?.has(key) && <span className="outline-changed-dot" title="Changed since you last looked" aria-label="Changed since you last looked" />}</span>
                           {o.pending_sealed_secrets > 0 && (
                             <span className="sidebar-secret-count">🔒 {o.pending_sealed_secrets}</span>
                           )}
