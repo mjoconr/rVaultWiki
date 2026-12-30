@@ -4053,6 +4053,7 @@ version = "1.0.19"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "image",
  "keyring",
  "libc",
  "objc2",
