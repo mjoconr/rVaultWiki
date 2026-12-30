@@ -1049,3 +1049,228 @@ fn edit_links_on_existing_node() {
     let (code, _) = run_json(&vault, &key, &["edit", &id, "--expect-rev", &rev3]);
     assert_ne!(code, 0);
 }
+
+fn noisy_bmp(path: &std::path::Path, w: u32, h: u32) {
+    // Uncompressed 24-bit BMP with photo-like noise, so it is large before shrinking.
+    let row = (w * 3).div_ceil(4) * 4;
+    let size = 54 + row * h;
+    let mut b = Vec::with_capacity(size as usize);
+    b.extend_from_slice(b"BM");
+    b.extend_from_slice(&size.to_le_bytes());
+    b.extend_from_slice(&[0; 4]);
+    b.extend_from_slice(&54u32.to_le_bytes());
+    b.extend_from_slice(&40u32.to_le_bytes());
+    b.extend_from_slice(&(w as i32).to_le_bytes());
+    b.extend_from_slice(&(h as i32).to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(&[0; 24]);
+    let mut seed = 12345u32;
+    for y in 0..h {
+        let start = b.len();
+        for x in 0..w {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = (seed >> 24) as u8 / 3;
+            b.push(((x * 255 / w) as u8).wrapping_add(n));
+            b.push(((y * 255 / h) as u8).wrapping_add(n));
+            b.push((128u8).wrapping_add(n));
+        }
+        b.resize(start + row as usize, 0);
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn page_commands_create_edit_attach_and_delete() {
+    let dir = tempdir().unwrap();
+    let vault = dir.path().join("pages.vault");
+    let key = dir.path().join("pages.key");
+    let (code, init) = run_json(&vault, &key, &["init", "--name", "Pages"]);
+    assert_eq!(code, 0, "{init}");
+
+    // create
+    let (code, created) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "create",
+            "--title",
+            "Parts - Box 1",
+            "--body",
+            "# Box 1\n",
+            "--author",
+            "Agent A",
+        ],
+    );
+    assert_eq!(code, 0, "{created}");
+    let id = created["data"]["id"].as_str().unwrap().to_string();
+    let rev = created["data"]["rev"].as_str().unwrap().to_string();
+
+    // list shows it
+    let (code, list) = run_json(&vault, &key, &["page", "list"]);
+    assert_eq!(code, 0, "{list}");
+    assert!(list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["id"] == id.as_str() && p["title"] == "Parts - Box 1"));
+
+    // edit by title, then a stale revision is refused with exit code 2
+    let (code, edited) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "edit",
+            "Parts - Box 1",
+            "--append=- B1-07 M3 screws",
+            "--expect-rev",
+            &rev,
+        ],
+    );
+    assert_eq!(code, 0, "{edited}");
+    let rev2 = edited["data"]["rev"].as_str().unwrap().to_string();
+    assert_ne!(rev, rev2);
+    let (code, stale) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "edit",
+            &id,
+            "--body",
+            "overwrite",
+            "--expect-rev",
+            &rev,
+        ],
+    );
+    assert_eq!(code, 2, "{stale}");
+    assert_eq!(stale["data"]["outcome"], "conflict");
+
+    // read by id
+    let (code, read) = run_json(&vault, &key, &["page", "read", &id]);
+    assert_eq!(code, 0, "{read}");
+    assert!(read["data"]["body"]
+        .as_str()
+        .unwrap()
+        .contains("B1-07 M3 screws"));
+    assert_eq!(read["data"]["rev"], rev2.as_str());
+
+    // attach a big picture: it is shrunk and inserted
+    let photo = dir.path().join("box1.bmp");
+    noisy_bmp(&photo, 3200, 2400);
+    let before = std::fs::metadata(&photo).unwrap().len();
+    let (code, att) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "attach",
+            "Parts - Box 1",
+            "--file",
+            photo.to_str().unwrap(),
+            "--insert",
+            "--alt",
+            "Box 1",
+            "--expect-rev",
+            &rev2,
+        ],
+    );
+    assert_eq!(code, 0, "{att}");
+    assert_eq!(att["data"]["shrunk"], true);
+    let stored = att["data"]["attachment"]["size"].as_u64().unwrap();
+    assert!(stored < before, "stored {stored} before {before}");
+    assert!(stored <= 2 * 1024 * 1024, "stored {stored}");
+    let att_id = att["data"]["attachment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(att["data"]["attachment"]["mime_type"]
+        .as_str()
+        .unwrap()
+        .starts_with("image/"));
+    let rev3 = att["data"]["page"]["rev"].as_str().unwrap().to_string();
+
+    let (code, read) = run_json(&vault, &key, &["page", "read", &id]);
+    assert_eq!(code, 0, "{read}");
+    let body = read["data"]["body"].as_str().unwrap();
+    assert!(
+        body.contains(&format!("![Box 1](attachment:{att_id})")),
+        "{body}"
+    );
+    assert_eq!(read["data"]["attachments"].as_array().unwrap().len(), 1);
+
+    // --insert without --expect-rev is refused
+    let (code, missing) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "attach",
+            &id,
+            "--file",
+            photo.to_str().unwrap(),
+            "--insert",
+        ],
+    );
+    assert_ne!(code, 0, "{missing}");
+
+    // a video over 20 MB is refused with a hint to link it
+    let video = dir.path().join("tour.mov");
+    std::fs::write(&video, vec![0u8; 20 * 1024 * 1024 + 1]).unwrap();
+    let (code, refused) = run_json(
+        &vault,
+        &key,
+        &["page", "attach", &id, "--file", video.to_str().unwrap()],
+    );
+    assert_ne!(code, 0, "{refused}");
+    let err = refused["error"].as_str().unwrap();
+    assert!(
+        err.contains("Videos over 20 MB") && err.contains("link"),
+        "{err}"
+    );
+    let (_, read) = run_json(&vault, &key, &["page", "read", &id]);
+    assert_eq!(read["data"]["attachments"].as_array().unwrap().len(), 1);
+
+    // a small video is stored
+    let small = dir.path().join("short.mp4");
+    std::fs::write(&small, vec![0u8; 1024]).unwrap();
+    let (code, ok) = run_json(
+        &vault,
+        &key,
+        &["page", "attach", &id, "--file", small.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{ok}");
+
+    // delete
+    let (code, deleted) = run_json(
+        &vault,
+        &key,
+        &["page", "delete", &id, "--expect-rev", &rev3],
+    );
+    assert_eq!(code, 0, "{deleted}");
+    let (code, gone) = run_json(&vault, &key, &["page", "read", &id]);
+    assert_ne!(code, 0, "{gone}");
+}
+
+#[test]
+fn page_help_includes_examples() {
+    for args in [
+        vec!["page", "--help"],
+        vec!["page", "list", "--help"],
+        vec!["page", "read", "--help"],
+        vec!["page", "create", "--help"],
+        vec!["page", "edit", "--help"],
+        vec!["page", "attach", "--help"],
+        vec!["page", "delete", "--help"],
+    ] {
+        let out = cli().args(&args).output().unwrap();
+        assert!(out.status.success(), "help failed for {args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("Examples:"),
+            "missing Examples in {args:?}: {text}"
+        );
+    }
+}
