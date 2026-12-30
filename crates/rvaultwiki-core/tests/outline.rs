@@ -741,28 +741,60 @@ fn outdent_places_item_right_after_its_old_parent() {
     let dir = tempdir().unwrap();
     let mut v = make_vault(dir.path(), "Outdent");
     let root = saved_node(
-        v.add_outline_node(None, "Outline", OutlineStatus::Info, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            None,
+            "Outline",
+            OutlineStatus::Info,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let mut sections = Vec::new();
     for name in ["Today", "Todo", "Issues", "Commands"] {
         sections.push(saved_node(
-            v.add_outline_node(Some(&root.id), name, OutlineStatus::Info, "Owner", vec![], None, None)
-                .unwrap(),
+            v.add_outline_node(
+                Some(&root.id),
+                name,
+                OutlineStatus::Info,
+                "Owner",
+                vec![],
+                None,
+                None,
+            )
+            .unwrap(),
         ));
     }
     let todo = sections[1].clone();
     let mut items = Vec::new();
     for name in ["A", "B", "Parent", "D"] {
         items.push(saved_node(
-            v.add_outline_node(Some(&todo.id), name, OutlineStatus::Open, "Owner", vec![], None, None)
-                .unwrap(),
+            v.add_outline_node(
+                Some(&todo.id),
+                name,
+                OutlineStatus::Open,
+                "Owner",
+                vec![],
+                None,
+                None,
+            )
+            .unwrap(),
         ));
     }
     let parent = items[2].clone();
     let nested = saved_node(
-        v.add_outline_node(Some(&parent.id), "Nested", OutlineStatus::Open, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&parent.id),
+            "Nested",
+            OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     // Outdent: new parent is the grandparent, placed right after the old parent.
     let moved = saved_node(
@@ -777,8 +809,14 @@ fn outdent_places_item_right_after_its_old_parent() {
         .unwrap(),
     );
     assert_eq!(moved.parent_id.as_deref(), Some(todo.id.as_str()));
-    assert_eq!(child_texts(&v, &todo.id), vec!["A", "B", "Parent", "Nested", "D"]);
-    assert_eq!(child_texts(&v, &root.id), vec!["Today", "Todo", "Issues", "Commands"]);
+    assert_eq!(
+        child_texts(&v, &todo.id),
+        vec!["A", "B", "Parent", "Nested", "D"]
+    );
+    assert_eq!(
+        child_texts(&v, &root.id),
+        vec!["Today", "Todo", "Issues", "Commands"]
+    );
 }
 
 #[test]
@@ -786,40 +824,102 @@ fn drop_before_after_and_child_land_where_indicated() {
     let dir = tempdir().unwrap();
     let mut v = make_vault(dir.path(), "Drop");
     let root = saved_node(
-        v.add_outline_node(None, "Outline", OutlineStatus::Info, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            None,
+            "Outline",
+            OutlineStatus::Info,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let todo = saved_node(
-        v.add_outline_node(Some(&root.id), "Todo", OutlineStatus::Info, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&root.id),
+            "Todo",
+            OutlineStatus::Info,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let commands = saved_node(
-        v.add_outline_node(Some(&root.id), "Commands", OutlineStatus::Info, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&root.id),
+            "Commands",
+            OutlineStatus::Info,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let a = saved_node(
-        v.add_outline_node(Some(&todo.id), "A", OutlineStatus::Open, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&todo.id),
+            "A",
+            OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let b = saved_node(
-        v.add_outline_node(Some(&todo.id), "B", OutlineStatus::Open, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&todo.id),
+            "B",
+            OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let c = saved_node(
-        v.add_outline_node(Some(&commands.id), "C", OutlineStatus::Open, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&commands.id),
+            "C",
+            OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     // Drop C before A (across sections).
     let c = saved_node(
-        v.move_outline_node(&c.id, &todo.id, Some(&a.id), None, "Owner", Some(&c.head_rev))
-            .unwrap(),
+        v.move_outline_node(
+            &c.id,
+            &todo.id,
+            Some(&a.id),
+            None,
+            "Owner",
+            Some(&c.head_rev),
+        )
+        .unwrap(),
     );
     assert_eq!(c.parent_id.as_deref(), Some(todo.id.as_str()));
     assert_eq!(child_texts(&v, &todo.id), vec!["C", "A", "B"]);
     // Drop C after B.
     let c = saved_node(
-        v.move_outline_node(&c.id, &todo.id, None, Some(&b.id), "Owner", Some(&c.head_rev))
-            .unwrap(),
+        v.move_outline_node(
+            &c.id,
+            &todo.id,
+            None,
+            Some(&b.id),
+            "Owner",
+            Some(&c.head_rev),
+        )
+        .unwrap(),
     );
     assert_eq!(child_texts(&v, &todo.id), vec!["A", "B", "C"]);
     // Drop C as a child of A.
@@ -841,20 +941,42 @@ fn set_links_records_revision_and_checks_expect_rev() {
     let dir = tempdir().unwrap();
     let mut v = make_vault(dir.path(), "Links");
     let root = saved_node(
-        v.add_outline_node(None, "Outline", OutlineStatus::Info, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            None,
+            "Outline",
+            OutlineStatus::Info,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let item = saved_node(
-        v.add_outline_node(Some(&root.id), "Item", OutlineStatus::Open, "Owner", vec![], None, None)
-            .unwrap(),
+        v.add_outline_node(
+            Some(&root.id),
+            "Item",
+            OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap(),
     );
     let links = vec![OutlineLink {
         label: "Docs".into(),
         target: "https://example.com".into(),
     }];
     let saved = saved_node(
-        v.set_outline_links(&item.id, None, links.clone(), "Agent A", Some(&item.head_rev))
-            .unwrap(),
+        v.set_outline_links(
+            &item.id,
+            None,
+            links.clone(),
+            "Agent A",
+            Some(&item.head_rev),
+        )
+        .unwrap(),
     );
     assert_eq!(saved.links, links);
     assert_eq!(saved.text, "Item");

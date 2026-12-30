@@ -88,7 +88,8 @@ impl Vault {
         if label.is_empty() {
             return Ok(());
         }
-        let current: Option<String> = self.get_local_encrypted("member_label", "__member_label__")?;
+        let current: Option<String> =
+            self.get_local_encrypted("member_label", "__member_label__")?;
         if current.as_deref() == Some(label) {
             return Ok(());
         }

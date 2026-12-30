@@ -2108,8 +2108,22 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     }
 }
 
+fn main() -> ExitCode {
+    // The Windows main thread has a 1 MiB stack; parsing the CLI in debug builds
+    // needs more, so run on a thread with a larger stack.
+    let worker = std::thread::Builder::new()
+        .name("rvaultwiki-cli".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(cli_main)
+        .expect("start CLI thread");
+    match worker.join() {
+        Ok(code) => code,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn cli_main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
     match run(cli).await {

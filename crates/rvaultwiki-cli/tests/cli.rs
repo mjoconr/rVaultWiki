@@ -971,7 +971,11 @@ fn edit_links_on_existing_node() {
     let key = dir.path().join("links.key");
     let (code, _) = run_json(&vault, &key, &["init", "--name", "Links"]);
     assert_eq!(code, 0);
-    let (code, root) = run_json(&vault, &key, &["add", "--text", "Outline", "--status", "info"]);
+    let (code, root) = run_json(
+        &vault,
+        &key,
+        &["add", "--text", "Outline", "--status", "info"],
+    );
     assert_eq!(code, 0, "{root}");
     let root_id = root["data"]["node"]["id"].as_str().unwrap().to_string();
     let (code, item) = run_json(
@@ -981,7 +985,10 @@ fn edit_links_on_existing_node() {
     );
     assert_eq!(code, 0, "{item}");
     let id = item["data"]["node"]["id"].as_str().unwrap().to_string();
-    let rev = item["data"]["node"]["head_rev"].as_str().unwrap().to_string();
+    let rev = item["data"]["node"]["head_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let (code, out) = run_json(
         &vault,
@@ -1003,7 +1010,10 @@ fn edit_links_on_existing_node() {
     assert_eq!(links.len(), 2);
     assert_eq!(links[0]["target"], "https://example.com");
     assert_eq!(out["data"]["node"]["text"], "Read the docs");
-    let rev2 = out["data"]["node"]["head_rev"].as_str().unwrap().to_string();
+    let rev2 = out["data"]["node"]["head_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Stale rev is a conflict (exit code 2).
     let (code, conflict) = run_json(
@@ -1032,7 +1042,10 @@ fn edit_links_on_existing_node() {
     assert_eq!(links[0]["label"], "Runbook");
 
     // Neither text nor links: error.
-    let rev3 = cleared["data"]["node"]["head_rev"].as_str().unwrap().to_string();
+    let rev3 = cleared["data"]["node"]["head_rev"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (code, _) = run_json(&vault, &key, &["edit", &id, "--expect-rev", &rev3]);
     assert_ne!(code, 0);
 }

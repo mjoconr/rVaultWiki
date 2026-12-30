@@ -194,13 +194,8 @@ pub async fn edit_outline_node(
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
         let who = author.unwrap_or_else(|| v.outline_author());
-        v.edit_outline_node(
-            &id,
-            &text,
-            &who,
-            expect_rev.as_deref(),
-        )
-        .map_err(friendly)
+        v.edit_outline_node(&id, &text, &who, expect_rev.as_deref())
+            .map_err(friendly)
     })
     .await
 }
@@ -216,13 +211,8 @@ pub async fn set_outline_status(
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
         let who = author.unwrap_or_else(|| v.outline_author());
-        v.set_outline_status(
-            &id,
-            status,
-            &who,
-            expect_rev.as_deref(),
-        )
-        .map_err(friendly)
+        v.set_outline_status(&id, status, &who, expect_rev.as_deref())
+            .map_err(friendly)
     })
     .await
 }
@@ -263,8 +253,7 @@ pub async fn delete_outline_node(
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
         let who = author.unwrap_or_else(|| v.outline_author());
-        v.delete_outline_node(&id, &who)
-            .map_err(friendly)
+        v.delete_outline_node(&id, &who).map_err(friendly)
     })
     .await
 }
@@ -303,12 +292,8 @@ pub async fn archive_outline_branch(
 ) -> CmdResult<OutlineArchiveResult> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
         let who = author.unwrap_or_else(|| v.outline_author());
-        v.archive_outline_branch(
-            &node_id,
-            page_name.as_deref(),
-            &who,
-        )
-        .map_err(friendly)
+        v.archive_outline_branch(&node_id, page_name.as_deref(), &who)
+            .map_err(friendly)
     })
     .await
 }
@@ -929,17 +914,39 @@ mod changed_author_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut v = Vault::create(dir.path().join("demo.vault"), "Demo", "pw-12345678").unwrap();
         v.enable_outlines().unwrap();
-        v.add_outline_node(None, "Demo outline", OutlineStatus::Open, "Owner", vec![], None, None).unwrap();
+        v.add_outline_node(
+            None,
+            "Demo outline",
+            OutlineStatus::Open,
+            "Owner",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         let mine = summaries_for_vault(&v);
         assert_eq!(mine[0].latest_other_change_at, None);
 
-        v.add_outline_node(Some(&mine[0].id), "Agent note", OutlineStatus::Open, "Agent A", vec![], None, None).unwrap();
-        assert_eq!(summaries_for_vault(&v)[0].latest_other_author.as_deref(), Some("Agent A"));
+        v.add_outline_node(
+            Some(&mine[0].id),
+            "Agent note",
+            OutlineStatus::Open,
+            "Agent A",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            summaries_for_vault(&v)[0].latest_other_author.as_deref(),
+            Some("Agent A")
+        );
 
         v.set_membership(&rvaultwiki_core::membership::Membership {
             role: Some(rvaultwiki_core::membership::SyncRole::Member),
             ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
         v.set_member_label("Alex").unwrap();
         assert_eq!(v.outline_author(), "Alex");
         assert!(!is_other_author("alex", &v.outline_author()));
