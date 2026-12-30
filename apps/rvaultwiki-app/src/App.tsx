@@ -2453,6 +2453,11 @@ export default function App() {
                 else void openPage(pageId, { newTab: true });
               }}
               onToast={toast}
+              onOutlineDeleted={() => {
+                const key = activeExtraTab.key;
+                setExtraTabs((prev) => prev.filter((t) => t.key !== key));
+                setActiveExtraKey((cur) => (cur === key ? null : cur));
+              }}
             />
           ) : draft ? (
             <>

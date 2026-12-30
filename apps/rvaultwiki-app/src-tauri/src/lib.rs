@@ -2793,7 +2793,6 @@ fn enchant_dictionaries() -> Vec<String> {
     out
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// iPhone: WKWebView puts a form accessory bar (previous / next / done) above the
 /// keyboard for text fields. In landscape that bar, together with the keyboard,
 /// leaves almost no room for the editor. Replace `inputAccessoryView` on the
@@ -2834,6 +2833,7 @@ fn hide_form_accessory() {
     }
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
     // Single instance (desktop): must be the first plugin registered. Starting
