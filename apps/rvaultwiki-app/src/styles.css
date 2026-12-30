@@ -1429,7 +1429,7 @@ html.phone-layout .ctx-menu {
 html.phone-layout .outline-tree { font-size: 16px; }
 html.phone-layout .outline-row { min-height: 44px; padding-top: 4px; padding-bottom: 4px; }
 html.phone-layout .status-mark { width: 28px; height: 32px; font-size: 16px; }
-html.phone-layout .outline-caret { width: 20px; height: 32px; }
+html.phone-layout .outline-caret { width: 28px; height: 32px; }
 html.phone-layout .outline-section-count { padding-right: 0; }
 html.phone-layout .outline-toolbar { flex-wrap: wrap; }
 html.phone-layout .outline-toolbar-actions { flex: 1 1 100%; }
@@ -1449,7 +1449,6 @@ html.phone-layout .outline-main.editing-active { padding-bottom: 72px; }
   .status-mark.status-decided { color: #b39dfb; }
 }
 
-.outline-caret.leaf { width: 0; }
 .outline-link-mark { display: inline; }
 .outline-caret { font-size: 14px; }
 html.phone-layout .outline-toolbar-actions > button { white-space: nowrap; }
@@ -1778,4 +1777,35 @@ html.phone-layout .outline-row-main .outline-link-chip {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+/* Every row reserves the same caret column so sibling bullets and text align. */
+.outline-row > .outline-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  min-width: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+html.phone-layout .outline-row > .outline-caret {
+  flex: 0 0 28px;
+  width: 28px;
+  min-width: 28px;
+  height: 32px;
+  min-height: 28px;
+}
+.outline-row > .status-mark {
+  flex: 0 0 20px;
+}
+html.phone-layout .outline-row > .status-mark {
+  flex: 0 0 28px;
+}
+.outline-row > .outline-drag-handle {
+  flex: 0 0 20px;
+  width: 20px;
+  text-align: center;
 }
