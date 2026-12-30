@@ -1507,13 +1507,57 @@ fn mime_for(name: &str) -> &'static str {
     rvaultwiki_import::mime_for_name(name)
 }
 
+/// Finds an attachment in the primary vault or, failing that, in any open
+/// mounted shared vault. Pages of mounted vaults are shown inside the primary
+/// vault, so their attachments must be read from the vault that holds them.
+fn find_attachment<'a>(
+    primary: &'a Vault,
+    mounted: impl IntoIterator<Item = &'a Vault>,
+    id: Uuid,
+) -> Option<&'a rvaultwiki_core::Attachment> {
+    if let Some(a) = primary.attachment(id) {
+        return Some(a);
+    }
+    mounted.into_iter().find_map(|v| v.attachment(id))
+}
+
+/// Copies an attachment out of the primary vault or an open mounted vault,
+/// with whether the vault that holds it is a member copy.
+async fn attachment_anywhere(
+    state: &AppState,
+    id: Uuid,
+) -> CmdResult<(rvaultwiki_core::Attachment, bool)> {
+    state.touch();
+    // Look in the primary vault first, then in each open mounted vault. The
+    // primary lock is released before the mounted vaults are locked.
+    {
+        let guard = state.vault.lock().await;
+        let primary = guard
+            .as_ref()
+            .ok_or_else(|| "Vault is locked".to_string())?;
+        if let Some(a) = find_attachment(primary, std::iter::empty(), id) {
+            return Ok((a.clone(), primary.is_member_vault()));
+        }
+    }
+    let map = state.mounted_vaults.lock().await;
+    let mounted = map.values().filter_map(|st| st.vault.as_ref());
+    for v in mounted {
+        if let Some(a) = v.attachment(id) {
+            return Ok((a.clone(), v.is_member_vault()));
+        }
+    }
+    Err("Attachment not found".to_string())
+}
+
 #[tauri::command]
 async fn attachment_data_url(state: State<'_, AppState>, id: String) -> CmdResult<String> {
     let id = parse_id(&id)?;
-    with_vault!(state, v => {
-        let a = v.attachment(id).ok_or("Attachment not found")?;
-        Ok(format!("data:{};base64,{}", a.mime_type, base64::engine::general_purpose::STANDARD.encode(&a.data)))
-    })
+    let (a, _) = attachment_anywhere(&state, id).await?;
+    Ok(format!(
+        "data:{};base64,{}",
+        a.mime_type,
+        base64::engine::general_purpose::STANDARD.encode(&a.data)
+    ))
 }
 
 #[tauri::command]
@@ -1561,10 +1605,11 @@ async fn export_attachment(
 ) -> CmdResult<()> {
     let id = parse_id(&id)?;
     let dest = PathBuf::from(dest_path);
-    let data = with_vault!(state, v => {
-        shared::ensure_not_member(v)?;
-        v.attachment(id).map(|a| a.data.clone()).ok_or_else(|| "Attachment not found".to_string())
-    })?;
+    let (found, member_copy) = attachment_anywhere(&state, id).await?;
+    if member_copy {
+        return Err(shared::MEMBER_EXPORT_BLOCKED.into());
+    }
+    let data = found.data;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3302,5 +3347,91 @@ mod tests {
         ] {
             assert!(normalize_external_url(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A JPEG the way the CLI stores one: encoded by the `image` crate.
+    fn cli_style_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([
+                (x * 7 % 256) as u8,
+                (y * 5 % 256) as u8,
+                ((x + y) * 3 % 256) as u8,
+            ])
+        });
+        let mut out = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        image::DynamicImage::ImageRgb8(img)
+            .write_with_encoder(enc)
+            .unwrap();
+        out
+    }
+
+    fn data_url(a: &rvaultwiki_core::Attachment) -> String {
+        format!(
+            "data:{};base64,{}",
+            a.mime_type,
+            base64::engine::general_purpose::STANDARD.encode(&a.data)
+        )
+    }
+
+    #[test]
+    fn attachments_on_mounted_vault_pages_are_found_and_decode_like_primary_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let kdf = rvaultwiki_core::crypto::KdfParams::insecure_for_tests();
+        let mut primary = Vault::create_with_kdf(
+            dir.path().join("primary.vault"),
+            "Primary",
+            "pw-primary",
+            kdf.clone(),
+        )
+        .unwrap();
+        let mut mounted = Vault::create_with_kdf(
+            dir.path().join("mounted.vault"),
+            "Mounted",
+            "pw-mounted",
+            kdf,
+        )
+        .unwrap();
+
+        let jpeg = cli_style_jpeg(64, 48);
+
+        // Same bytes stored the way the app stores an attachment, in the primary vault.
+        let pp = primary.create_page("Primary page", "").unwrap();
+        let app_att = primary
+            .add_attachment(pp.id, "photo.jpg", "image/jpeg", jpeg.clone())
+            .unwrap();
+
+        // Stored the way `rvaultwiki-cli page attach` stores it, in a mounted shared vault.
+        let mp = mounted.create_page("Parts - Box 1", "").unwrap();
+        let cli_att = mounted
+            .add_attachment(mp.id, "photo.jpg", "image/jpeg", jpeg.clone())
+            .unwrap();
+
+        // Primary lookup alone (the old preview behaviour) misses the mounted one.
+        assert!(primary.attachment(cli_att.id).is_none());
+
+        let found_cli =
+            find_attachment(&primary, [&mounted], cli_att.id).expect("mounted attachment found");
+        let found_app =
+            find_attachment(&primary, [&mounted], app_att.id).expect("primary attachment found");
+        assert_eq!(found_cli.data, jpeg);
+
+        let cli_url = data_url(found_cli);
+        let app_url = data_url(found_app);
+        assert!(
+            cli_url.starts_with("data:image/jpeg;base64,"),
+            "{cli_url:.40}"
+        );
+        assert_eq!(cli_url, app_url);
+
+        // The preview only shows URLs that start with data:image/. Decode it back.
+        let b64 = cli_url.strip_prefix("data:image/jpeg;base64,").unwrap();
+        let bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).unwrap();
+        let decoded =
+            image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (64, 48));
+
+        assert!(find_attachment(&primary, [&mounted], Uuid::new_v4()).is_none());
     }
 }

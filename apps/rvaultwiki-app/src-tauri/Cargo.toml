@@ -76,4 +76,5 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 webkit2gtk = { version = "3.1", features = ["v2_40"] }
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 tempfile.workspace = true
