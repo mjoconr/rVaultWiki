@@ -319,7 +319,7 @@ rvaultwiki-cli --vault team.vault --key-file team.key page create --title "Parts
 Replace the body (`--body` or `--body-file`) or add text at the end (`--append`). `--expect-rev` is required. If the page changed since that revision, nothing is written and the command exits with code `2`; re-read the page and retry with the new `rev`.
 
 ```bash
-rvaultwiki-cli --vault team.vault --key-file team.key page edit "Parts - Box 1" --append "- B1-07 M3 screws" --expect-rev 0123abcd --json
+rvaultwiki-cli --vault team.vault --key-file team.key page edit "Parts - Box 1" --append="- B1-07 M3 screws" --expect-rev 0123abcd --json
 ```
 
 ### page attach

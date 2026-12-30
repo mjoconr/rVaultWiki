@@ -69,7 +69,7 @@ pub enum PageCommand {
 
     /// Edit a wiki page's Markdown body with optimistic concurrency (--expect-rev).
     #[command(
-        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key page edit \"Parts - Box 1\" --body-file box1.md --expect-rev 0123abcd\n  rvaultwiki-cli --vault team.vault --key-file team.key page edit \"Parts - Box 1\" --append \"- B1-07 M3 screws\" --expect-rev 0123abcd --json\n  rvaultwiki-cli --vault team.vault --key-file team.key page edit 3f2a... --body \"New text\" --expect-rev 0123abcd"
+        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key page edit \"Parts - Box 1\" --body-file box1.md --expect-rev 0123abcd\n  rvaultwiki-cli --vault team.vault --key-file team.key page edit \"Parts - Box 1\" --append=\"- B1-07 M3 screws\" --expect-rev 0123abcd --json\n  rvaultwiki-cli --vault team.vault --key-file team.key page edit 3f2a... --body \"New text\" --expect-rev 0123abcd"
     )]
     Edit {
         /// Page ID (UUID) or page title.
@@ -156,7 +156,7 @@ fn detail(vault: &Vault, p: &Page) -> PageDetail {
         rev: p.content_rev(),
         created_at: p.created_at,
         updated_at: p.modified_at,
-        updated: format_utc(p.modified_at),
+        updated: iso_utc(p.modified_at),
         aliases: p.aliases.clone(),
         body: p.body_md.clone(),
         attachments: vault.attachments_for(p.id),
@@ -226,6 +226,23 @@ fn core_err(e: rvaultwiki_core::Error) -> CliError {
     CliError::msg(e.to_string())
 }
 
+/// UTC time as ISO 8601 with a `Z` suffix, e.g. `2026-12-30T22:59:23Z`.
+fn iso_utc(ms: i64) -> String {
+    format!("{}Z", format_utc(ms).replacen(' ', "T", 1))
+}
+
+/// Adds `text` after the existing body as its own Markdown block, with a blank
+/// line before it, so it is not pulled into a trailing list item or paragraph.
+/// The result always ends with a newline.
+fn append_block(body: &str, text: &str) -> String {
+    let trimmed = body.trim_end_matches(['\n', '\r']);
+    if trimmed.trim().is_empty() {
+        format!("{text}\n")
+    } else {
+        format!("{trimmed}\n\n{text}\n")
+    }
+}
+
 fn append_line(body: &str, text: &str) -> String {
     if body.is_empty() {
         format!("{text}\n")
@@ -254,7 +271,7 @@ pub fn run(vault: &mut Vault, cmd: PageCommand, json: bool) -> Result<(), CliErr
                     id: p.id,
                     title: p.display_name.clone(),
                     updated_at: p.modified_at,
-                    updated: format_utc(p.modified_at),
+                    updated: iso_utc(p.modified_at),
                     rev: p.content_rev(),
                 })
                 .collect();
@@ -382,7 +399,7 @@ pub fn run(vault: &mut Vault, cmd: PageCommand, json: bool) -> Result<(), CliErr
             let mut warnings = Vec::new();
             let mut page_after = current.clone();
             if insert {
-                let body = append_line(&current.body_md, &reference);
+                let body = append_block(&current.body_md, &reference);
                 match vault
                     .save_page_edit(edit_with_body(&current, body), expect_rev.as_deref())
                     .map_err(core_err)?

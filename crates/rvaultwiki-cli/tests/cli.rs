@@ -1274,3 +1274,85 @@ fn page_help_includes_examples() {
         );
     }
 }
+
+#[test]
+fn page_insert_keeps_blank_line_and_timestamps_are_utc() {
+    let dir = tempdir().unwrap();
+    let vault = dir.path().join("insert.vault");
+    let key = dir.path().join("insert.key");
+    let (code, init) = run_json(&vault, &key, &["init", "--name", "Insert"]);
+    assert_eq!(code, 0, "{init}");
+
+    let (code, created) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "create",
+            "--title",
+            "Parts - Box 2",
+            "--body",
+            "# Box 2\n\n- B2-01 bolts\n- B2-02 nuts",
+        ],
+    );
+    assert_eq!(code, 0, "{created}");
+    let id = created["data"]["id"].as_str().unwrap().to_string();
+    let rev = created["data"]["rev"].as_str().unwrap().to_string();
+
+    let photo = dir.path().join("box2.bmp");
+    noisy_bmp(&photo, 320, 240);
+    let (code, att) = run_json(
+        &vault,
+        &key,
+        &[
+            "page",
+            "attach",
+            &id,
+            "--file",
+            photo.to_str().unwrap(),
+            "--insert",
+            "--alt",
+            "Box 2",
+            "--expect-rev",
+            &rev,
+        ],
+    );
+    assert_eq!(code, 0, "{att}");
+    let att_id = att["data"]["attachment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, read) = run_json(&vault, &key, &["page", "read", &id]);
+    assert_eq!(code, 0, "{read}");
+    let body = read["data"]["body"].as_str().unwrap();
+    let expected =
+        format!("# Box 2\n\n- B2-01 bolts\n- B2-02 nuts\n\n![Box 2](attachment:{att_id})\n");
+    assert_eq!(body, expected);
+
+    // timestamps are ISO 8601 UTC with a Z suffix, in JSON and plain output
+    let iso = |s: &str| {
+        s.len() == 20 && s.ends_with('Z') && s.as_bytes()[10] == b'T' && s.as_bytes()[4] == b'-'
+    };
+    let updated = read["data"]["updated"].as_str().unwrap();
+    assert!(iso(updated), "read updated {updated}");
+    let (_, list) = run_json(&vault, &key, &["page", "list"]);
+    let listed = list["data"][0]["updated"].as_str().unwrap();
+    assert!(iso(listed), "list updated {listed}");
+    for args in [vec!["page", "list"], vec!["page", "read", id.as_str()]] {
+        let out = cli()
+            .arg("--vault")
+            .arg(&vault)
+            .arg("--key-file")
+            .arg(&key)
+            .args(&args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(updated), "plain {args:?}: {text}");
+    }
+
+    let out = cli().args(["page", "edit", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--append=\"- B1-07 M3 screws\""), "{help}");
+}
