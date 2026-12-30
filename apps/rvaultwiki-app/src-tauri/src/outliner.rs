@@ -41,6 +41,8 @@ pub struct OutlineSummary {
     pub latest_other_change_at: Option<i64>,
     /// Author of that latest change by someone else.
     pub latest_other_author: Option<String>,
+    /// Author name this device writes as in this vault.
+    pub local_author: Option<String>,
 }
 
 /// Only the author matters: the local user editing on another device is still the local user.
@@ -95,6 +97,7 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
                 latest_local_change_at: latest_local,
                 latest_other_change_at: latest_other,
                 latest_other_author,
+                local_author: Some(local_author.clone()),
             }
         })
         .collect()
