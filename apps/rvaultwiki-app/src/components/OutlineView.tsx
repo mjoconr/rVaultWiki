@@ -11,6 +11,7 @@ import { OutlineTimeline } from "./OutlineTimeline";
 import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { confirmDialog } from "./PromptDialog";
 
 interface Props {
   vaultId?: string;
@@ -23,6 +24,8 @@ interface Props {
   onRootTitleChange?: (title: string) => void;
   onOpenArchivedPage?: (pageId: string, vaultId?: string) => void;
   onToast?: (msg: string) => void;
+  /** Called after this outline was deleted, so the tab can be closed. */
+  onOutlineDeleted?: () => void;
 }
 
 const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
@@ -537,6 +540,29 @@ export function OutlineView(p: Props) {
     }
   };
 
+  // Soft-delete the outline root (same as the CLI's delete), so it can be restored.
+  const handleDeleteOutline = async () => {
+    const root = rootTreeNode?.node;
+    if (!root) return;
+    setToolbarMenu(null);
+    const ok = await confirmDialog({
+      title: "Delete outline",
+      message:
+        "Delete the outline “" + root.text + "” and everything in it? It is removed from the sidebar and can be restored from the command line.",
+      okLabel: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await backend.deleteOutlineNode(root.id, p.vaultId);
+      p.onOutlineChanged?.();
+      p.onToast?.("Deleted outline (can be restored)");
+      p.onOutlineDeleted?.();
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
   const handleQuickAddRootChild = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = newItemText.trim();
@@ -892,6 +918,16 @@ export function OutlineView(p: Props) {
             label: "Prune history…",
             onClick: () =>
               setPruneModal({ keepPerNode: 20, beforeDays: 90, preview: null, busy: false }),
+          },
+        ]
+      : []),
+    ...(rootTreeNode
+      ? [
+          {
+            label: "Delete outline…",
+            separator: true,
+            danger: true,
+            onClick: () => void handleDeleteOutline(),
           },
         ]
       : []),

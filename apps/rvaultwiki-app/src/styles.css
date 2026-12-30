@@ -1375,6 +1375,25 @@ html.phone-layout .ctx-menu {
 @media (hover: none) {
   .outline-row-actions { display: none; }
 }
+/* The app is light in both system appearances, so the hover actions keep a light
+   surface and dark icons (the buttons are transparent, so a dark fill hid them). */
+.outline-row-actions {
+  background: #ffffff;
+  box-shadow: 0 0 0 1px var(--border), 0 1px 4px rgba(20, 30, 50, 0.12);
+}
+.outline-row-actions button.icon-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+.outline-row-actions button.icon-btn:hover:not(:disabled),
+.outline-row-actions button.icon-btn:focus-visible {
+  background: #f0f2f5;
+  border-color: transparent;
+  color: var(--text);
+}
+.ctx-item.danger { color: var(--danger); }
+.ctx-item.danger.active:not(:disabled), .ctx-item.danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
 .outline-row { -webkit-touch-callout: none; }
 .outline-row input { -webkit-touch-callout: default; }
 
@@ -1428,7 +1447,6 @@ html.phone-layout .outline-main.editing-active { padding-bottom: 72px; }
 
 @media (prefers-color-scheme: dark) {
   .status-mark.status-decided { color: #b39dfb; }
-  .outline-row-actions { background: #1d2228; }
 }
 
 .outline-caret.leaf { width: 0; }

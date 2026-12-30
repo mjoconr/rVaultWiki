@@ -8,6 +8,8 @@ export interface MenuItem {
   separator?: boolean;
   /** Keyboard shortcut shown at the right (e.g. `⌘L`). */
   hint?: string;
+  /** Style the item as destructive (red). */
+  danger?: boolean;
 }
 
 interface Props {
@@ -114,7 +116,7 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
           {it.separator && <div className="ctx-sep" role="separator" />}
           <button
             role="menuitem"
-            className={`ctx-item ${active === i ? "active" : ""}`}
+            className={`ctx-item ${active === i ? "active" : ""} ${it.danger ? "danger" : ""}`}
             disabled={it.disabled}
             onMouseEnter={() => setActive(i)}
             onClick={() => run(it)}
