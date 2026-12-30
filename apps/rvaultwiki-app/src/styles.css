@@ -1809,3 +1809,27 @@ html.phone-layout .outline-row > .status-mark {
   width: 20px;
   text-align: center;
 }
+
+/* Changed dots on outline rows share one fixed column at the right edge.
+   Every row reserves the column, and the section counts and hover actions sit to its left. */
+.outline-row {
+  padding-right: 24px;
+}
+.outline-row > .outline-row-changed-slot {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 3px;
+  width: 17px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.outline-row-changed-slot > .outline-item-changed-dot {
+  flex: 0 0 7px;
+  margin-left: 0;
+}
+.outline-row > .outline-row-actions {
+  right: 22px;
+}

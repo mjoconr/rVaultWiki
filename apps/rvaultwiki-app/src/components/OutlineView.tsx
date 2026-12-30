@@ -1549,7 +1549,6 @@ export function OutlineView(p: Props) {
                 aria-expanded={!isCollapsed}
               >
                 <span className="outline-node-text">{node.text}</span>
-                {dotRows.has(node.id) && changedDot}
               </button>
             ) : (
               <NodeTextDisplay
@@ -1563,7 +1562,6 @@ export function OutlineView(p: Props) {
                 onOpenNode={(id) => void jumpToNode(id)}
               />
             )}
-            {!section && !isEditing && dotRows.has(node.id) && changedDot}
             {!section && !isEditing && node.status === "blocked" && (
               <span className="status-word status-word-blocked">Blocked</span>
             )}
@@ -1595,6 +1593,10 @@ export function OutlineView(p: Props) {
               {sectionCount}
             </span>
           )}
+
+          <span className="outline-row-changed-slot">
+            {(section || !isEditing) && dotRows.has(node.id) && changedDot}
+          </span>
 
           <div className="outline-row-actions">
             {!p.phone && !section && (
