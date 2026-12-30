@@ -1,14 +1,18 @@
-# User manual
+# User manual overview
 
-This manual walks through rVaultWiki from creating a vault to sharing outline pages with agents.
+Pick a task:
 
-| Chapter | Covers |
+| I want to… | Go to |
 |---|---|
-| [Vaults](vaults.md) | Creating and unlocking vaults, the master password, the Emergency Sheet, locking |
-| [Pages, wiki links, attachments and secrets](pages.md) | Markdown pages, `[[Wiki Links]]`, attachments, inline `[[secret:...]]` references, secret detection |
-| [Syncing between devices](sync.md) | Self-hosted rVaultSync, invite codes, QR pairing, live updates |
-| [Shared vaults and mounted shared vaults](shared-vaults.md) | Member invites, mounting shared vaults in your primary vault, one-way cross-vault links |
-| [Outline pages, timeline and diffs](outlines.md) | Editing outlines on desktop and iPhone, status pills, concision warnings, timeline, archiving, pruning |
-| [The sealed secret drop-box](sealed-secrets.md) | Setting up your drop-box key, collecting passwords agents deposit |
+| Make a vault | [Create a new vault](create-vault.md) |
+| Turn on sync | [Turn on sync (optional)](turn-on-sync.md) |
+| Use a vault on another device | [Add this vault to another device](add-device.md) |
+| Share a vault | [Share a vault with someone](share-vault.md) |
+| Remove a member | [Stop sharing / remove a member](stop-sharing.md) |
+| Write notes | [Pages](pages.md) |
+| Link pages | [Links](links.md) |
+| Keep lists | [Outlines](outlines.md) |
+| Store passwords | [Secrets](secrets.md) |
+| Get passwords from agents | [Sealed secrets](sealed-secrets.md) |
 
-For agents and scripts, see [Installing the CLI](cli-install.md), [Sharing a to-do outline with an agent](agent-workflow.md) and the [CLI and agent guide](cli.md). For how the encryption works, see [Security and privacy](security.md).
+For agents and scripts, see [Installing the CLI](cli-install.md), [Sharing a to-do outline with an agent](agent-workflow.md) and the [CLI and agent guide](cli.md).

@@ -1,8 +1,18 @@
 # Syncing between devices
 
+Sync is optional. Start with these:
+
+- [Turn on sync (optional)](turn-on-sync.md)
+- [Add this vault to another device](add-device.md)
+
+Server setup is in the [rVaultSync manual](https://mjoconr.github.io/rVaultSync/).
+
+<details>
+<summary>More detail</summary>
+
 rVaultWiki can sync vaults through **[rVaultSync](https://github.com/mjoconr/rVaultSync)** (`rvault-sync-server`), a small self-hosted, zero-knowledge sync server. It only ever stores encrypted records, record IDs and timestamps. Sync is optional; without it, each vault stays on one device.
 
-Installing the server, HTTPS setup, per-vault tokens and admin tools are described in the [rVaultSync README](https://github.com/mjoconr/rVaultSync#readme).
+Installing the server, HTTPS setup, per-vault tokens and admin tools are described in the [rVaultSync manual](https://mjoconr.github.io/rVaultSync/).
 
 ## Connecting computers
 
@@ -30,3 +40,5 @@ With rVaultSync v0.2.0 or newer, the app keeps one event connection open while a
 ## Conflicts
 
 When two computers edit the same page, the newest edit wins and the other version is kept as `<Page Name> (Conflict YYYY-MM-DD HH:MM:SS)`. Nothing is silently lost. Outline pages handle conflicts differently: see [conflicts in outlines](outlines.md#conflicts).
+
+</details>

@@ -1,5 +1,13 @@
 # Shared vaults and mounted shared vaults
 
+A **shared vault** is a vault that more than one person, or an agent, can open.
+
+- [Share a vault with someone](share-vault.md)
+- [Stop sharing / remove a member](stop-sharing.md)
+
+<details>
+<summary>More detail</summary>
+
 A **shared vault** is a normal encrypted vault that more than one person, or an agent, can open. It is synced through your [rVaultSync](https://github.com/mjoconr/rVaultSync) server, and each member gets their own member token.
 
 Create a separate vault for what you want to share, for example "Team Wiki", and keep your personal notes in your **primary vault**. You can then [mount](#mounted-shared-vaults) the shared vault inside your primary vault, so both are available in tabs at the same time. Members of the shared vault never get access to your primary vault.
@@ -32,7 +40,7 @@ Everyone who joins uses the same master password for the shared vault. The invit
 
 Shared vaults need a self-hosted **[rVaultSync](https://github.com/mjoconr/rVaultSync)** server that every member can reach. Install it yourself or ask your server administrator; see the [rVaultSync manual](https://mjoconr.github.io/rVaultSync/). Use an HTTPS address such as `https://sync.example.com`. Plain HTTP is accepted only for localhost, local network and Tailscale addresses.
 
-1. On the lock screen press **＋ New Vault** and [create a vault](vaults.md#creating-a-vault) named, for example, "Team Wiki". Choose a master password different from your primary vault's password. If a vault is already open, choose **＋ New Vault…** from the vault switcher instead.
+1. On the lock screen press **＋ New Vault** and [create a vault](create-vault.md) named, for example, "Team Wiki". Choose a master password different from your primary vault's password. If a vault is already open, choose **＋ New Vault…** from the vault switcher instead.
 2. Connect the new vault to your sync server in **Settings → Sync**, using one of these methods:
    - **Server invite code.** Ask the server administrator for an `rvault-invite:v1:` code (`rvault-sync-server invite create --app rVaultWiki`). Paste it under **Use an Invite Code** and type the vault's master password, as described in [invite codes](sync.md#invite-codes).
    - **Server URL and token.** Copy the **Vault ID (needed to add this vault on another device)** shown under **Server settings**. On the server, create an owner token for that vault:
@@ -161,3 +169,5 @@ Only an explicit revocation or wipe signal deletes a member copy. Being offline,
 Mounted vaults and CLI copies follow the same rules as directly opened vaults: a confirmed member copy is deleted when the server reports `token_revoked` or `vault_wiped`, while an owner copy or a copy whose role is unknown is kept (sync stops and the error is shown).
 
 Revoking a member stops that member's sync token. It does not change the vault's master password or data key, so treat revocation as removing access through the server, and change any secrets the member could read if that matters. A revoked member who kept an earlier copy could still read that copy.
+
+</details>
