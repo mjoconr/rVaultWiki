@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
 import { orderIds, outlineOrderKey, readOrder, rememberOrder } from "./lib/navOrder";
@@ -28,6 +29,9 @@ import type {
 import { allowAutoPrompt, LockScreen, NewVaultDialog, type LockScreenUpdate } from "./components/LockScreen";
 import { openExistingVault, useKnownVaults, VaultManager, VaultSwitcher } from "./components/Vaults";
 import { Modal } from "./components/Modal";
+import { VideoLinkDialog } from "./components/VideoLinkDialog";
+import { fileKind, formatSize, videoLinkMarkdown, videoTooLarge } from "./lib/attachmentLimits";
+import { preparePicture } from "./lib/shrinkImage";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
 import { OutlineView } from "./components/OutlineView";
 import { PageView } from "./components/PageView";
@@ -44,7 +48,7 @@ import { SecretAuthPrompt } from "./secretAuth";
 import { confirmDialog, isPromptDialogOpen, PromptDialogHost, promptText } from "./components/PromptDialog";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
 import { resolveOutlineLinks, resolveSharedLink } from "./lib/outlineLinks";
-import { markOutlineSeen, outlineChangedSinceSeen, seenPointFor } from "./lib/outlineSeen";
+import { markOutlineSeen, outlineChangedSinceSeen, readOutlineSeen, seenPointFor } from "./lib/outlineSeen";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
 interface Draft {
@@ -196,7 +200,23 @@ function scanFrom(b: PageBundle): Scan {
   return { id: b.page.id, body: b.page.body_md, links: b.links, candidates: b.candidates };
 }
 
-function fileToBase64(f: File): Promise<string> {
+/** A file to attach: from the web view (paste / drop) or a path (picker / desktop drop). */
+interface IncomingFile {
+  name: string;
+  mime: string;
+  size: number;
+  blob?: Blob;
+  path?: string;
+}
+
+function base64ToBlob(b64: string, mime: string): Blob {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+function fileToBase64(f: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
     r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
@@ -216,6 +236,10 @@ export default function App() {
   const [primaryOutlines, setPrimaryOutlines] = useState<OutlineSummary[]>([]);
   /** Bumped when a last-seen point is written, so the changed dots recompute. */
   const [outlineSeenTick, setOutlineSeenTick] = useState(0);
+  // Last-looked point from before the open outline's current visit, for item dots.
+  // Kept in sessionStorage as well, so a development remount (which resets state
+  // after the outline was already marked seen) does not lose it.
+  const [outlineVisitBaseline, setOutlineVisitBaseline] = useState<{ key: string; at: number | null } | null>(null);
   const [mountedVaults, setMountedVaults] = useState<MountedVaultView[]>([]);
   const [extraTabs, setExtraTabs] = useState<OpenTab[]>([]);
   // Updated as soon as a refresh returns, before React renders the new state.
@@ -1156,9 +1180,12 @@ export default function App() {
         } else if (!quiet && r.rejected === 0) {
           toast(`Synced ${mv.display_name}: pulled ${r.pulled}, pushed ${r.pushed}.`);
         }
+        // Every successful sync of a mounted vault redraws the outline, even
+        // when nothing new arrived, so a stale screen catches up. The outline
+        // holds the reload while the user is typing, like other sync refreshes.
+        void refreshMountsAndOutlines();
+        setOutlineRefreshTick((n) => n + 1);
         if (r.applied > 0 || r.conflicts > 0 || mv.sync_error) {
-          void refreshMountsAndOutlines();
-          setOutlineRefreshTick((n) => n + 1);
           const d = draftRef.current;
           if (d && d.vaultId === vaultId && !isDirty(d)) {
             await loadPage(d.id, vaultId).catch(() => {});
@@ -1216,8 +1243,10 @@ export default function App() {
           }
           if (r.conflict_copies > 0) toast(`Sync kept both versions of ${r.conflict_copies} edited item(s) — look for “(Conflict …)” pages.`);
           else if (!quiet && r.rejected === 0) toast(`Synced: pulled ${r.pulled}, pushed ${r.pushed}.`);
+          // A manual or scheduled sync redraws the open outline even at 0 pulled / 0 pushed.
+          void refreshMountsAndOutlines();
+          setOutlineRefreshTick((n) => n + 1);
           if (r.applied > 0) {
-            void refreshMountsAndOutlines();
             await refreshPages();
             const d = draftRef.current;
             if (d && !d.vaultId && !isDirty(d)) await loadPage(d.id).catch(() => {});
@@ -1913,35 +1942,122 @@ export default function App() {
     [quickSecret, drawer, openSecret, reloadBundle, toast],
   );
 
-  const attachFiles = useCallback(
-    async (files: File[]) => {
-      if (!draft) return;
+  /** Videos over 20 MB waiting for the "add as link" dialog (shown one at a time). */
+  const [bigVideos, setBigVideos] = useState<{ pageId: string; filename: string; size: number }[]>([]);
+
+  /**
+   * Adds files to the open page (pasted, dropped or picked):
+   * pictures are shrunk first, videos over 20 MB are offered as a link instead.
+   */
+  const addFiles = useCallback(
+    async (files: IncomingFile[]) => {
+      const page = draftRef.current;
+      if (!page) return;
+      const notes: string[] = [];
+      const tooBig: { pageId: string; filename: string; size: number }[] = [];
       for (const f of files) {
         try {
-          const name = f.name && f.name !== "image.png" ? f.name : `pasted-${new Date().toISOString().replace(/[:.]/g, "-")}.${(f.type.split("/")[1] || "bin").replace("jpeg", "jpg")}`;
-          const a = await backend.addAttachmentBytes(draft.id, name, await fileToBase64(f));
-          insert(a.mime_type.startsWith("image/") ? `![${a.filename}](attachment:${a.id})` : `[${a.filename}](attachment:${a.id})`);
+          let name = f.name;
+          let mime = f.mime;
+          let size = f.size;
+          let blob: Blob | null = f.blob ?? null;
+          if (f.path !== undefined) {
+            const src = await backend.readAttachmentSource(f.path);
+            name = src.filename;
+            mime = src.mime_type;
+            size = src.size;
+            blob = src.data_b64 === null ? null : base64ToBlob(src.data_b64, mime);
+          }
+          // Pasted screenshots arrive as "image.png"; give them a unique name.
+          if (!name || (name === "image.png" && f.path === undefined)) {
+            name = "pasted-" + new Date().toISOString().replace(/[:.]/g, "-") + "." + (mime.split("/")[1] || "bin").replace("jpeg", "jpg");
+          }
+          const kind = fileKind(name, mime);
+          if (kind === "video" && videoTooLarge(size)) {
+            tooBig.push({ pageId: page.id, filename: name, size });
+            continue;
+          }
+          if (!blob) {
+            toast("“" + name + "” is larger than 20 MB, so it can’t be stored in the vault.");
+            continue;
+          }
+          let filename = name;
+          let data = blob;
+          if (kind === "image") {
+            const pic = await preparePicture(blob, name);
+            filename = pic.filename;
+            data = pic.blob;
+            if (pic.shrunk) notes.push("Shrunk “" + name + "” from " + formatSize(pic.originalSize) + " to " + formatSize(data.size) + ".");
+          }
+          const a = await backend.addAttachmentBytes(page.id, filename, await fileToBase64(data));
+          insert(a.mime_type.startsWith("image/") ? "![" + a.filename + "](attachment:" + a.id + ")" : "[" + a.filename + "](attachment:" + a.id + ")");
         } catch (e) {
           toast(errorText(e));
         }
       }
+      if (notes.length > 0) toast(notes.join(" "));
+      if (tooBig.length > 0) setBigVideos((q) => [...q, ...tooBig]);
       void reloadBundle();
     },
-    [draft, insert, reloadBundle, toast],
+    [insert, reloadBundle, toast],
+  );
+
+  const attachFiles = useCallback(
+    async (files: File[]) => {
+      await addFiles(files.map((f) => ({ name: f.name, mime: f.type, size: f.size, blob: f })));
+    },
+    [addFiles],
+  );
+
+  const attachPaths = useCallback(
+    async (paths: string[]) => {
+      await addFiles(paths.map((path) => ({ name: "", mime: "", size: 0, path })));
+    },
+    [addFiles],
   );
 
   const attachFromDisk = useCallback(async () => {
-    if (!draft) return;
+    if (!draftRef.current) return;
     const picked = await open({ multiple: false, directory: false });
     if (typeof picked !== "string") return;
-    try {
-      const a = await backend.addAttachmentFile(draft.id, picked);
-      insert(a.mime_type.startsWith("image/") ? `![${a.filename}](attachment:${a.id})` : `[${a.filename}](attachment:${a.id})`);
-      void reloadBundle();
-    } catch (e) {
-      toast(errorText(e));
-    }
-  }, [draft, insert, reloadBundle, toast]);
+    await attachPaths([picked]);
+  }, [attachPaths]);
+
+  // Files dropped onto the window arrive as paths from Tauri on desktop (the
+  // web view's own drop event doesn't fire there). Only drops over the page count.
+  const attachPathsRef = useRef(attachPaths);
+  attachPathsRef.current = attachPaths;
+  const lastHtmlDrop = useRef(0);
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type !== "drop" || event.payload.paths.length === 0) return;
+        if (Date.now() - lastHtmlDrop.current < 1500) return;
+        const ratio = window.devicePixelRatio || 1;
+        const el = document.elementFromPoint(event.payload.position.x / ratio, event.payload.position.y / ratio);
+        if (!el || !el.closest(".editor, .editor-input, .page-view")) return;
+        void attachPathsRef.current(event.payload.paths);
+      })
+      .then((u) => {
+        if (disposed) u();
+        else unlisten = u;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const onEditorDropFiles = useCallback(
+    (files: File[]) => {
+      lastHtmlDrop.current = Date.now();
+      void attachFiles(files);
+    },
+    [attachFiles],
+  );
 
   /**
    * A secret was saved under a new label. The page text holds the label inside
@@ -2278,7 +2394,48 @@ export default function App() {
   // Opening an outline marks it seen on this device, and keeps it seen while it stays open.
   useEffect(() => {
     const openTab = activeExtraKey ? extraTabs.find((t) => t.key === activeExtraKey) : undefined;
-    if (!openTab || openTab.kind !== "outline") return;
+    if (!openTab || openTab.kind !== "outline") {
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith("rvw.outlineVisit.")) sessionStorage.removeItem(k);
+        }
+      } catch {
+        // ignore
+      }
+      setOutlineVisitBaseline(null);
+      return;
+    }
+    // Read the last-looked point now, before this visit marks the outline seen.
+    // (A state updater would run later, after the mark below.)
+    const visitKey = `rvw.outlineVisit.${openTab.key}`;
+    let visitAt: number | null | undefined;
+    let visitStored = false;
+    try {
+      const stored = sessionStorage.getItem(visitKey);
+      if (stored != null) {
+        visitStored = true;
+        visitAt = stored === "null" ? null : Number(stored);
+      }
+    } catch {
+      // ignore
+    }
+    if (!visitStored) {
+      visitAt = readOutlineSeen(openTab.vaultId, openTab.id);
+      try {
+        for (let i = sessionStorage.length - 1; i >= 0; i--) {
+          const k = sessionStorage.key(i);
+          if (k && k.startsWith("rvw.outlineVisit.") && k !== visitKey) sessionStorage.removeItem(k);
+        }
+        sessionStorage.setItem(visitKey, visitAt == null ? "null" : String(visitAt));
+      } catch {
+        // ignore
+      }
+    }
+    const baselineAt = visitAt ?? null;
+    setOutlineVisitBaseline((prev) =>
+      prev && prev.key === openTab.key && prev.at === baselineAt ? prev : { key: openTab.key, at: baselineAt }
+    );
     const list = openTab.vaultId
       ? mountedVaults.find((m) => m.shared_vault_id === openTab.vaultId)?.outlines
       : primaryOutlines;
@@ -2483,6 +2640,18 @@ export default function App() {
         <section className="content">
           {activeExtraTab?.kind === "outline" ? (
             <OutlineView
+              key={activeExtraTab.key}
+              seenBeforeOpen={
+                outlineVisitBaseline && outlineVisitBaseline.key === activeExtraTab.key
+                  ? outlineVisitBaseline.at
+                  : undefined
+              }
+              localAuthor={
+                (activeExtraTab.vaultId
+                  ? mountedVaults.find((m) => m.shared_vault_id === activeExtraTab.vaultId)?.outlines
+                  : primaryOutlines
+                )?.find((o) => o.id === activeExtraTab.id)?.local_author ?? "Owner"
+              }
               vaultId={activeExtraTab.vaultId}
               outlineId={activeExtraTab.id}
               mountName={activeExtraTab.mountName}
@@ -2716,6 +2885,7 @@ export default function App() {
                     onSaveAttachment={(id) => void saveAttachmentAs(id)}
                     onOpenUrl={(url) => backend.openUrl(url).catch((err) => toast(String(err)))}
                     onPasteFiles={(f) => void attachFiles(f)}
+                    onDropFiles={onEditorDropFiles}
                     onError={toast}
                     pageTitle={(id) => titleCache.current[id]}
                     onUnlinkWord={(w) => void unlinkWord(w)}
@@ -2862,6 +3032,20 @@ export default function App() {
             insert(tableSnippet(r, c));
           }}
           onClose={() => setTableDialog(false)}
+        />
+      )}
+      {bigVideos.length > 0 && (
+        <VideoLinkDialog
+          key={bigVideos[0].filename + "-" + bigVideos.length}
+          filename={bigVideos[0].filename}
+          size={bigVideos[0].size}
+          onAddLink={(url) => {
+            const v = bigVideos[0];
+            setBigVideos((q) => q.slice(1));
+            if (draftRef.current?.id === v.pageId) insert(videoLinkMarkdown(v.filename, url));
+            else toast("The page changed, so the video link wasn’t added.");
+          }}
+          onClose={() => setBigVideos((q) => q.slice(1))}
         />
       )}
       {quickSecret && <QuickSecretDialog req={quickSecret} onCancel={() => setQuickSecret(null)} onSaved={quickSecretSaved} />}

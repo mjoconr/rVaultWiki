@@ -1,6 +1,6 @@
 # CLI and agent guide
 
-`rvaultwiki-cli` is a headless command-line tool for encrypted outline pages and the sealed secret drop-box. It is meant for AI agents and scripts that run without a screen. It is included in the `rvaultwiki-tools-*` release archives and is also available as a standalone download; see [Installing rVaultWiki and downloads](install.md#command-line-tools). You can also [build it from source](developers.md#building-rvaultwiki-cli).
+`rvaultwiki-cli` is a headless command-line tool for encrypted outline pages, wiki pages and the sealed secret drop-box. It is meant for AI agents and scripts that run without a screen. It is included in the `rvaultwiki-tools-*` release archives and is also available as a standalone download; see [Installing rVaultWiki and downloads](install.md#command-line-tools). You can also [build it from source](developers.md#building-rvaultwiki-cli).
 
 - [Installing the CLI](cli-install.md): download and verify a release.
 - [Sharing a to-do outline with an agent](agent-workflow.md): a complete setup and example workflow.
@@ -286,6 +286,65 @@ rvaultwiki-cli --vault team.vault --key-file team.key secret list --node node_12
 Omit `--node` to list all waiting sealed secrets. The list shows IDs, times, item IDs, labels, authors and the start of the key fingerprint.
 
 The agent CLI has **no command to reveal or unseal** a sealed secret. Only the owner, in the app, can open deposited secrets.
+
+### page list
+
+List wiki pages with their ID, title, last update and revision (`rev`). Use `--mount` to work in a mounted shared vault.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key page list
+rvaultwiki-cli --vault personal.vault --key-file personal.key --mount Inventory page list --json
+```
+
+### page read
+
+Read one page by ID or title. The output has the Markdown body, the revision and the page's attachments (ID, file name, type and size).
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key page read "Parts - Box 1" --json
+```
+
+A page revision is the `rev` value printed by `page list`, `page read`, `page create` and `page edit`. It changes whenever the page's content changes.
+
+### page create
+
+Create a page. Give the body with `--body <markdown>`, `--body-file <path>`, or `--body-file -` to read stdin. Without a body the page is empty. Titles must be unique, ignoring case.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key page create --title "Parts - Box 1" --body-file box1.md --json
+```
+
+### page edit
+
+Replace the body (`--body` or `--body-file`) or add text at the end (`--append`). `--expect-rev` is required. If the page changed since that revision, nothing is written and the command exits with code `2`; re-read the page and retry with the new `rev`.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key page edit "Parts - Box 1" --append="- B1-07 M3 screws" --expect-rev 0123abcd --json
+```
+
+### page attach
+
+Attach a photo or file to a page.
+
+- Pictures (PNG, JPEG, WebP, BMP, TIFF) are shrunk the same way the app shrinks them: at most 2560 px on the long edge, re-encoded as JPEG or PNG, aiming for under 2 MB. Small pictures that are already smaller than the re-encoded version are kept. GIF, SVG and HEIC files are stored as they are.
+- `--insert` adds a reference at the end of the page in the same Markdown the app uses: `![alt](attachment:<id>)` for pictures, `[name](attachment:<id>)` for other files. `--alt` sets the alt text. `--insert` needs `--expect-rev`.
+- Videos over 20 MB are refused with a message suggesting a link instead. Other files over 20 MB are refused too.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key page attach "Parts - Box 1" --file box1.jpg --insert --alt "Box 1" --expect-rev 0123abcd
+```
+
+The JSON result includes the attachment, the Markdown `reference`, the original size and whether the picture was shrunk.
+
+### page delete
+
+Delete a page together with its secrets and attachments, the same way the app deletes a page. The deletion syncs to other devices. Pass `--expect-rev` to delete only if the page has not changed.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key page delete "Old notes"
+```
+
+Pages do not store an author, so `--author` is accepted on `page create`, `page edit` and `page attach` for consistency but not recorded. As with other commands, run `sync` afterwards to share changes.
 
 ## Recommended agent workflow
 

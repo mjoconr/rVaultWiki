@@ -1581,6 +1581,71 @@ async fn add_attachment_file(
     with_vault!(state, v => v.add_attachment(id, &name, mime_for(&name), data).map_err(friendly))
 }
 
+/// Largest picture read in to be shrunk before it is stored (bytes).
+const MAX_IMAGE_SOURCE_BYTES: u64 = 200 * 1024 * 1024;
+
+/// A file picked with "Attach File…" or dropped onto the window, read so the
+/// web view can shrink pictures before storing them. Videos over the vault's
+/// 20 MB limit are reported by size only (no data), so they can be linked instead.
+#[derive(Serialize)]
+struct AttachmentSource {
+    filename: String,
+    mime_type: String,
+    size: u64,
+    /// Base64 contents; `None` when the file is too big to be stored as it is
+    /// and isn't a picture that could be shrunk.
+    data_b64: Option<String>,
+}
+
+fn is_shrinkable_image(mime: &str) -> bool {
+    mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml"
+}
+
+/// Reads a user-chosen file for attaching. `max_bytes` lets the caller allow a
+/// larger picture (which it will shrink); anything else stays capped at 20 MB.
+#[tauri::command]
+async fn read_attachment_source(source_path: String) -> CmdResult<AttachmentSource> {
+    let src = PathBuf::from(source_path);
+    let name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let meta = std::fs::metadata(&src).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("That isn't a file.".into());
+    }
+    let mime = mime_for(&name);
+    let size = meta.len();
+    let limit = if is_shrinkable_image(mime) {
+        MAX_IMAGE_SOURCE_BYTES
+    } else {
+        rvaultwiki_core::model::MAX_ATTACHMENT_BYTES as u64
+    };
+    if size > limit {
+        if mime.starts_with("video/") {
+            return Ok(AttachmentSource {
+                filename: name,
+                mime_type: mime.into(),
+                size,
+                data_b64: None,
+            });
+        }
+        return Err(if is_shrinkable_image(mime) {
+            "That picture is larger than 200 MB.".into()
+        } else {
+            "That file is larger than 20 MB.".into()
+        });
+    }
+    let data = std::fs::read(&src).map_err(|e| e.to_string())?;
+    Ok(AttachmentSource {
+        filename: name,
+        mime_type: mime.into(),
+        size,
+        data_b64: Some(base64::engine::general_purpose::STANDARD.encode(&data)),
+    })
+}
+
 /// Attachments pasted / dropped into the editor (base64 from the web view).
 #[tauri::command]
 async fn add_attachment_bytes(
@@ -2990,6 +3055,7 @@ pub fn run() {
             read_clipboard_text,
             attachment_data_url,
             add_attachment_file,
+            read_attachment_source,
             add_attachment_bytes,
             export_attachment,
             delete_attachment,

@@ -22,6 +22,7 @@ import {
   type DropHint,
   type DropTreeIndex,
 } from "../lib/outlineDrop";
+import { changedDotRows, TITLE_DOT } from "../lib/outlineItemDots";
 
 interface Props {
   vaultId?: string;
@@ -38,6 +39,14 @@ interface Props {
   onOutlineDeleted?: () => void;
   /** Open a wiki page or outline that an item links to. */
   onOpenLinked?: (target: LinkedTarget) => void;
+  /**
+   * Last-looked point recorded before this visit opened the outline. Item dots
+   * compare against it, because opening the outline marks it seen straight away.
+   * Undefined means the caller does not track it, and no item dots are shown.
+   */
+  seenBeforeOpen?: number | null;
+  /** Author name this device writes as in this vault ("Owner" unless a member label is set). */
+  localAuthor?: string;
 }
 
 export type LinkedTarget =
@@ -251,6 +260,8 @@ function indexTree(roots: OutlineTreeNode[]): FlatIndex {
 export function OutlineView(p: Props) {
   const collapseKey = `rvw.outline.collapsed.${p.vaultId ?? "primary"}.${p.outlineId}`;
   const [tree, setTree] = useState<OutlineTree | null>(null);
+  // Same tree with deleted items, used only to place dots for deletions by others.
+  const [fullTree, setFullTree] = useState<OutlineTree | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [pendingSecretsCount, setPendingSecretsCount] = useState(0);
@@ -465,11 +476,13 @@ export function OutlineView(p: Props) {
   const load = useCallback(async () => {
     setErr(null);
     try {
-      const [t, secrets] = await Promise.all([
+      const [t, secrets, withDeleted] = await Promise.all([
         backend.getOutlineTree(p.outlineId, p.vaultId, false),
         backend.listSealedSecrets(p.vaultId),
+        backend.getOutlineTree(p.outlineId, p.vaultId, true).catch(() => null),
       ]);
       setTree(t);
+      setFullTree(withDeleted);
       setPendingSecretsCount(secrets.filter((s) => s.outline_id === p.outlineId).length);
     } catch (e) {
       setErr(errorText(e));
@@ -1030,6 +1043,35 @@ export function OutlineView(p: Props) {
     return false;
   };
 
+  const fullRootTreeNode = useMemo(() => {
+    if (!fullTree) return null;
+    return fullTree.roots.find((r) => r.node.id === p.outlineId) ?? fullTree.roots[0] ?? null;
+  }, [fullTree, p.outlineId]);
+
+  const dotRows = useMemo(() => {
+    if (!rootTreeNode || !activeRoot || p.seenBeforeOpen === undefined) return new Set<string>();
+    return changedDotRows({
+      displayRoots: [rootTreeNode],
+      fullRoots: fullRootTreeNode ? [fullRootTreeNode] : null,
+      activeRootId: activeRoot.node.id,
+      collapsed,
+      searching: query !== "",
+      isHidden,
+      localAuthor: p.localAuthor ?? "Owner",
+      seenBefore: p.seenBeforeOpen,
+    });
+    // isHidden only depends on hideDone and the search text.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rootTreeNode, fullRootTreeNode, activeRoot, collapsed, query, hideDone, p.seenBeforeOpen, p.localAuthor]);
+
+  const changedDot = (
+    <span
+      className="outline-changed-dot outline-item-changed-dot"
+      title="Changed since you last looked"
+      aria-label="Changed since you last looked"
+    />
+  );
+
   const isSectionHeading = (tn: OutlineTreeNode): boolean =>
     flat.parentOf.get(tn.node.id) === outlineRootId &&
     tn.children.length > 0 &&
@@ -1552,6 +1594,10 @@ export function OutlineView(p: Props) {
             </span>
           )}
 
+          <span className="outline-row-changed-slot">
+            {(section || !isEditing) && dotRows.has(node.id) && changedDot}
+          </span>
+
           <div className="outline-row-actions">
             {!p.phone && !section && (
               <>
@@ -1705,6 +1751,7 @@ export function OutlineView(p: Props) {
                 title="Click to rename outline"
               >
                 {activeRoot.node.text}
+                {dotRows.has(TITLE_DOT) && changedDot}
               </h2>
             )}
           </div>

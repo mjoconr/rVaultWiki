@@ -60,6 +60,8 @@ interface Props {
   onSaveAttachment?: (attachmentId: string) => void;
   onOpenUrl: (url: string) => void;
   onPasteFiles: (files: File[]) => void;
+  /** Files dropped onto the editor from outside the app (web view drop event). */
+  onDropFiles?: (files: File[]) => void;
   onError: (msg: string) => void;
   /** Title of a page (for the "Never auto-link …" menu entry). */
   pageTitle: (id: string) => string | undefined;
@@ -2035,6 +2037,16 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
         onScroll={syncScroll}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
+        onDragOver={(e) => {
+          if (props.onDropFiles && Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          const files = Array.from(e.dataTransfer?.files ?? []);
+          if (props.onDropFiles && files.length > 0) {
+            e.preventDefault();
+            props.onDropFiles(files);
+          }
+        }}
         onClick={onClick}
         onContextMenu={onContextMenu}
         onMouseDown={pointerMouseDown}

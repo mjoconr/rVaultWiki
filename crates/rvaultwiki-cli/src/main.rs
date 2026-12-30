@@ -1,6 +1,7 @@
 //! Headless CLI for encrypted rVaultWiki agent coordination outlines.
 
 mod keyfile;
+mod pages;
 mod time;
 
 use std::io::{self, IsTerminal, Read};
@@ -405,6 +406,15 @@ enum Command {
         #[arg(long, default_value = "Owner")]
         author: String,
     },
+    /// Wiki pages: list, read, create, edit, attach photos or files, and delete.
+    #[command(
+        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key page list\n  rvaultwiki-cli --vault team.vault --key-file team.key page create --title \"Parts - Box 1\" --body-file box1.md\n  rvaultwiki-cli --vault team.vault --key-file team.key page attach \"Parts - Box 1\" --file box1.jpg --insert --expect-rev 0123abcd"
+    )]
+    Page {
+        #[command(subcommand)]
+        cmd: pages::PageCommand,
+    },
+
     /// Write-only sealed secret drop-box (deposit, list metadata, or owner key setup).
     #[command(
         after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key secret init-key --out-private-key owner-sealed.key\n  printf '%s\\n' \"$SECRET\" | rvaultwiki-cli --vault team.vault --key-file team.key secret drop --node node_123 --label \"Admin password\" --pin-key-id <sha256-hex>\n  rvaultwiki-cli --vault team.vault --key-file team.key secret list --node node_123"
@@ -1970,6 +1980,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             );
             emit_ok(json, &res, &res.warnings, &human);
             Ok(())
+        }
+
+        Command::Page { cmd } => {
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            pages::run(&mut target.vault, cmd, json)
         }
 
         Command::Secret { cmd } => {

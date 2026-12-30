@@ -25,6 +25,8 @@ Pasting gives plain text by default. **Cmd/Ctrl+Shift+V** converts copied HTML t
 
 **Attachments:** drop or paste images and files into a page. Images show inline; other files have **Save As…**. Every attachment is encrypted inside the vault.
 
+**Size limits:** pictures are shrunk automatically when added (paste, drop or **Attach File…**): at most 2560 px on the long edge, re-encoded as JPEG, WebP or PNG, aiming for under 2 MB. Videos over 20 MB aren't stored in the vault; a short message offers to add the video as a link instead. Animated GIFs and SVGs are kept as they are.
+
 **Cmd/Ctrl+K** opens the quick switcher. Full-text search never indexes secret values.
 
 </details>

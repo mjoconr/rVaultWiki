@@ -216,6 +216,15 @@ export interface SelectionSuggestion {
   value_end_utf16: number;
 }
 
+/** A file picked or dropped, read before it is attached (pictures get shrunk first). */
+export interface AttachmentSource {
+  filename: string;
+  mime_type: string;
+  size: number;
+  /** Base64 contents; null when a video is over the 20 MB limit (link it instead). */
+  data_b64: string | null;
+}
+
 export interface AttachmentInfo {
   id: Uuid;
   page_id: Uuid;
@@ -511,6 +520,8 @@ export interface OutlineSummary {
   latest_local_change_at?: number | null;
   latest_other_change_at?: number | null;
   latest_other_author?: string | null;
+  /** Author name this device writes as in this vault. */
+  local_author?: string | null;
 }
 
 export type OutlineMutationOutcome =
