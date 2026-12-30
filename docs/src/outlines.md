@@ -1,69 +1,79 @@
-# Outline pages, timeline and diffs
+# Outlines
 
-An **outline page** is a tree of short bullet items. It suits plans, decisions, checklists and standing instructions that several people or agents edit. Every change is recorded as a revision, so you can see who changed what and when.
+An outline is a list of short items, good for plans and to-dos.
 
-Outline pages work in your own vault and in shared vaults. You can have as many outline pages as you like.
+1. In the list on the left, press **+ Outline** and give it a name.
 
-## Creating and opening outlines
+![An outline on Mac and iPhone, with compact rows and status marks](images/outlines-1-mac-iphone.png)
 
-The sidebar has an **Outlines** section with a **+ Outline** button, and each **Shared · …** section has its own **+ Outline** button. Outline tabs are marked with **≡**. Click the outline title to rename it.
+2. Type in **Add an item to this outline…** and press **Add**.
+3. Click an item to edit it. Press **Enter** to add the next item.
 
-## Editing on desktop
+## The ⋯ menu
 
-- Click an item's text to edit it.
+Press **⋯** at the end of the title line for **Find**, **Hide done items**, **Expand all**, **Collapse all**, **Timeline**, **Archive outline** and **Prune history…**.
+
+![The outline menu open, with the ⋯ button marked](images/outlines-2-mac.png)
+
+## Statuses
+
+Each item has a small status mark. Open the item's **⋯** menu and choose **Mark open**, **Mark done**, **Mark blocked** or **Mark info**.
+
+![An item's menu with the status choices marked](images/outlines-3-mac.png)
+
+| Mark | Means |
+|---|---|
+| ○ | Open |
+| ✓ | Done |
+| ! **Blocked** | Blocked |
+| ◆ | Info |
+
+## Timeline
+
+Choose **Timeline** in the outline **⋯** menu to see who changed what, and when.
+
+![The Timeline and Diffs panel beside an outline](images/outlines-4-mac.png)
+
+## Done
+
+Your outline shows one line per item, with its status mark.
+
+![An outline on Mac and iPhone](images/outlines-1-mac-iphone.png)
+
+<details>
+<summary>More detail</summary>
+
+### Editing on desktop
+
 - **Enter** saves the item and adds a new sibling below it.
-- **Tab** indents the item (makes it a child of the item above); **Shift+Tab** outdents it.
+- **Tab** indents the item; **Shift+Tab** outdents it.
 - **Escape** cancels the edit.
 - Hover over an item to use **↑**, **↓** and **＋** (add child).
-- The **⋯** menu has **+ Child**, **+ Sibling**, **Indent →**, **← Outdent**, **Move ↑**, **Move ↓**, **Zoom**, **History**, **Archive**, **Delete** and a status list.
-- The box at the bottom, **Add an item to this outline…**, adds a top-level item.
-- **Expand** and **Collapse** open or close all branches.
+- The item **⋯** menu also has **Edit**, **Details**, **Add child**, **Add sibling**, **Indent**, **Outdent**, **Move up**, **Move down**, **Zoom in**, **History**, **Archive branch** and **Delete**.
 
-**Zoom** shows one branch on its own, with breadcrumbs at the top to go back up.
+**Zoom in** shows one branch on its own.
 
-## Editing on iPhone and iPad
+### Editing on iPhone and iPad
 
-Full outline editing works on iPhone and iPad: add, edit, indent, reorder, change status, zoom, archive and delete. Use the **⋯** menu on each item for **+ Child**, **+ Sibling**, **Indent →**, **← Outdent**, **Move ↑** and **Move ↓**. The Timeline and Secrets views open as sheets with a **Done** button.
+Full outline editing works on iPhone and iPad. Use the **⋯** menu on each item. The Timeline and Secrets views open as sheets with a **Done** button.
 
-## Status pills
+### Short items
 
-Each item has a status pill: `open`, `decided`, `done`, `blocked` or `info`. Click the pill to cycle through them, or pick one from the **⋯** menu.
+Outline items are meant to be short: one fact, action or question per item. A warning appears only when an item is getting long (more than 25 words or more than one sentence). Warnings never block saving.
 
-## Concision warnings
+### Timeline and diffs
 
-Outline items are meant to be short, following the spirit of Simplified Technical English: one fact, action or question per item. While you edit, a word count is shown, and a warning appears when an item has more than 25 words or more than one sentence (*"keep bullets concise (≤25w, 1 sentence)"*). Filler phrases are also flagged. Warnings never block saving. The CLI also warns when item text looks like it contains a password or API key.
+- Each entry shows the change, the author and when it happened.
+- Edits show a word diff. **Restore** puts an earlier text back as a new change.
+- Filters: **All authors**, **Conflicts only**, **Since last check**, and **Mark checked**.
+<a id="conflicts"></a>
 
-## Timeline and diffs
+- If someone else changed an item first, the other edit is saved as a conflict in the timeline. Use **Conflicts only** to review it.
 
-Press **Timeline** to open **Timeline & Diffs** (a side drawer on desktop, a sheet on the phone). **History** in an item's **⋯** menu opens it scoped to that item; **Show all** clears the scope.
+### Deleting, archiving and pruning
 
-- Each entry shows the operation, the author and when it happened.
-- Edits show a **word diff** of what changed. Status changes show the old and new status, and moves say *Moved / reordered node*.
-- Filters: **All authors** (or one author), **Conflicts only**, **Since last check**, and **Mark checked** to remember this moment.
-- **Restore** on an edit, conflict or delete puts that earlier text back as a new revision.
-- **Load more (50)** loads older entries. History is loaded only when you open it, so unlocking and syncing stay fast.
-- When an agent deposits a sealed secret, the timeline shows *Deposited sealed secret "…"* with an **Open Secret** button. The secret value itself is never in the timeline.
+**Delete** soft-deletes an item; restore it from the timeline with **Restore**. **Archive branch** turns a branch into a normal page named `Archive - <item text>`. **Archive outline** turns the outline into a normal page.
 
-## Conflicts
+Only the owner can prune history. **Prune history…** lets you preview, then apply, removal of old revisions. Nothing is pruned automatically.
 
-Outline edits use optimistic concurrency: a change names the revision it was based on. If someone else changed the item first, the newer state stays current and the other edit is saved as a **conflict revision** in the timeline, instead of creating a separate `(Conflict …)` page. Filter with **Conflicts only** to review them, and use **Restore** to take the other version.
-
-## Deleting and restoring
-
-**Delete** in the **⋯** menu soft-deletes an item. Deleted items can be restored from the timeline with **Restore**, or with [`rvaultwiki-cli restore`](cli.md#delete-and-restore).
-
-## Archiving a branch
-
-**Archive** turns a branch into a normal Markdown page named `Archive - <item text>` and soft-deletes the branch from the outline. If the branch still has uncollected sealed secrets, you get a warning, so collect them first.
-
-## Pruning history
-
-Revisions are kept until you prune them manually. Nothing is pruned automatically.
-
-Only the vault owner can prune. Press **Prune History** in the outline toolbar to open **Prune Outline Revision History**:
-
-1. Set **Keep at least N revisions per node** and **Prune revisions older than (days)**.
-2. Press **Preview Dry-Run** to see how many revisions would be pruned and how many protected revisions are kept.
-3. Press **Apply Prune**.
-
-Unsynced revisions, unresolved conflicts and each item's current revision are always protected.
+</details>

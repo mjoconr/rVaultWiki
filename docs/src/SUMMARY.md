@@ -1,17 +1,30 @@
 # Summary
 
-[Introduction](introduction.md)
+[Getting started](introduction.md)
 
-# Using rVaultWiki
+# Set up
 
 - [Installing rVaultWiki and downloads](install.md)
-- [User manual](manual.md)
-- [Vaults: creating, unlocking and the Emergency Sheet](vaults.md)
-- [Pages, wiki links, attachments and secrets](pages.md)
+- [Create a new vault](create-vault.md)
+- [Turn on sync (optional)](turn-on-sync.md)
+- [Add this vault to another device](add-device.md)
+- [Share a vault with someone](share-vault.md)
+- [Stop sharing / remove a member](stop-sharing.md)
+
+# Everyday use
+
+- [Pages](pages.md)
+- [Links](links.md)
+- [Outlines](outlines.md)
+- [Secrets](secrets.md)
+- [Sealed secrets](sealed-secrets.md)
+- [Unlocking, locking and the Emergency Sheet](vaults.md)
+
+# Reference
+
 - [Syncing between devices](sync.md)
 - [Shared vaults and mounted shared vaults](shared-vaults.md)
-- [Outline pages, timeline and diffs](outlines.md)
-- [The write-only sealed secret drop-box](sealed-secrets.md)
+- [User manual overview](manual.md)
 
 # For agents and developers
 

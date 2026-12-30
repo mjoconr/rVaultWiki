@@ -1,32 +1,41 @@
-# rVaultWiki Manual
+# Getting started
 
-**rVaultWiki** is an encrypted personal and shared wiki for macOS, Windows, Linux, iPhone and iPad. Pages are written in Markdown, page names turn into links automatically, and passwords or API keys live in a separate encrypted secrets drawer instead of in page text.
+**rVaultWiki** is an encrypted wiki for notes, lists and outlines, on Mac, Windows, Linux, iPhone and iPad.
 
-It also works as an **agent coordination outliner**: you and your AI agents can share outline pages in a separate encrypted vault, see every change in a timeline with word diffs, and let agents hand you newly generated passwords through a write-only **sealed secret drop-box** that only you can open.
+## A quick tour
 
-## What you can do with it
+1. Unlock your vault. Your pages open, with the list of pages on the left.
 
-- Keep notes in one or more **encrypted vaults**, each with its own master password.
-- Write Markdown pages with `[[Wiki Links]]`, backlinks, attachments, full-text search and a quick switcher.
-- Keep secrets out of page text with inline `[[secret:...]]` references and automatic secret detection.
-- Sync your devices through your own [rVaultSync](https://github.com/mjoconr/rVaultSync) server, if you want to.
-- Share a vault with other people or agents, and **mount** shared vaults inside your primary vault so their pages open in tabs without switching vaults.
-- Link from any page to a shared page or outline with a one-way cross-vault link such as `[[Ops:Release Plan]]`.
-- Use **outline pages** with status pills, full editing on desktop and iPhone, and a **Timeline & Diffs** view.
-- Receive passwords that agents generate through the **sealed secret drop-box**, then show, copy or move them into your primary vault.
-- Let agents read and edit outlines from a terminal or script with the headless `rvaultwiki-cli`.
+![The main window on Mac and iPhone, showing the Welcome page](images/getting-started-1-mac-iphone.png)
 
-## Downloads
+2. Pick a page or outline from the list on the left.
 
-Get the installers from the [**latest release**](https://github.com/mjoconr/rVaultWiki/releases/latest). See [Installing rVaultWiki and downloads](install.md) for the file to pick on each system and how to check downloads.
+![The page list on Mac and iPhone, with Outlines, Shared and Pages sections](images/getting-started-2-mac-iphone.png)
 
-## Where to start
+## Start here
 
-- New to rVaultWiki? Read [Vaults](vaults.md) and [Pages, wiki links, attachments and secrets](pages.md).
-- Setting up shared outlines with agents? Read [Shared vaults and mounted shared vaults](shared-vaults.md), [Outline pages](outlines.md), [the sealed secret drop-box](sealed-secrets.md) and [Sharing a to-do outline with an agent](agent-workflow.md).
+| I want to… | Go to |
+|---|---|
+| Make my first vault | [Create a new vault](create-vault.md) |
+| Use it on my other devices | [Turn on sync (optional)](turn-on-sync.md), then [Add this vault to another device](add-device.md) |
+| Work with someone else | [Share a vault with someone](share-vault.md) |
+| Write notes | [Pages](pages.md) and [Links](links.md) |
+| Keep to-do lists with agents | [Outlines](outlines.md) |
+| Store passwords | [Secrets](secrets.md) |
 
-> **There is no password recovery.** If you forget a vault's master password, nobody can recover its contents, including you and the author. Write it down and keep it somewhere safe. The [Emergency Sheet](vaults.md#the-emergency-sheet) gives you a page to do that on.
+> **There is no password recovery.** If you forget a vault's master password, nobody can open it. Write it on the [Emergency Sheet](vaults.md#the-emergency-sheet).
 
-## Where to get help
+Get the app from the [latest release](https://github.com/mjoconr/rVaultWiki/releases/latest), or see [Installing rVaultWiki](install.md).
+
+<details>
+<summary>More detail</summary>
+
+rVaultWiki keeps notes in one or more **encrypted vaults**, each with its own master password. Pages are written in Markdown, and page names turn into links automatically. Passwords and API keys live in a separate encrypted secrets drawer, not in page text.
+
+It also works as an **agent coordination outliner**: you and your AI agents can share outline pages in a separate encrypted vault, see every change in a timeline, and let agents hand you new passwords through a write-only [sealed secret drop-box](sealed-secrets.md) that only you can open.
+
+Sync is optional and uses your own [rVaultSync](https://github.com/mjoconr/rVaultSync) server.
 
 Questions and bug reports: [github.com/mjoconr/rVaultWiki/issues](https://github.com/mjoconr/rVaultWiki/issues). Please don't include real pages, passwords or keys.
+
+</details>

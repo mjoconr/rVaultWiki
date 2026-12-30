@@ -125,7 +125,7 @@ enum Command {
 
     /// Join a shared vault by redeeming a `rvault-join:v1:` invite read from stdin.
     #[command(
-        after_help = "Examples:\n  printf '%s\\n' \"$INVITE\" | rvaultwiki-cli --vault team.vault --key-file team.key join --server https://sync.example.com\n  printf '%s\\n%s\\n' \"$INVITE\" \"$PASS\" | rvaultwiki-cli --vault team.vault --key-file team.key join --server https://sync.example.com --label \"Agent A\""
+        after_help = "Examples:\n  printf '%s\\n%s\\n' \"$INVITE\" \"$PASS\" | rvaultwiki-cli --vault team.vault --key-file team.key join --server https://sync.example.com\n  printf '%s\\n%s\\n' \"$INVITE\" \"$PASS\" | rvaultwiki-cli --vault team.vault --key-file team.key join --server https://sync.example.com --label \"Agent A\""
     )]
     Join {
         /// rVaultSync server URL (https://..., or http:// for localhost/LAN).
