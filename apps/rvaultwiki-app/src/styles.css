@@ -1809,3 +1809,7 @@ html.phone-layout .outline-row > .status-mark {
   width: 20px;
   text-align: center;
 }
+
+/* Video over 20 MB: offer to add it as a link instead (shared prompt-dialog safe areas). */
+.video-link-label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.video-link-error { margin: 0; color: #c0392b; font-size: 13px; }
