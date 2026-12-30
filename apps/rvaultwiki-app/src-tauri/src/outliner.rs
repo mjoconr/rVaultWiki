@@ -94,7 +94,7 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
                 pending_sealed_secrets: pending,
                 latest_local_change_at: latest_local,
                 latest_other_change_at: latest_other,
-                latest_other_author: latest_other_author,
+                latest_other_author,
             }
         })
         .collect()
