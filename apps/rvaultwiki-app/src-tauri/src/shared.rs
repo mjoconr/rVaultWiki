@@ -203,6 +203,9 @@ pub async fn check_status(app: &AppHandle) {
                     if let Some(v) = g.as_mut() {
                         if v.vault_id() == vault_id {
                             store_role(app, v, SyncRole::parse(&s.role), &s.token_id);
+                            if SyncRole::parse(&s.role) == Some(SyncRole::Member) {
+                                let _ = v.set_member_label(&s.label);
+                            }
                         }
                     }
                 }
@@ -332,6 +335,9 @@ pub(crate) async fn join_member_invite(
             };
             v.set_membership(&m).map_err(crate::friendly)?;
             set_registry_member(&app, v.path(), m.is_member());
+            if m.is_member() {
+                let _ = v.set_member_label(&redeemed.label);
+            }
             let i = info(&v);
             state.set_vault(v).await;
             after_password_unlock(&app, &state).await;

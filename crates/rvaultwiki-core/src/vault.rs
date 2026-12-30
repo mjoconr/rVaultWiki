@@ -2631,6 +2631,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         let warnings = Self::outline_text_warnings(text);
@@ -2684,6 +2686,8 @@ impl Vault {
                     conflict_of: Some(current.head_rev.clone()),
                     secret_id: None,
                     secret_label: None,
+                    prev_links: None,
+                    new_links: None,
                 };
                 self.write_conflict_rev_tx(&conflict_rev)?;
                 return Ok(OutlineMutationOutcome::Conflict {
@@ -2727,9 +2731,134 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         let warnings = Self::outline_text_warnings(new_text);
+        Ok(OutlineMutationOutcome::Saved {
+            node,
+            rev,
+            warnings,
+        })
+    }
+
+    /// Replace an outline node's links, optionally together with its text, with
+    /// optional optimistic concurrency (`expect_rev`). Records one `edit`
+    /// revision that keeps the links before and after the change.
+    pub fn set_outline_links(
+        &mut self,
+        id: &str,
+        new_text: Option<&str>,
+        new_links: Vec<OutlineLink>,
+        author: &str,
+        expect_rev: Option<&str>,
+    ) -> Result<OutlineMutationOutcome> {
+        self.check_outline_writable()?;
+        let new_text = match new_text {
+            Some(t) => {
+                let t = t.trim();
+                if t.is_empty() {
+                    return Err(Error::Invalid("outline node text must not be empty".into()));
+                }
+                Some(t.to_string())
+            }
+            None => None,
+        };
+        let mut cleaned: Vec<OutlineLink> = Vec::with_capacity(new_links.len());
+        for l in new_links {
+            let label = l.label.trim().to_string();
+            let target = l.target.trim().to_string();
+            if label.is_empty() || target.is_empty() {
+                return Err(Error::Invalid(
+                    "outline link label and target must not be empty".into(),
+                ));
+            }
+            cleaned.push(OutlineLink { label, target });
+        }
+        let author = author.trim();
+        let author = if author.is_empty() { "Owner" } else { author };
+        let current = self
+            .outline_nodes
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("outline node {id}")))?;
+        let text_after = new_text.clone().unwrap_or_else(|| current.text.clone());
+
+        if let Some(exp) = expect_rev {
+            if exp != current.head_rev {
+                let ts = self.next_timestamp(&current.id)?;
+                let conflict_rev = OutlineRev {
+                    id: OutlineRev::new_id(),
+                    node_id: current.id.clone(),
+                    outline_id: current.outline_id.clone(),
+                    timestamp: ts,
+                    author: author.to_string(),
+                    op: OutlineOp::Conflict,
+                    base_rev: Some(exp.to_string()),
+                    prev_text: Some(current.text.clone()),
+                    new_text: Some(text_after),
+                    prev_status: None,
+                    new_status: None,
+                    prev_parent_id: None,
+                    new_parent_id: None,
+                    prev_order_key: None,
+                    new_order_key: None,
+                    conflict_of: Some(current.head_rev.clone()),
+                    secret_id: None,
+                    secret_label: None,
+                    prev_links: Some(current.links.clone()),
+                    new_links: Some(cleaned),
+                };
+                self.write_conflict_rev_tx(&conflict_rev)?;
+                return Ok(OutlineMutationOutcome::Conflict {
+                    current,
+                    conflict_rev,
+                });
+            }
+        }
+
+        if current.links == cleaned && text_after == current.text {
+            return Ok(OutlineMutationOutcome::NoOp { node: current });
+        }
+
+        let ts = self.next_timestamp(&current.id)?;
+        let rev_id = OutlineRev::new_id();
+        let prev_text = current.text.clone();
+        let prev_links = current.links.clone();
+        let base_rev = current.head_rev.clone();
+        let mut node = current;
+        node.text = text_after.clone();
+        node.links = cleaned.clone();
+        node.modified_by = author.to_string();
+        node.modified_at = ts;
+        node.head_rev = rev_id.clone();
+        node.device_id = self.device_id.clone();
+
+        let rev = OutlineRev {
+            id: rev_id,
+            node_id: node.id.clone(),
+            outline_id: node.outline_id.clone(),
+            timestamp: ts,
+            author: author.to_string(),
+            op: OutlineOp::Edit,
+            base_rev: Some(base_rev),
+            prev_text: Some(prev_text),
+            new_text: Some(text_after.clone()),
+            prev_status: None,
+            new_status: None,
+            prev_parent_id: None,
+            new_parent_id: None,
+            prev_order_key: None,
+            new_order_key: None,
+            conflict_of: None,
+            secret_id: None,
+            secret_label: None,
+            prev_links: Some(prev_links),
+            new_links: Some(cleaned),
+        };
+        self.write_outline_node_and_rev(&node, &rev)?;
+        let warnings = Self::outline_text_warnings(&text_after);
         Ok(OutlineMutationOutcome::Saved {
             node,
             rev,
@@ -2776,6 +2905,8 @@ impl Vault {
                     conflict_of: Some(current.head_rev.clone()),
                     secret_id: None,
                     secret_label: None,
+                    prev_links: None,
+                    new_links: None,
                 };
                 self.write_conflict_rev_tx(&conflict_rev)?;
                 return Ok(OutlineMutationOutcome::Conflict {
@@ -2819,6 +2950,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         Ok(OutlineMutationOutcome::Saved {
@@ -2890,6 +3023,8 @@ impl Vault {
                     conflict_of: Some(current.head_rev.clone()),
                     secret_id: None,
                     secret_label: None,
+                    prev_links: None,
+                    new_links: None,
                 };
                 self.write_conflict_rev_tx(&conflict_rev)?;
                 return Ok(OutlineMutationOutcome::Conflict {
@@ -2951,6 +3086,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
 
         // If moved across outlines, also update descendants' outline_id atomically.
@@ -3053,6 +3190,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         Ok(OutlineMutationOutcome::Saved {
@@ -3108,6 +3247,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         self.write_outline_node_and_rev(&node, &rev)?;
         Ok(OutlineMutationOutcome::Saved {
@@ -3198,6 +3339,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
 
         let mut updated_nodes: Vec<OutlineNode> = Vec::with_capacity(branch_ids.len());
@@ -3496,6 +3639,8 @@ impl Vault {
             conflict_of: Some(winner.head_rev.clone()),
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         let ct = self.encrypt_payload(&cid, &RecordPayload::OutlineRev(rev))?;
         self.write_row(&cid, ts, &self.device_id, false, &ct, None, true)?;
@@ -3652,6 +3797,8 @@ impl Vault {
             conflict_of: None,
             secret_id: Some(secret_id.clone()),
             secret_label: Some(label.to_string()),
+            prev_links: None,
+            new_links: None,
         };
 
         self.conn.execute_batch("BEGIN")?;
@@ -3785,6 +3932,8 @@ impl Vault {
             conflict_of: None,
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
 
         let secret_rev = OutlineRev {
@@ -3806,6 +3955,8 @@ impl Vault {
             conflict_of: None,
             secret_id: Some(secret_id.clone()),
             secret_label: Some(secret_label.to_string()),
+            prev_links: None,
+            new_links: None,
         };
 
         let secret_rec = SealedSecretRecord {
@@ -3936,6 +4087,8 @@ impl Vault {
                     conflict_of: Some(current.head_rev.clone()),
                     secret_id: None,
                     secret_label: None,
+                    prev_links: None,
+                    new_links: None,
                 };
                 self.write_conflict_rev_tx(&conflict_rev)?;
                 return Ok((
@@ -3986,6 +4139,8 @@ impl Vault {
                 conflict_of: None,
                 secret_id: None,
                 secret_label: None,
+                prev_links: None,
+                new_links: None,
             })
         } else {
             None
@@ -4012,6 +4167,8 @@ impl Vault {
             conflict_of: None,
             secret_id: Some(secret_id.clone()),
             secret_label: Some(secret_label.to_string()),
+            prev_links: None,
+            new_links: None,
         };
 
         let mut node = current;
@@ -4193,6 +4350,8 @@ impl Vault {
             conflict_of: None,
             secret_id: Some(rec.id),
             secret_label: Some(rec.label),
+            prev_links: None,
+            new_links: None,
         };
 
         self.conn.execute_batch("BEGIN")?;
@@ -4489,6 +4648,8 @@ impl Vault {
             conflict_of: Some(winner.head_rev.clone()),
             secret_id: None,
             secret_label: None,
+            prev_links: None,
+            new_links: None,
         };
         let ct = self.encrypt_payload(&cid, &RecordPayload::OutlineRev(rev))?;
         self.write_row(&cid, ts, &self.device_id, false, &ct, None, true)?;

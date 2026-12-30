@@ -274,7 +274,7 @@ export const backend = {
         parentId: params.parentId ?? null,
         text: params.text,
         status: params.status ?? "open",
-        author: params.author ?? "Owner",
+        author: params.author ?? null,
         links: params.links ?? [],
         beforeId: params.beforeId ?? null,
         afterId: params.afterId ?? null,
@@ -293,7 +293,7 @@ export const backend = {
         vaultId: params.vaultId ?? null,
         id: params.id,
         text: params.text,
-        author: params.author ?? "Owner",
+        author: params.author ?? null,
         expectRev: params.expectRev ?? null,
       }),
       params.vaultId
@@ -310,7 +310,7 @@ export const backend = {
         vaultId: params.vaultId ?? null,
         id: params.id,
         status: params.status,
-        author: params.author ?? "Owner",
+        author: params.author ?? null,
         expectRev: params.expectRev ?? null,
       }),
       params.vaultId
@@ -331,12 +331,12 @@ export const backend = {
         newParentId: params.newParentId,
         beforeId: params.beforeId ?? null,
         afterId: params.afterId ?? null,
-        author: params.author ?? "Owner",
+        author: params.author ?? null,
         expectRev: params.expectRev ?? null,
       }),
       params.vaultId
     ),
-  deleteOutlineNode: (id: string, vaultId?: string, author = "Owner") =>
+  deleteOutlineNode: (id: string, vaultId?: string, author?: string) =>
     mutates(
       invoke<OutlineMutationOutcome>("delete_outline_node", {
         vaultId: vaultId ?? null,
@@ -356,7 +356,7 @@ export const backend = {
         vaultId: params.vaultId ?? null,
         id: params.id,
         restoreText: params.restoreText ?? null,
-        author: params.author ?? "Owner",
+        author: params.author ?? null,
       }),
       params.vaultId
     ),
@@ -371,7 +371,7 @@ export const backend = {
         vaultId: params.vaultId ?? null,
         nodeId: params.nodeId,
         pageName: params.pageName ?? null,
-        author: params.author ?? "Owner",
+        author: params.author ?? null,
       }),
       params.vaultId
     ),

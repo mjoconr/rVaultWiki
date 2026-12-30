@@ -74,6 +74,8 @@ interface Props {
    * `title` (creating that page if needed). `open` also opens it in a new tab.
    */
   onMakeLink: (title: string, start: number, end: number, open: boolean) => void;
+  /** Outline ids changed by someone else since last opened: their links get a small dot. */
+  changedOutlineIds?: Set<string>;
   /** Never auto-link a word anywhere in the vault (CamelCase WikiWords). */
   onNeverAutolinkWord: (word: string) => void;
   /** Mark a detected secret "not a secret" on this page. */
@@ -1950,6 +1952,11 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
           s.cls ? (
             <mark key={i} className={s.cls} data-seg={s.action ? i : undefined} data-cand={s.cand}>
               {s.text}
+              {s.action?.kind === "link" &&
+                s.action.link.resolved?.kind === "outline" &&
+                props.changedOutlineIds?.has(s.action.link.resolved.id) && (
+                  <span className="outline-changed-dot" title="This outline changed since you last looked" />
+                )}
             </mark>
           ) : (
             <span key={i}>{s.text}</span>

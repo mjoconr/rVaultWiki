@@ -1429,7 +1429,7 @@ html.phone-layout .ctx-menu {
 html.phone-layout .outline-tree { font-size: 16px; }
 html.phone-layout .outline-row { min-height: 44px; padding-top: 4px; padding-bottom: 4px; }
 html.phone-layout .status-mark { width: 28px; height: 32px; font-size: 16px; }
-html.phone-layout .outline-caret { width: 20px; height: 32px; }
+html.phone-layout .outline-caret { width: 28px; height: 32px; }
 html.phone-layout .outline-section-count { padding-right: 0; }
 html.phone-layout .outline-toolbar { flex-wrap: wrap; }
 html.phone-layout .outline-toolbar-actions { flex: 1 1 100%; }
@@ -1449,7 +1449,6 @@ html.phone-layout .outline-main.editing-active { padding-bottom: 72px; }
   .status-mark.status-decided { color: #b39dfb; }
 }
 
-.outline-caret.leaf { width: 0; }
 .outline-link-mark { display: inline; }
 .outline-caret { font-size: 14px; }
 html.phone-layout .outline-toolbar-actions > button { white-space: nowrap; }
@@ -1607,3 +1606,206 @@ html { touch-action: manipulation; }
    backdrop that draws it. Pin both layers to the same line-height. */
 textarea.editor-input, div.editor-backdrop { line-height: 1.55; }
 .app.phone textarea.editor-input, .app.phone div.editor-backdrop { line-height: 1.5; }
+
+/* ---------- outline links, drag and drop, jump highlight ---------- */
+.outline-inline-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  display: inline;
+}
+button.outline-inline-link:hover:not(:disabled) { background: none; text-decoration: underline; }
+.outline-wiki-link { text-decoration-style: dotted; }
+.outline-link-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin: 1px 0 1px 6px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #f4f6f9;
+  color: var(--accent);
+  font-size: 0.82em;
+  line-height: 1.6;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+.outline-link-chip:hover:not(:disabled) { background: #e8eef7; border-color: #c9d6ea; }
+.outline-edit-input::placeholder { color: #9aa3ad; opacity: 1; }
+.outline-row.is-dragging { opacity: 0.45; }
+.outline-row.drop-before { box-shadow: inset 0 2px 0 0 #2f6fd6; }
+.outline-row.drop-after { box-shadow: inset 0 -2px 0 0 #2f6fd6; }
+.outline-row.drop-child { background: rgba(47, 111, 214, 0.12); box-shadow: inset 0 0 0 1px #2f6fd6; }
+.outline-row.drop-before::before,
+.outline-row.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #2f6fd6;
+}
+.outline-row.drop-before::before { top: -4px; }
+.outline-row.drop-after::after { bottom: -4px; }
+.outline-row.is-jump-target { animation: outline-jump 2.2s ease-out; }
+@keyframes outline-jump {
+  0%, 40% { background: #fff3bf; }
+  100% { background: transparent; }
+}
+body.outline-dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+.outline-tree-drop-end { min-height: 28px; }
+
+.outline-drag-handle {
+  flex: 0 0 auto;
+  border: 0;
+  background: transparent;
+  color: #8a939c;
+  cursor: grab;
+  padding: 0 4px;
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.55;
+  touch-action: none;
+}
+.outline-row:hover .outline-drag-handle,
+.outline-drag-handle:focus-visible { opacity: 1; }
+.outline-drag-handle:active { cursor: grabbing; }
+.outline-changed-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 5px;
+  border-radius: 50%;
+  background: #2f6fd6;
+  vertical-align: middle;
+}
+.outline-updates-pill {
+  position: sticky;
+  top: 6px;
+  z-index: 5;
+  display: block;
+  margin: 6px auto;
+  padding: 3px 12px;
+  border: 1px solid #2f6fd6;
+  border-radius: 999px;
+  background: #eaf1fc;
+  color: #1d4f9c;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+
+/* ---------- reordering outlines and tabs ---------- */
+[data-reorder-id] { -webkit-touch-callout: none; }
+.nav-reorder-dragging { opacity: 0.55; }
+.sidebar .page-list li.nav-drop-above { box-shadow: inset 0 2px 0 0 #2f6fd6; }
+.sidebar .page-list li.nav-drop-below { box-shadow: inset 0 -2px 0 0 #2f6fd6; }
+.tabbar .tab.nav-drop-left { box-shadow: inset 2px 0 0 0 #2f6fd6; }
+.tabbar .tab.nav-drop-right { box-shadow: inset -2px 0 0 0 #2f6fd6; }
+
+/* Dragging navigation and outline controls must not select their text. */
+.sidebar .page-list li,
+.sidebar .page-list li *,
+.sidebar .sidebar-section-head,
+.sidebar .sidebar-section-head *,
+.sidebar .seg,
+.sidebar .seg *,
+.sidebar .drawer-head,
+.tabbar-bg,
+.tabbar,
+.tabbar *,
+.outline-row,
+.outline-row .outline-drag-handle,
+.outline-row .outline-drag-handle *,
+.outline-row .outline-caret,
+.outline-row .status-mark,
+.outline-row .status-mark *,
+.outline-row .outline-row-actions,
+.outline-row .outline-row-actions *,
+.outline-row .outline-link-chip,
+.outline-row .outline-section-count,
+body.nav-reordering,
+body.nav-reordering * {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.sidebar .page-list li,
+.sidebar .sidebar-section-head {
+  -webkit-touch-callout: none;
+}
+.outline-row .outline-node-text,
+.sidebar input,
+.sidebar textarea,
+.sidebar select,
+.sidebar [contenteditable="true"],
+.sidebar [contenteditable="true"] *,
+.tabbar input,
+.tabbar textarea,
+.tabbar [contenteditable="true"],
+.outline-row input,
+.outline-row textarea,
+.outline-row [contenteditable="true"],
+.outline-row [contenteditable="true"] * {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Keep outline controls and content in separate columns. */
+.outline-row > .outline-drag-handle,
+.outline-row > .outline-caret,
+.outline-row > .status-mark {
+  flex-shrink: 0;
+  position: relative;
+}
+.outline-row > .outline-row-main {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+html.phone-layout .outline-row-main .outline-link-chip {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* Every row reserves the same caret column so sibling bullets and text align. */
+.outline-row > .outline-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 16px;
+  width: 16px;
+  min-width: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+html.phone-layout .outline-row > .outline-caret {
+  flex: 0 0 28px;
+  width: 28px;
+  min-width: 28px;
+  height: 32px;
+  min-height: 28px;
+}
+.outline-row > .status-mark {
+  flex: 0 0 20px;
+}
+html.phone-layout .outline-row > .status-mark {
+  flex: 0 0 28px;
+}
+.outline-row > .outline-drag-handle {
+  flex: 0 0 20px;
+  width: 20px;
+  text-align: center;
+}

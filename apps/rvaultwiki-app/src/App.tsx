@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
+import { orderIds, outlineOrderKey, readOrder, rememberOrder } from "./lib/navOrder";
 import type {
   ImportSummary,
   LinkSettings,
@@ -43,6 +44,7 @@ import { SecretAuthPrompt } from "./secretAuth";
 import { confirmDialog, isPromptDialogOpen, PromptDialogHost, promptText } from "./components/PromptDialog";
 import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown";
 import { resolveOutlineLinks, resolveSharedLink } from "./lib/outlineLinks";
+import { markOutlineSeen, outlineChangedSinceSeen, seenPointFor } from "./lib/outlineSeen";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
 
 interface Draft {
@@ -212,6 +214,8 @@ export default function App() {
   const [ui, setUi] = useState<UiState>(DEFAULT_UI);
   const [pages, setPages] = useState<PageRef[]>([]);
   const [primaryOutlines, setPrimaryOutlines] = useState<OutlineSummary[]>([]);
+  /** Bumped when a last-seen point is written, so the changed dots recompute. */
+  const [outlineSeenTick, setOutlineSeenTick] = useState(0);
   const [mountedVaults, setMountedVaults] = useState<MountedVaultView[]>([]);
   const [extraTabs, setExtraTabs] = useState<OpenTab[]>([]);
   // Updated as soon as a refresh returns, before React renders the new state.
@@ -2248,6 +2252,58 @@ export default function App() {
     [rawLinks, draft?.vaultId, primaryOutlines, mountedVaults],
   );
 
+  const changedOutlines = useMemo(() => {
+    const set = new Set<string>();
+    const activeKey = activeExtraKey && activeExtraKey.startsWith("outline:") ? activeExtraKey : null;
+    for (const o of primaryOutlines) {
+      const key = `outline:primary:${o.id}`;
+      if (key !== activeKey && outlineChangedSinceSeen(o, undefined)) set.add(key);
+    }
+    for (const mv of mountedVaults) {
+      for (const o of mv.outlines ?? []) {
+        const key = `outline:${mv.shared_vault_id}:${o.id}`;
+        if (key !== activeKey && outlineChangedSinceSeen(o, mv.shared_vault_id)) set.add(key);
+      }
+    }
+    return set;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [primaryOutlines, mountedVaults, activeExtraKey, outlineSeenTick]);
+
+  const changedOutlineIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const key of changedOutlines) set.add(key.slice(key.lastIndexOf(":") + 1));
+    return set;
+  }, [changedOutlines]);
+
+  // Opening an outline marks it seen on this device, and keeps it seen while it stays open.
+  useEffect(() => {
+    const openTab = activeExtraKey ? extraTabs.find((t) => t.key === activeExtraKey) : undefined;
+    if (!openTab || openTab.kind !== "outline") return;
+    const list = openTab.vaultId
+      ? mountedVaults.find((m) => m.shared_vault_id === openTab.vaultId)?.outlines
+      : primaryOutlines;
+    const summary = list?.find((o) => o.id === openTab.id);
+    if (!summary) return;
+    markOutlineSeen(openTab.vaultId, summary.id, seenPointFor(summary));
+    setOutlineSeenTick((n) => n + 1);
+  }, [activeExtraKey, extraTabs, primaryOutlines, mountedVaults]);
+
+  // Record the initial order and append newly seen outlines, so editing an
+  // outline never moves it and new outlines stay at the end.
+  useEffect(() => {
+    if (!vault) return;
+    const groups: [string | undefined, OutlineSummary[]][] = [
+      [vault?.vault_id, primaryOutlines ?? []],
+      ...(mountedVaults ?? []).map((mv): [string | undefined, OutlineSummary[]] => [mv.shared_vault_id, mv.outlines ?? []]),
+    ];
+    for (const [vaultId, outlines] of groups) {
+      if (!outlines.length) continue;
+      const byId = new Map(outlines.map((o) => [o.id, o]));
+      const key = outlineOrderKey(vaultId);
+      rememberOrder(key, orderIds(outlines.map((o) => o.id), readOrder(key), (id) => byId.get(id)?.created_at));
+    }
+  }, [vault, primaryOutlines, mountedVaults]);
+
   // ---------------------------------------------------------------- render
 
   if (!vault) {
@@ -2282,6 +2338,7 @@ export default function App() {
         shared: Boolean(t.vaultId),
         mountName: t.mountName,
         kind: t.kind,
+        changed: t.kind === "outline" && changedOutlines.has(t.key),
       };
     }),
   ];
@@ -2369,6 +2426,8 @@ export default function App() {
         onNewVault={compactHead ? undefined : () => void startNewVault()}
       />
       <TabBar
+        key={vault.vault_id}
+        vaultId={vault.vault_id}
         tabs={tabs}
         active={activeExtraTab ? activeExtraTab.key : ui.active_tab_page_id}
         onSelect={(id) => {
@@ -2398,6 +2457,7 @@ export default function App() {
             vaultId={vault.vault_id}
             pages={pages}
             outlines={primaryOutlines}
+            changedOutlines={changedOutlines}
             mountedVaults={mountedVaults}
             backlinks={bundle?.backlinks ?? []}
             active={activeExtraTab?.kind === "outline" ? null : (draft?.id ?? null)}
@@ -2457,6 +2517,16 @@ export default function App() {
                 const key = activeExtraTab.key;
                 setExtraTabs((prev) => prev.filter((t) => t.key !== key));
                 setActiveExtraKey((cur) => (cur === key ? null : cur));
+              }}
+              onOpenLinked={(t) => {
+                if (t.kind === "outline") {
+                  void openOutline(t.id, t.vaultId, t.title);
+                } else if (t.kind === "page") {
+                  if (t.vaultId) void openMountedPage(t.id, t.vaultId);
+                  else void openPage(t.id, { newTab: true });
+                } else if (t.kind === "node") {
+                  void openOutline(t.outlineId, t.vaultId);
+                }
               }}
             />
           ) : draft ? (
@@ -2636,6 +2706,7 @@ export default function App() {
                     value={draft.body}
                     onChange={(body) => setDraft((d) => (d ? { ...d, body } : d))}
                     links={links}
+                    changedOutlineIds={changedOutlineIds}
                     candidates={candidates}
                     onOpenLink={openResolvedLink}
                     onOpenSecret={openSecret}
@@ -2663,6 +2734,7 @@ export default function App() {
                   <PageView
                     body={draft.body}
                     links={links}
+                    changedOutlineIds={changedOutlineIds}
                     secretLabels={secretLabels}
                     onWiki={(id, newTab) => void openPage(id, { newTab })}
                     onNewPage={(name, newTab) => void openByName(name, newTab)}

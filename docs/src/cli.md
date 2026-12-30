@@ -170,7 +170,19 @@ printf '%s\n' "$SECRET" | rvaultwiki-cli --vault team.vault --key-file team.key 
 
 `edit` accepts the same `--attach-secret` options as `add`.
 
-Each saved change creates a new revision. With `--json`, read the new one from `data.node.head_rev` before making a further change to the same item. `edit` changes text only; use `status` or `move` for other changes.
+Each saved change creates a new revision. With `--json`, read the new one from `data.node.head_rev` before making a further change to the same item. `edit` can also change an item's links. `--text` is optional when you change links.
+
+- `--link <label=target>` adds a link to the item. Repeat it to add several.
+- `--clear-links` removes all existing links first. Use it alone to remove every link, or with `--link` to replace them.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --link "Docs=https://example.com" --link "Spec=Design Notes" --expect-rev rev_456
+rvaultwiki-cli --vault team.vault --key-file team.key edit node_123 --clear-links --link "Runbook=node_456" --expect-rev rev_456
+```
+
+A target can be a web address, a wiki page title, `[[Page]]`, `[[Prefix:Page]]`, or another item's ID (`node_...`). The change is saved as one `edit` revision, and the timeline shows the links before and after. Link changes use the same `--expect-rev` check as text edits. `--link` and `--clear-links` cannot be combined with `--attach-secret`.
+
+Otherwise `edit` changes text; use `status` or `move` for other changes.
 
 ### move
 

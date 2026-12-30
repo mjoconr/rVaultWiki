@@ -15,11 +15,35 @@ interface Props {
   onSecret: (id: string) => void;
   onAttachment: (id: string) => void;
   onError: (msg: string) => void;
+  /** Outline ids changed by someone else since last opened: their links get a small dot. */
+  changedOutlineIds?: Set<string>;
 }
 
 /** Rendered (read-only) page with clickable wiki links. */
 export function PageView(props: Props) {
-  const html = useMemo(() => renderMarkdown(props.body, props.links, props.secretLabels), [props.body, props.links, props.secretLabels]);
+  const html = useMemo(() => {
+    const rendered = renderMarkdown(props.body, props.links, props.secretLabels);
+    const changed = props.changedOutlineIds;
+    if (!changed || changed.size === 0 || typeof DOMParser === "undefined") return rendered;
+    const doc = new DOMParser().parseFromString(rendered, "text/html");
+    for (const a of Array.from(doc.querySelectorAll("a[href]"))) {
+      const href = a.getAttribute("href") ?? "";
+      let id: string | undefined;
+      if (href.startsWith("wikishared:")) {
+        const l = props.links[Number(href.slice("wikishared:".length))];
+        if (l?.resolved?.kind === "outline") id = l.resolved.id;
+      } else if (href.startsWith("wiki:")) {
+        id = href.slice("wiki:".length);
+      }
+      if (id && changed.has(id)) {
+        const dot = doc.createElement("span");
+        dot.className = "outline-changed-dot";
+        dot.title = "This outline changed since you last looked";
+        a.appendChild(dot);
+      }
+    }
+    return doc.body.innerHTML;
+  }, [props.body, props.links, props.secretLabels, props.changedOutlineIds]);
   const root = useRef<HTMLDivElement>(null);
 
   // Load encrypted attachment images on demand.
