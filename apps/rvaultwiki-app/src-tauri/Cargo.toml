@@ -62,7 +62,32 @@ keyring = { version = "3", features = ["apple-native"] }
 # Touch ID / Apple Watch (with Mac-password fallback) before the stored key is
 # used. Same objc2 / block2 versions Tauri already pulls in.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSError",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSGeometry",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSOperation",
+    "block2",
+] }
+# Image drops from any app (see drag_drop_macos.rs).
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSFilePromiseReceiver",
+    "NSImageRep",
+    "NSBitmapImageRep",
+    "NSGraphics",
+    "block2",
+] }
 objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }
 block2 = "0.6"
 

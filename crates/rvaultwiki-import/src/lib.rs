@@ -87,6 +87,7 @@ pub fn mime_for_name(name: &str) -> &'static str {
         "gif" => "image/gif",
         "tif" | "tiff" => "image/tiff",
         "heic" => "image/heic",
+        "heif" => "image/heif",
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",

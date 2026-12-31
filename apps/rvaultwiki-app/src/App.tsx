@@ -1850,13 +1850,25 @@ export default function App() {
     }
   }, [draft, flush, refreshPages, toast]);
 
+  /** Text waiting to go into the editor once it is showing again (after Preview). */
+  const pendingInsert = useRef<string[]>([]);
   const insert = useCallback(
     (text: string) => {
       setPreview(false);
-      requestAnimationFrame(() => editor.current?.insertReference(text));
+      requestAnimationFrame(() => {
+        if (editor.current) editor.current.insertReference(text);
+        // Preview hides the editor, so it may not be mounted yet: insert once it is.
+        else pendingInsert.current.push(text);
+      });
     },
     [],
   );
+  useEffect(() => {
+    if (preview || pendingInsert.current.length === 0 || !editor.current) return;
+    const texts = pendingInsert.current;
+    pendingInsert.current = [];
+    for (const t of texts) editor.current.insertReference(t);
+  });
 
   /**
    * "Paste as Secret": the selection (or the clipboard) becomes a new secret on
