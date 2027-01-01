@@ -280,7 +280,7 @@ pub fn relocate_moved_container(reg: &mut Registry, vault_dir: &Path) -> bool {
             rejected.insert(stored.clone());
         }
     }
-    moved.sort_by(|a, b| b.2.last_opened.cmp(&a.2.last_opened));
+    moved.sort_by_key(|a| std::cmp::Reverse(a.2.last_opened));
 
     let mut recovered: BTreeMap<String, Entry> = BTreeMap::new();
     for (stored, new, entry) in moved {
