@@ -132,9 +132,15 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     // Keep the local copy fresh so the `AGENTS.md` wiki page (served as MCP
     // initialize instructions) and cached reads follow wiki/app edits without
-    // requiring a tool call first.
+    // requiring a tool call first. New outline revisions pulled from sync (for
+    // example edits Mike makes in the app) notify the outline owner through
+    // the configured notifier. The cursor is persisted so restarts do not
+    // replay old history or miss edits made while the service was down.
     {
         let sync_cfg = Arc::clone(&cfg);
+        let cursor_path = cfg.oauth_db.with_file_name("notify-cursor");
+        let bg_notifier = handler.notifier.clone();
+        let bg_audit = Arc::clone(&audit);
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
             loop {
@@ -143,6 +149,36 @@ async fn run(cli: Cli) -> Result<(), String> {
                     let (_report, warning) = session.sync_explicit().await;
                     if let Some(warning) = warning {
                         eprintln!("rvaultwiki-mcp: background sync: {warning}");
+                        continue;
+                    }
+                    if let Ok(read) = VaultSession::open_for_manual_sync(&sync_cfg).await {
+                        let last = read_notify_cursor(&cursor_path);
+                        let result = match last {
+                            Some(cursor) => read.vault.outline_changes_since(None, Some(cursor)),
+                            None => read.vault.outline_changes_since(None, Some(u64::MAX)),
+                        };
+                        match result {
+                            Ok(changes) => {
+                                if last.is_some() && !changes.changes.is_empty() {
+                                    let mut outlines: Vec<String> = changes
+                                        .changes
+                                        .iter()
+                                        .map(|rev| rev.outline_id.clone())
+                                        .collect();
+                                    outlines.sort();
+                                    outlines.dedup();
+                                    if let Some(notifier) = &bg_notifier {
+                                        for outline in outlines {
+                                            notifier.spawn_notify(outline, Arc::clone(&bg_audit));
+                                        }
+                                    }
+                                }
+                                write_notify_cursor(&cursor_path, changes.cursor);
+                            }
+                            Err(error) => {
+                                eprintln!("rvaultwiki-mcp: change scan failed: {error}");
+                            }
+                        }
                     }
                 }
             }
@@ -162,6 +198,29 @@ async fn run(cli: Cli) -> Result<(), String> {
         .await
         .map_err(|e| format!("server error: {e}"))?;
     Ok(())
+}
+
+fn read_notify_cursor(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn write_notify_cursor(path: &std::path::Path, cursor: u64) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(path) {
+        let _ = writeln!(file, "{cursor}");
+    }
 }
 
 #[tokio::main]

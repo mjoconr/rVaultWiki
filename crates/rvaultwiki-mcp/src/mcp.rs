@@ -98,6 +98,8 @@ pub struct OutlineAddReq {
     before: Option<String>,
     /// Insert after this sibling node ID.
     after: Option<String>,
+    /// Optional author label for local machine clients; omit to use the server author.
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -112,6 +114,8 @@ pub struct OutlineEditReq {
     links: Option<Vec<String>>,
     /// Remove existing links before adding links.
     clear_links: Option<bool>,
+    /// Optional author label for local machine clients; omit to use the server author.
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -122,6 +126,8 @@ pub struct OutlineStatusReq {
     status: String,
     /// Current head_rev.
     expect_rev: String,
+    /// Optional author label for local machine clients; omit to use the server author.
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -136,12 +142,16 @@ pub struct OutlineMoveReq {
     before: Option<String>,
     /// Place after this sibling node ID.
     after: Option<String>,
+    /// Optional author label for local machine clients; omit to use the server author.
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct OutlineIdReq {
     /// Node ID (node_...).
     id: String,
+    /// Optional author label for local machine clients; omit to use the server author.
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -192,6 +202,8 @@ pub struct PageCreateReq {
     title: String,
     /// Markdown body; empty if omitted.
     body: Option<String>,
+    /// Optional author label for local machine clients (not stored on pages).
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -204,6 +216,8 @@ pub struct PageEditReq {
     body: Option<String>,
     /// Text appended as a new line instead of replacing the body.
     append: Option<String>,
+    /// Optional author label for local machine clients (not stored on pages).
+    author: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -212,6 +226,8 @@ pub struct PageDeleteReq {
     page: String,
     /// Only delete if the page is still at this rev.
     expect_rev: Option<String>,
+    /// Optional author label for local machine clients (not stored on pages).
+    author: Option<String>,
 }
 
 fn ok(data: Value) -> String {
@@ -496,7 +512,13 @@ impl McpHandler {
         }
     }
 
-    async fn write_with<F>(&self, tool: &str, target: &str, f: F) -> String
+    async fn write_with<F>(
+        &self,
+        tool: &str,
+        target: &str,
+        author_override: Option<&str>,
+        f: F,
+    ) -> String
     where
         F: FnOnce(&mut Vault, &str) -> Result<(Value, Vec<String>), String>,
     {
@@ -510,7 +532,11 @@ impl McpHandler {
         }
         let result = async {
             let mut session = VaultSession::open_for_write(&self.cfg).await?;
-            let (mut value, outlines) = f(&mut session.vault, &self.cfg.author)?;
+            let author = author_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.cfg.author);
+            let (mut value, outlines) = f(&mut session.vault, author)?;
             let (sync_report, sync_warning) = session.sync_after_write().await;
             if let Some(obj) = value.as_object_mut() {
                 if let Some(report) = &sync_report {
@@ -637,22 +663,28 @@ impl McpHandler {
     )]
     async fn outline_add(&self, Parameters(req): Parameters<OutlineAddReq>) -> String {
         let target = req.parent.clone().unwrap_or_else(|| "root".into());
-        self.write_with("outline_add", &target, |vault, author| {
-            let status = parse_status(req.status.as_deref().unwrap_or("open"))?;
-            let links = parse_links(&req.links.unwrap_or_default())?;
-            let outcome = vault
-                .add_outline_node(
-                    req.parent.as_deref(),
-                    &req.text,
-                    status,
-                    author,
-                    links,
-                    req.before.as_deref(),
-                    req.after.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-            outcome_to_value(outcome)
-        })
+        let author = req.author.clone();
+        self.write_with(
+            "outline_add",
+            &target,
+            author.as_deref(),
+            |vault, author| {
+                let status = parse_status(req.status.as_deref().unwrap_or("open"))?;
+                let links = parse_links(&req.links.unwrap_or_default())?;
+                let outcome = vault
+                    .add_outline_node(
+                        req.parent.as_deref(),
+                        &req.text,
+                        status,
+                        author,
+                        links,
+                        req.before.as_deref(),
+                        req.after.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                outcome_to_value(outcome)
+            },
+        )
         .await
     }
 
@@ -661,45 +693,51 @@ impl McpHandler {
     )]
     async fn outline_edit(&self, Parameters(req): Parameters<OutlineEditReq>) -> String {
         let target = req.id.clone();
-        self.write_with("outline_edit", &target, |vault, author| {
-            let current = vault
-                .outline_node(&req.id)
-                .cloned()
-                .ok_or_else(|| format!("outline node not found: {}", req.id))?;
-            let outline_id = current.outline_id.clone();
-            let links_provided = req.links.as_ref().is_some_and(|v| !v.is_empty())
-                || req.clear_links.unwrap_or(false);
-            let outcome = if links_provided {
-                let added = parse_links(&req.links.unwrap_or_default())?;
-                let mut next_links = if req.clear_links.unwrap_or(false) {
-                    Vec::new()
+        let author = req.author.clone();
+        self.write_with(
+            "outline_edit",
+            &target,
+            author.as_deref(),
+            |vault, author| {
+                let current = vault
+                    .outline_node(&req.id)
+                    .cloned()
+                    .ok_or_else(|| format!("outline node not found: {}", req.id))?;
+                let outline_id = current.outline_id.clone();
+                let links_provided = req.links.as_ref().is_some_and(|v| !v.is_empty())
+                    || req.clear_links.unwrap_or(false);
+                let outcome = if links_provided {
+                    let added = parse_links(&req.links.unwrap_or_default())?;
+                    let mut next_links = if req.clear_links.unwrap_or(false) {
+                        Vec::new()
+                    } else {
+                        current.links.clone()
+                    };
+                    next_links.extend(added);
+                    vault
+                        .set_outline_links(
+                            &req.id,
+                            req.text.as_deref(),
+                            next_links,
+                            author,
+                            Some(&req.expect_rev),
+                        )
+                        .map_err(|e| e.to_string())?
                 } else {
-                    current.links.clone()
+                    let text = req.text.as_deref().ok_or_else(|| {
+                        "nothing to change: pass text, links or clear_links".to_string()
+                    })?;
+                    vault
+                        .edit_outline_node(&req.id, text, author, Some(&req.expect_rev))
+                        .map_err(|e| e.to_string())?
                 };
-                next_links.extend(added);
-                vault
-                    .set_outline_links(
-                        &req.id,
-                        req.text.as_deref(),
-                        next_links,
-                        author,
-                        Some(&req.expect_rev),
-                    )
-                    .map_err(|e| e.to_string())?
-            } else {
-                let text = req.text.as_deref().ok_or_else(|| {
-                    "nothing to change: pass text, links or clear_links".to_string()
-                })?;
-                vault
-                    .edit_outline_node(&req.id, text, author, Some(&req.expect_rev))
-                    .map_err(|e| e.to_string())?
-            };
-            let (value, mut outlines) = outcome_to_value(outcome)?;
-            if outlines.is_empty() {
-                outlines.push(outline_id);
-            }
-            Ok((value, outlines))
-        })
+                let (value, mut outlines) = outcome_to_value(outcome)?;
+                if outlines.is_empty() {
+                    outlines.push(outline_id);
+                }
+                Ok((value, outlines))
+            },
+        )
         .await
     }
 
@@ -708,21 +746,27 @@ impl McpHandler {
     )]
     async fn outline_status(&self, Parameters(req): Parameters<OutlineStatusReq>) -> String {
         let target = req.id.clone();
-        self.write_with("outline_status", &target, |vault, author| {
-            let outline_id = vault
-                .outline_node(&req.id)
-                .map(|n| n.outline_id.clone())
-                .ok_or_else(|| format!("outline node not found: {}", req.id))?;
-            let status = parse_status(&req.status)?;
-            let outcome = vault
-                .set_outline_status(&req.id, status, author, Some(&req.expect_rev))
-                .map_err(|e| e.to_string())?;
-            let (value, mut outlines) = outcome_to_value(outcome)?;
-            if outlines.is_empty() {
-                outlines.push(outline_id);
-            }
-            Ok((value, outlines))
-        })
+        let author = req.author.clone();
+        self.write_with(
+            "outline_status",
+            &target,
+            author.as_deref(),
+            |vault, author| {
+                let outline_id = vault
+                    .outline_node(&req.id)
+                    .map(|n| n.outline_id.clone())
+                    .ok_or_else(|| format!("outline node not found: {}", req.id))?;
+                let status = parse_status(&req.status)?;
+                let outcome = vault
+                    .set_outline_status(&req.id, status, author, Some(&req.expect_rev))
+                    .map_err(|e| e.to_string())?;
+                let (value, mut outlines) = outcome_to_value(outcome)?;
+                if outlines.is_empty() {
+                    outlines.push(outline_id);
+                }
+                Ok((value, outlines))
+            },
+        )
         .await
     }
 
@@ -731,38 +775,45 @@ impl McpHandler {
     )]
     async fn outline_move(&self, Parameters(req): Parameters<OutlineMoveReq>) -> String {
         let target = req.id.clone();
-        self.write_with("outline_move", &target, |vault, author| {
-            let old_outline = vault
-                .outline_node(&req.id)
-                .map(|n| n.outline_id.clone())
-                .ok_or_else(|| format!("outline node not found: {}", req.id))?;
-            let outcome = vault
-                .move_outline_node(
-                    &req.id,
-                    &req.parent,
-                    req.before.as_deref(),
-                    req.after.as_deref(),
-                    author,
-                    Some(&req.expect_rev),
-                )
-                .map_err(|e| e.to_string())?;
-            let (value, mut outlines) = outcome_to_value(outcome)?;
-            if let Some(obj) = value.as_object() {
-                if let Some(new_outline) = obj
-                    .get("node")
-                    .and_then(|n| n.get("outline_id"))
-                    .and_then(Value::as_str)
-                {
-                    if new_outline != old_outline && !outlines.iter().any(|o| o == new_outline) {
-                        outlines.push(new_outline.to_string());
+        let author = req.author.clone();
+        self.write_with(
+            "outline_move",
+            &target,
+            author.as_deref(),
+            |vault, author| {
+                let old_outline = vault
+                    .outline_node(&req.id)
+                    .map(|n| n.outline_id.clone())
+                    .ok_or_else(|| format!("outline node not found: {}", req.id))?;
+                let outcome = vault
+                    .move_outline_node(
+                        &req.id,
+                        &req.parent,
+                        req.before.as_deref(),
+                        req.after.as_deref(),
+                        author,
+                        Some(&req.expect_rev),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let (value, mut outlines) = outcome_to_value(outcome)?;
+                if let Some(obj) = value.as_object() {
+                    if let Some(new_outline) = obj
+                        .get("node")
+                        .and_then(|n| n.get("outline_id"))
+                        .and_then(Value::as_str)
+                    {
+                        if new_outline != old_outline && !outlines.iter().any(|o| o == new_outline)
+                        {
+                            outlines.push(new_outline.to_string());
+                        }
                     }
                 }
-            }
-            if outlines.is_empty() {
-                outlines.push(old_outline);
-            }
-            Ok((value, outlines))
-        })
+                if outlines.is_empty() {
+                    outlines.push(old_outline);
+                }
+                Ok((value, outlines))
+            },
+        )
         .await
     }
 
@@ -771,40 +822,52 @@ impl McpHandler {
     )]
     async fn outline_delete(&self, Parameters(req): Parameters<OutlineIdReq>) -> String {
         let target = req.id.clone();
-        self.write_with("outline_delete", &target, |vault, author| {
-            let outline_id = vault
-                .outline_node(&req.id)
-                .map(|n| n.outline_id.clone())
-                .ok_or_else(|| format!("outline node not found: {}", req.id))?;
-            let outcome = vault
-                .delete_outline_node(&req.id, author)
-                .map_err(|e| e.to_string())?;
-            let (value, mut outlines) = outcome_to_value(outcome)?;
-            if outlines.is_empty() {
-                outlines.push(outline_id);
-            }
-            Ok((value, outlines))
-        })
+        let author = req.author.clone();
+        self.write_with(
+            "outline_delete",
+            &target,
+            author.as_deref(),
+            |vault, author| {
+                let outline_id = vault
+                    .outline_node(&req.id)
+                    .map(|n| n.outline_id.clone())
+                    .ok_or_else(|| format!("outline node not found: {}", req.id))?;
+                let outcome = vault
+                    .delete_outline_node(&req.id, author)
+                    .map_err(|e| e.to_string())?;
+                let (value, mut outlines) = outcome_to_value(outcome)?;
+                if outlines.is_empty() {
+                    outlines.push(outline_id);
+                }
+                Ok((value, outlines))
+            },
+        )
         .await
     }
 
     #[tool(description = "Restore a soft-deleted outline item.")]
     async fn outline_restore(&self, Parameters(req): Parameters<OutlineIdReq>) -> String {
         let target = req.id.clone();
-        self.write_with("outline_restore", &target, |vault, author| {
-            let outline_id = vault
-                .outline_node(&req.id)
-                .map(|n| n.outline_id.clone())
-                .ok_or_else(|| format!("outline node not found: {}", req.id))?;
-            let outcome = vault
-                .restore_outline_node(&req.id, author)
-                .map_err(|e| e.to_string())?;
-            let (value, mut outlines) = outcome_to_value(outcome)?;
-            if outlines.is_empty() {
-                outlines.push(outline_id);
-            }
-            Ok((value, outlines))
-        })
+        let author = req.author.clone();
+        self.write_with(
+            "outline_restore",
+            &target,
+            author.as_deref(),
+            |vault, author| {
+                let outline_id = vault
+                    .outline_node(&req.id)
+                    .map(|n| n.outline_id.clone())
+                    .ok_or_else(|| format!("outline node not found: {}", req.id))?;
+                let outcome = vault
+                    .restore_outline_node(&req.id, author)
+                    .map_err(|e| e.to_string())?;
+                let (value, mut outlines) = outcome_to_value(outcome)?;
+                if outlines.is_empty() {
+                    outlines.push(outline_id);
+                }
+                Ok((value, outlines))
+            },
+        )
         .await
     }
 
@@ -968,13 +1031,19 @@ impl McpHandler {
     #[tool(description = "Create a wiki page. Titles must be unique ignoring case.")]
     async fn page_create(&self, Parameters(req): Parameters<PageCreateReq>) -> String {
         let target = req.title.clone();
-        self.write_with("page_create", &target, |vault, _author| {
-            let body = req.body.unwrap_or_default();
-            let page = vault
-                .create_page(&req.title, &body)
-                .map_err(|e| e.to_string())?;
-            Ok((page_detail(vault, &page), Vec::new()))
-        })
+        let author = req.author.clone();
+        self.write_with(
+            "page_create",
+            &target,
+            author.as_deref(),
+            |vault, _author| {
+                let body = req.body.unwrap_or_default();
+                let page = vault
+                    .create_page(&req.title, &body)
+                    .map_err(|e| e.to_string())?;
+                Ok((page_detail(vault, &page), Vec::new()))
+            },
+        )
         .await
     }
 
@@ -985,7 +1054,8 @@ impl McpHandler {
         let body_edit = req.body.is_some();
         let append_edit = req.append.is_some();
         let target = req.page.clone();
-        self.write_with("page_edit", &target, |vault, _author| {
+        let author = req.author.clone();
+        self.write_with("page_edit", &target, author.as_deref(), |vault, _author| {
             if body_edit && append_edit {
                 return Err("pass either body or append, not both".into());
             }
@@ -1031,7 +1101,8 @@ impl McpHandler {
     )]
     async fn page_delete(&self, Parameters(req): Parameters<PageDeleteReq>) -> String {
         let target = req.page.clone();
-        self.write_with("page_delete", &target, |vault, _author| {
+        let author = req.author.clone();
+        self.write_with("page_delete", &target, author.as_deref(), |vault, _author| {
             let current = find_page(vault, &req.page)?.clone();
             if let Some(expected) = req.expect_rev.as_deref() {
                 if current.content_rev() != expected.trim() {
@@ -1102,6 +1173,7 @@ mod tests {
             allowed_hosts: vec!["127.0.0.1".to_string()],
             oauth_client_id: "client".to_string(),
             oauth_client_secret: "x".repeat(32),
+            agent_clients: Vec::new(),
             oauth_redirect_uris: vec!["http://127.0.0.1:8787/callback".to_string()],
             operator_name: "operator".to_string(),
             operator_password_hash: "$argon2id$test".to_string(),
@@ -1141,6 +1213,7 @@ mod tests {
                     links: None,
                     before: None,
                     after: None,
+                    author: None,
                 }))
                 .await,
         );
@@ -1157,10 +1230,12 @@ mod tests {
                     links: Some(vec!["Docs=https://example.com".to_string()]),
                     before: None,
                     after: None,
+                    author: Some("agent-comms".to_string()),
                 }))
                 .await,
         );
         assert_eq!(child["ok"], true, "{child}");
+        assert_eq!(child["data"]["node"]["author"], "agent-comms");
         let child_id = child["data"]["node"]["id"].as_str().unwrap().to_string();
         let child_rev = child["data"]["node"]["head_rev"]
             .as_str()
@@ -1175,6 +1250,7 @@ mod tests {
                     text: Some("Task one updated".to_string()),
                     links: None,
                     clear_links: None,
+                    author: None,
                 }))
                 .await,
         );
@@ -1192,6 +1268,7 @@ mod tests {
                     text: Some("stale edit".to_string()),
                     links: None,
                     clear_links: None,
+                    author: None,
                 }))
                 .await,
         );
@@ -1207,6 +1284,7 @@ mod tests {
                     id: child_id.clone(),
                     status: "done".to_string(),
                     expect_rev: rev2,
+                    author: None,
                 }))
                 .await,
         );
@@ -1247,6 +1325,7 @@ mod tests {
                 .page_create(Parameters(PageCreateReq {
                     title: "Notes".to_string(),
                     body: Some("hello".to_string()),
+                    author: None,
                 }))
                 .await,
         );
@@ -1260,6 +1339,7 @@ mod tests {
                     expect_rev: page_rev,
                     body: None,
                     append: Some("world".to_string()),
+                    author: None,
                 }))
                 .await,
         );
@@ -1297,6 +1377,7 @@ mod tests {
                 .page_create(Parameters(PageCreateReq {
                     title: "AGENTS.md".to_string(),
                     body: Some("# Agent outline first\nv1".to_string()),
+                    author: None,
                 }))
                 .await,
         );
@@ -1315,6 +1396,7 @@ mod tests {
                     expect_rev: rules_rev,
                     body: Some("# Agent outline first\nv2".to_string()),
                     append: None,
+                    author: None,
                 }))
                 .await,
         );

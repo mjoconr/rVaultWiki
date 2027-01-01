@@ -120,12 +120,29 @@ pub async fn build_oauth(
             grant_types: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
             redirect_uris: cfg.oauth_redirect_uris.clone(),
             allowed_scopes: scopes.clone(),
-            default_scopes: scopes,
+            default_scopes: scopes.clone(),
             name: Some("Grok Bot".to_string()),
             registration: None,
         })
         .await
         .map_err(|e| format!("cannot register OAuth client: {e}"))?;
+    for (name, secret) in &cfg.agent_clients {
+        server
+            .register_client(Client {
+                client_id: ClientId::new(name.clone()),
+                auth: ClientAuth::ConfidentialSecretHash {
+                    hash: SecretHash::sha256(secret),
+                },
+                grant_types: vec![GrantType::ClientCredentials],
+                redirect_uris: Vec::new(),
+                allowed_scopes: scopes.clone(),
+                default_scopes: scopes.clone(),
+                name: Some(format!("Agent {name}")),
+                registration: None,
+            })
+            .await
+            .map_err(|e| format!("cannot register agent OAuth client {name}: {e}"))?;
+    }
 
     // Reclaim expired codes, tokens, spent refresh records and barriers.
     {
@@ -575,7 +592,12 @@ pub async fn require_bearer(
     }
     match ctx.server.introspect(&token).await {
         Ok(Some(record))
-            if record.client_id.as_str() == ctx.cfg.oauth_client_id
+            if (record.client_id.as_str() == ctx.cfg.oauth_client_id
+                || ctx
+                    .cfg
+                    .agent_clients
+                    .iter()
+                    .any(|(name, _)| name == record.client_id.as_str()))
                 && (record.resource.is_empty()
                     || record.resource.iter().any(|r| r == &ctx.cfg.resource_url())) =>
         {

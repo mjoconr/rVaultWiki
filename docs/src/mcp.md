@@ -16,6 +16,17 @@ The server is both the OAuth 2.1 authorization server and the resource server:
 
 Every request to `/mcp`, including `initialize` and `tools/list`, requires a live Bearer token. The server publishes OAuth authorization-server metadata (`/.well-known/oauth-authorization-server`) and protected-resource metadata (`/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`).
 
+### Machine clients for local agents
+
+Local agents that should use MCP instead of a local vault copy can be registered as OAuth `client_credentials` clients through `RVAULTWIKI_MCP_AGENT_CLIENTS_FILE`. Each line registers one client whose client ID is also the agent's author label:
+
+```text
+agent-comms=<32+ character secret>
+net-ops=<32+ character secret>
+```
+
+An agent exchanges its client ID/secret at the token endpoint for a short-lived Bearer token (`grant_type=client_credentials`) and calls `/mcp` with `Authorization: Bearer …`. Write tools accept an optional `author` field so the agent's name is recorded on outline revisions (`RVAULTWIKI_MCP_AUTHOR` is used when omitted). Secrets stay in the host's secret storage; never put them in a vault page or repository.
+
 Generate the operator password hash by piping a 12+ character password to the binary:
 
 ```bash
@@ -36,6 +47,7 @@ Set the resulting PHC string (starting `$argon2`) as `RVAULTWIKI_MCP_OPERATOR_PA
 | `RVAULTWIKI_MCP_ALLOWED_HOSTS` | Optional extra comma-separated HTTP `Host` values accepted by the MCP transport |
 | `RVAULTWIKI_MCP_OAUTH_CLIENT_ID` | Pre-registered OAuth client ID (default `grok-bot`) |
 | `RVAULTWIKI_MCP_OAUTH_CLIENT_SECRET` (or `_FILE`) | Pre-registered client secret (at least 32 characters) |
+| `RVAULTWIKI_MCP_AGENT_CLIENTS_FILE` | Optional file of machine clients for local agents, one `agent-name=secret` per line (secret 32+ chars; mode 0600/0640) |
 | `RVAULTWIKI_MCP_OAUTH_REDIRECT_URIS` | Optional comma-separated exact redirect URIs; defaults to the common Grok connector callbacks |
 | `RVAULTWIKI_MCP_OPERATOR_NAME` | Operator subject name shown in the OAuth store/audit (default `operator`) |
 | `RVAULTWIKI_MCP_OPERATOR_PASSWORD_HASH` (or `_FILE`) | Argon2 PHC hash of the operator password |
@@ -50,7 +62,7 @@ A variable ending `_FILE` names a file whose trimmed contents are used instead o
 
 ### Optional update notification
 
-After a successful outline write and sync, the server can POST a fixed-shape JSON body `{"outline":"node_<uuid>"}` asynchronously to a notifier. The notification carries only the outline root node id; no page text, labels, secrets or vault ids. A notification failure never affects the wiki write.
+After a successful outline write and sync, and also when the background sync detects new outline revisions pulled from another device (for example edits made in the app), the server can POST a fixed-shape JSON body `{"outline":"node_<uuid>"}` asynchronously to a notifier. The notification carries only the outline root node id; no page text, labels, secrets or vault ids. A notification failure never affects the wiki write. A persisted arrival cursor (`notify-cursor` beside the OAuth database) prevents history replay on restart and catches edits synced while the service was down.
 
 | Variable | Meaning |
 |---|---|

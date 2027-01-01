@@ -1,7 +1,7 @@
 //! Environment/CLI configuration for the rVaultWiki MCP server.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use url::Url;
@@ -25,6 +25,9 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     pub oauth_client_id: String,
     pub oauth_client_secret: String,
+    /// Machine clients for local agents, using OAuth client_credentials:
+    /// (client_id/author name, secret).
+    pub agent_clients: Vec<(String, String)>,
     pub oauth_redirect_uris: Vec<String>,
     pub operator_name: String,
     pub operator_password_hash: String,
@@ -176,6 +179,10 @@ impl Config {
 
         let operator_name =
             env_trimmed("RVAULTWIKI_MCP_OPERATOR_NAME").unwrap_or_else(|| "operator".to_string());
+        let agent_clients = match env_path("RVAULTWIKI_MCP_AGENT_CLIENTS_FILE") {
+            Some(path) => parse_agent_clients(&path, &oauth_client_id)?,
+            None => Vec::new(),
+        };
         let operator_password_hash = env_or_file_required("RVAULTWIKI_MCP_OPERATOR_PASSWORD_HASH")?;
         if !operator_password_hash.starts_with("$argon2") {
             return Err("RVAULTWIKI_MCP_OPERATOR_PASSWORD_HASH must be an Argon2 PHC string (use `rvaultwiki-mcp hash-password`)".into());
@@ -242,6 +249,7 @@ impl Config {
             allowed_hosts,
             oauth_client_id,
             oauth_client_secret,
+            agent_clients,
             oauth_redirect_uris,
             operator_name,
             operator_password_hash,
@@ -256,6 +264,62 @@ impl Config {
     pub fn resource_url(&self) -> String {
         format!("{}/mcp", self.public_url)
     }
+}
+
+fn parse_agent_clients(path: &Path, grok_client_id: &str) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, secret)) = line.split_once('=') else {
+            return Err(format!(
+                "{}:{}: expected agent-name=secret",
+                path.display(),
+                idx + 1
+            ));
+        };
+        let name = name.trim();
+        let secret = secret.trim();
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!(
+                "{}:{}: invalid agent client name {name:?}",
+                path.display(),
+                idx + 1
+            ));
+        }
+        if name == grok_client_id {
+            return Err(format!(
+                "{}:{}: agent client name {name:?} collides with the Grok client id",
+                path.display(),
+                idx + 1
+            ));
+        }
+        if secret.len() < 32 {
+            return Err(format!(
+                "{}:{}: secret for {name:?} must be at least 32 characters",
+                path.display(),
+                idx + 1
+            ));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(format!(
+                "{}:{}: duplicate agent client {name:?}",
+                path.display(),
+                idx + 1
+            ));
+        }
+        out.push((name.to_string(), secret.to_string()));
+    }
+    Ok(out)
 }
 
 pub fn decode_hex(text: &str) -> Option<Vec<u8>> {
