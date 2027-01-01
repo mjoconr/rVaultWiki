@@ -271,6 +271,129 @@ function indexTree(roots: OutlineTreeNode[]): FlatIndex {
   return { byId, parentOf, siblingsOf, allIds, childrenOf };
 }
 
+/** Places held updates beside the title without changing the header's layout. */
+function OutlineUpdatesPill({ count, onApply }: { count: number; onApply: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
+    const pill = ref.current;
+    const group = pill?.parentElement;
+    if (!pill || !group) return;
+    const headings = () =>
+      Array.from(group.querySelectorAll<HTMLElement>(":scope > .shared-badge, :scope > .outline-title"));
+    const clearMasks = (elements: HTMLElement[]) => {
+      for (const el of elements) {
+        el.style.removeProperty("mask-image");
+        el.style.removeProperty("-webkit-mask-image");
+      }
+    };
+    let masked: HTMLElement[] = [];
+    const resize = new ResizeObserver(() => place());
+
+    function place() {
+      if (!pill || !group) return;
+      clearMasks(masked);
+      masked = [];
+      pill.classList.remove("is-compact");
+      const g = group.getBoundingClientRect();
+      const elements = headings();
+      const anchor = elements[elements.length - 1];
+      const height = pill.offsetHeight;
+      const gap = document.documentElement.classList.contains("phone-layout") ? 6 : 8;
+      const lines: { right: number; center: number; top: number; bottom: number }[] = [];
+      if (anchor) {
+        const range = document.createRange();
+        range.selectNodeContents(anchor);
+        for (const r of Array.from(range.getClientRects())) {
+          if (!r.width || !r.height) continue;
+          const center = (r.top + r.bottom) / 2;
+          const line = lines.find((l) => {
+            const overlap = Math.min(l.bottom, r.bottom) - Math.max(l.top, r.top);
+            return overlap > Math.min(l.bottom - l.top, r.height) / 2;
+          });
+          if (line) line.right = Math.max(line.right, r.right);
+          else lines.push({ right: r.right, center, top: r.top, bottom: r.bottom });
+        }
+      }
+      const findSpace = () =>
+        [...lines].reverse().find((l) => Math.max(0, l.right - g.left + gap) + pill.offsetWidth <= g.width);
+      let line = findSpace();
+      if (lines.length > 0 && !line) {
+        // Use a smaller label when the title leaves little room, especially on iPhone.
+        pill.classList.add("is-compact");
+        line = findSpace();
+      }
+      const width = pill.offsetWidth;
+      const fits = lines.length === 0 || line !== undefined;
+      line ??= lines[0];
+      const maxLeft = Math.max(0, g.width - width);
+      const left = fits ? (line ? Math.max(0, line.right - g.left + gap) : 0) : maxLeft;
+      const center = line ? line.center - g.top : g.height / 2;
+      const top =
+        g.height < height
+          ? (g.height - height) / 2
+          : Math.max(0, Math.min(center - height / 2, g.height - height));
+      pill.style.left = `${left}px`;
+      pill.style.top = `${top}px`;
+
+      if (!fits) {
+        for (const el of elements) {
+          const r = el.getBoundingClientRect();
+          const x = g.left + left - r.left;
+          const y1 = g.top + top - r.top;
+          const y2 = y1 + height;
+          if (r.right <= g.left + left || r.left >= g.left + left + width || y2 <= 0 || y1 >= r.height) continue;
+          // Hide only the part behind the pill; masking does not change layout.
+          const mask = [
+            `linear-gradient(to right, #000 ${Math.max(0, x - 10)}px, transparent ${Math.max(0, x - 2)}px)`,
+            `linear-gradient(to bottom, #000 ${y1}px, transparent ${y1}px)`,
+            `linear-gradient(to bottom, transparent ${y2}px, #000 ${y2}px)`,
+          ].join(", ");
+          el.style.setProperty("mask-image", mask);
+          el.style.setProperty("-webkit-mask-image", mask);
+          masked.push(el);
+        }
+      }
+    }
+
+    const observe = () => {
+      resize.disconnect();
+      resize.observe(group);
+      resize.observe(pill);
+      headings().forEach((el) => resize.observe(el));
+    };
+    place();
+    observe();
+    const mutations = new MutationObserver(() => {
+      observe();
+      place();
+    });
+    mutations.observe(group, { childList: true, subtree: true, characterData: true });
+    return () => {
+      resize.disconnect();
+      mutations.disconnect();
+      clearMasks(masked);
+    };
+  }, [count]);
+
+  const label = `${count} update${count === 1 ? "" : "s"} waiting`;
+  return (
+    <button
+      ref={ref}
+      type="button"
+      className="outline-updates-pill"
+      title={label}
+      aria-label={label}
+      onMouseDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={onApply}
+    >
+      <span className="outline-updates-full">{label}</span>
+      <span className="outline-updates-compact" aria-hidden="true">↻ {count}</span>
+    </button>
+  );
+}
+
 export function OutlineView(p: Props) {
   const collapseKey = `rvw.outline.collapsed.${p.vaultId ?? "primary"}.${p.outlineId}`;
   const [tree, setTree] = useState<OutlineTree | null>(null);
@@ -399,14 +522,7 @@ export function OutlineView(p: Props) {
     const c = sc.getBoundingClientRect();
     const vv = window.visualViewport;
     const bar = sc.parentElement?.querySelector<HTMLElement>(".outline-edit-bar");
-    const pill = sc.querySelector<HTMLElement>(".outline-updates-pill");
     const containerTop = c.top + sc.clientTop;
-    let stickyBottom: number | null = null;
-    if (pill) {
-      const pr = pill.getBoundingClientRect();
-      // The pill only covers rows once it sticks to the top of the container.
-      if (pr.top <= containerTop + 8) stickyBottom = pr.bottom;
-    }
     return {
       rowTop: r.top,
       rowBottom: r.bottom,
@@ -415,7 +531,6 @@ export function OutlineView(p: Props) {
       viewportTop: vv?.offsetTop ?? 0,
       viewportHeight: vv?.height ?? window.innerHeight,
       toolbarTop: bar ? bar.getBoundingClientRect().top : null,
-      stickyBottom,
     };
   };
 
@@ -1863,6 +1978,7 @@ export function OutlineView(p: Props) {
                 {dotRows.has(TITLE_DOT) && changedDot}
               </h2>
             )}
+            {heldUpdates > 0 && <OutlineUpdatesPill count={heldUpdates} onApply={applyHeldUpdates} />}
           </div>
           <div className="outline-toolbar-actions">
             {findOpen && (
@@ -1933,12 +2049,6 @@ export function OutlineView(p: Props) {
         )}
 
         {err && <div className="error small">{err}</div>}
-
-        {heldUpdates > 0 && (
-          <button type="button" className="outline-updates-pill" onMouseDown={(e) => e.preventDefault()} onPointerDown={(e) => e.preventDefault()} onClick={applyHeldUpdates}>
-            {heldUpdates} update{heldUpdates === 1 ? "" : "s"} waiting
-          </button>
-        )}
 
         <div className="outline-tree">
           {activeRoot ? (
