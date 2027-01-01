@@ -506,7 +506,9 @@ fn approved_request(return_to: &str) -> Option<(String, ScopeSet, Vec<String>)> 
     let client_id = client_id?;
     let scope = match scope {
         Some(s) => ScopeSet::parse(&s).ok()?,
-        None => ScopeSet::empty(),
+        // The registered client's default scopes; keeps consent approval keys
+        // matching when a client omits the optional `scope` parameter.
+        None => ScopeSet::from_tokens(["read", "write"]).ok()?,
     };
     Some((client_id, scope, resources))
 }
@@ -732,6 +734,8 @@ mod tests {
         assert_eq!(client, "client-1");
         assert_eq!(scope.to_string(), "read write");
         assert_eq!(resources, vec!["https://mcp.example.com/mcp".to_string()]);
+        let (_, default_scope, _) = approved_request("/authorize?client_id=client-1").unwrap();
+        assert_eq!(default_scope.to_string(), "read write");
     }
 
     #[test]
