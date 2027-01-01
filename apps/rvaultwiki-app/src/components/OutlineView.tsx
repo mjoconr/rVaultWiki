@@ -487,6 +487,14 @@ export function OutlineView(p: Props) {
   const editBaseRev = useRef<string | null>(null);
   const pendingOutlineEdits = useRef(new Set<Promise<boolean>>());
   const [highlightId, setHighlightId] = useState<string | null>(null);
+  /** A successful local addition to reveal after React has rendered the new row. */
+  const [addedItem, setAddedItem] = useState<{
+    id: string;
+    focus: boolean;
+    outlineId: string;
+    vaultId?: string;
+  } | null>(null);
+  const revealedAddedItem = useRef<typeof addedItem>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
   /** Recent saved moves, newest last, so an accidental move can be put back. */
@@ -1007,6 +1015,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
         startEdit(out.node);
+        setAddedItem({ id: out.node.id, focus: true, outlineId: p.outlineId, vaultId: p.vaultId });
       }
     } catch (e) {
       setErr(errorText(e));
@@ -1032,6 +1041,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
         startEdit(out.node);
+        setAddedItem({ id: out.node.id, focus: true, outlineId: p.outlineId, vaultId: p.vaultId });
       }
     } catch (e) {
       setErr(errorText(e));
@@ -1251,13 +1261,16 @@ export function OutlineView(p: Props) {
     if (!text || !activeRoot) return;
     setNewItemText("");
     try {
-      await backend.addOutlineNode({
+      const out = await backend.addOutlineNode({
         vaultId: p.vaultId,
         parentId: activeRoot.node.id,
         text,
       });
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      if (out.outcome === "saved") {
+        setAddedItem({ id: out.node.id, focus: false, outlineId: p.outlineId, vaultId: p.vaultId });
+      }
     } catch (err2) {
       setErr(errorText(err2));
     }
@@ -1393,6 +1406,74 @@ export function OutlineView(p: Props) {
     }
     return false;
   };
+
+  // Reveal only items the person added here. Synced updates keep their scroll
+  // position so that reading and typing are not interrupted.
+  useLayoutEffect(() => {
+    if (!addedItem || !tree || revealedAddedItem.current === addedItem) return;
+    const finish = () => {
+      revealedAddedItem.current = addedItem;
+      setAddedItem((cur) => (cur === addedItem ? null : cur));
+    };
+    if (addedItem.outlineId !== p.outlineId || addedItem.vaultId !== p.vaultId) {
+      finish();
+      return;
+    }
+    const id = addedItem.id;
+    if (addedItem.focus && editingId !== id) {
+      finish();
+      return;
+    }
+    if (!flat.byId.has(id)) return;
+
+    let needRender = false;
+    const outsideZoom = !!zoomNodeId && !isInZoom(id);
+    if (outsideZoom) {
+      setZoomNodeId(null);
+      needRender = true;
+    }
+    const stopAt = outsideZoom ? rootTreeNode?.node.id : activeRoot?.node.id;
+    const next = { ...collapsed };
+    let expand = false;
+    let cur: string | null | undefined = id;
+    const visited = new Set<string>();
+    while (cur && cur !== stopAt && !visited.has(cur)) {
+      visited.add(cur);
+      const tn = flat.byId.get(cur);
+      if (!tn) break;
+      if (cur !== id && next[cur]) {
+        next[cur] = false;
+        expand = true;
+      }
+      if (query && !subtreeMatches(tn, query)) {
+        setFilterText("");
+        needRender = true;
+      }
+      if (hideDone && tn.node.status === "done" && !hasUnfinishedDescendant(tn)) {
+        setHideDone(false);
+        needRender = true;
+      }
+      cur = flat.parentOf.get(cur);
+    }
+    if (expand) {
+      persistCollapsed(next);
+      needRender = true;
+    }
+    if (needRender) return;
+
+    const row = mainRef.current?.querySelector<HTMLElement>(`.outline-row[data-node-id="${CSS.escape(id)}"]`);
+    finish();
+    if (!row) return;
+    if (addedItem.focus) {
+      const input = row.querySelector<HTMLTextAreaElement>("textarea.outline-edit-input");
+      if (input && document.activeElement !== input) input.focus({ preventScroll: true });
+    }
+    row.scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
+    if (addedItem.focus && p.phone) revealEditedRow();
+    flashNode(id);
+    // Each local addition is consumed once, after the row and its ancestors are rendered.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addedItem, tree, flat, collapsed, zoomNodeId, filterText, hideDone, editingId, p.outlineId, p.vaultId]);
 
   const revealNodeLive = useRef(revealNode);
   revealNodeLive.current = revealNode;

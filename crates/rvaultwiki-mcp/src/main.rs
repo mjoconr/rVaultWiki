@@ -14,13 +14,16 @@ mod audit;
 mod config;
 mod mcp;
 mod notify;
+mod notify_state;
 mod oauth;
 mod page_attach;
 mod store;
 mod vault;
 
+use std::collections::HashSet;
 use std::io::{IsTerminal, Read};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use argon2::password_hash::PasswordHasher;
 use argon2::password_hash::SaltString;
@@ -141,54 +144,107 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     // Keep the local copy fresh so the `AGENTS.md` wiki page (served as MCP
     // initialize instructions) and cached reads follow wiki/app edits without
-    // requiring a tool call first. New outline revisions pulled from sync (for
-    // example edits Mike makes in the app) notify the outline owner through
-    // the configured notifier. The cursor is persisted so restarts do not
-    // replay old history or miss edits made while the service was down.
+    // requiring a tool call first. New outline revisions (from sync or MCP
+    // writes) are accumulated per outline and one combined notice is sent
+    // after a 90 s quiet period, once any synced editing lease is gone, or at
+    // the 10 min cap. Persisted state lets restarts hold or resume notices
+    // without replaying old history.
     {
         let sync_cfg = Arc::clone(&cfg);
-        let cursor_path = cfg.oauth_db.with_file_name("notify-cursor");
+        let state_path = cfg.oauth_db.with_file_name("notify-cursor");
         let bg_notifier = handler.notifier.clone();
         let bg_audit = Arc::clone(&audit);
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            let quiet_ms = sync_cfg.notify_quiet.as_millis().min(i64::MAX as u128) as i64;
+            let max_hold_ms = sync_cfg.notify_max_hold.as_millis().min(i64::MAX as u128) as i64;
+            let mut state = notify_state::read_state(&state_path);
+            let mut last_sync: Option<Instant> = None;
+            let mut last_sync_ok = false;
+            let mut ticker = tokio::time::interval(Duration::from_secs(10));
             loop {
                 ticker.tick().await;
-                if let Ok(session) = VaultSession::open_for_manual_sync(&sync_cfg).await {
-                    let (_report, warning) = session.sync_explicit().await;
-                    if let Some(warning) = warning {
-                        eprintln!("rvaultwiki-mcp: background sync: {warning}");
-                        continue;
+                let sync_due = last_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                if sync_due {
+                    if let Ok(session) = VaultSession::open_for_manual_sync(&sync_cfg).await {
+                        let (_report, warning) = session.sync_explicit().await;
+                        if let Some(warning) = warning {
+                            eprintln!("rvaultwiki-mcp: background sync: {warning}");
+                            last_sync_ok = false;
+                        } else {
+                            last_sync_ok = true;
+                        }
+                        last_sync = Some(Instant::now());
+                    } else {
+                        last_sync_ok = false;
                     }
-                    if let Ok(read) = VaultSession::open_for_manual_sync(&sync_cfg).await {
-                        let last = read_notify_cursor(&cursor_path);
-                        let result = match last {
+                }
+
+                let mut leases: HashSet<String> = HashSet::new();
+                if let Ok(read) = VaultSession::open_for_manual_sync(&sync_cfg).await {
+                    let now_ms = rvaultwiki_core::now_ms();
+                    if let Ok(markers) = read.vault.active_outline_editing(None, now_ms) {
+                        leases = markers.into_iter().map(|m| m.outline_id).collect();
+                    }
+                    if last_sync_ok {
+                        let result = match state.cursor {
                             Some(cursor) => read.vault.outline_changes_since(None, Some(cursor)),
                             None => read.vault.outline_changes_since(None, Some(u64::MAX)),
                         };
                         match result {
                             Ok(changes) => {
-                                if last.is_some() && !changes.changes.is_empty() {
-                                    let mut outlines: Vec<String> = changes
-                                        .changes
-                                        .iter()
-                                        .map(|rev| rev.outline_id.clone())
-                                        .collect();
-                                    outlines.sort();
-                                    outlines.dedup();
-                                    if let Some(notifier) = &bg_notifier {
-                                        for outline in outlines {
-                                            notifier.spawn_notify(outline, Arc::clone(&bg_audit));
-                                        }
-                                    }
+                                if state.cursor.is_some() && bg_notifier.is_some() {
+                                    state.observe(&changes.changes, now_ms);
                                 }
-                                write_notify_cursor(&cursor_path, changes.cursor);
+                                state.cursor = Some(changes.cursor);
                             }
                             Err(error) => {
                                 eprintln!("rvaultwiki-mcp: change scan failed: {error}");
                             }
                         }
                     }
+                }
+
+                if let Some(notifier) = &bg_notifier {
+                    let now_ms = rvaultwiki_core::now_ms();
+                    let due = state.take_due(now_ms, quiet_ms, max_hold_ms, &leases);
+                    for notice in due {
+                        match notifier
+                            .post_notice(
+                                &notice.outline,
+                                notice.count,
+                                &notice.last_editor,
+                                notice.single_editor,
+                            )
+                            .await
+                        {
+                            Ok(status) => {
+                                state.complete(&notice.outline);
+                                bg_audit.event(
+                                    "notify",
+                                    serde_json::json!({
+                                        "outline": notice.outline,
+                                        "changes": notice.count,
+                                        "status": status,
+                                    }),
+                                );
+                            }
+                            Err(error) => {
+                                bg_audit.event(
+                                    "notify",
+                                    serde_json::json!({
+                                        "outline": notice.outline,
+                                        "changes": notice.count,
+                                        "error": error,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    state.pending.clear();
+                }
+                if let Err(error) = notify_state::write_state(&state_path, &state) {
+                    eprintln!("rvaultwiki-mcp: notify state: {error}");
                 }
             }
         });
@@ -207,29 +263,6 @@ async fn run(cli: Cli) -> Result<(), String> {
         .await
         .map_err(|e| format!("server error: {e}"))?;
     Ok(())
-}
-
-fn read_notify_cursor(path: &std::path::Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn write_notify_cursor(path: &std::path::Path, cursor: u64) {
-    use std::io::Write as _;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    if let Ok(mut file) = opts.open(path) {
-        let _ = writeln!(file, "{cursor}");
-    }
 }
 
 #[tokio::main]
