@@ -2174,11 +2174,11 @@ export function OutlineView(p: Props) {
   const keepFocus = (e: React.SyntheticEvent) => e.preventDefault();
 
   if (loading && !tree) {
-    return <div className="outline-view muted">Loading outline…</div>;
+    return <div className="outline-view muted" data-outline-file-drop={`outline:${p.vaultId ?? "primary"}:${p.outlineId}`}>Loading outline…</div>;
   }
 
   return (
-    <div className="outline-shell">
+    <div className="outline-shell" data-outline-file-drop={`outline:${p.vaultId ?? "primary"}:${p.outlineId}`}>
       <div
         ref={mainRef}
         className={`outline-main safe-area safe-area-content${p.phone && editingNode ? " editing-active" : ""}`}>
