@@ -192,7 +192,7 @@ pub struct ChangesSinceReq {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PageReadReq {
     /// Page title or UUID.
-    page: String,
+    pub(crate) page: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1012,7 +1012,7 @@ impl McpHandler {
     #[tool(
         description = "Read one wiki page by ID or title: Markdown body, revision and attachment metadata (never secret values)."
     )]
-    async fn page_read(&self, Parameters(req): Parameters<PageReadReq>) -> String {
+    pub(crate) async fn page_read(&self, Parameters(req): Parameters<PageReadReq>) -> String {
         let target = req.page.clone();
         self.read_with("page_read", &target, |vault| {
             let page = find_page(vault, &req.page)?;
@@ -1127,6 +1127,29 @@ impl McpHandler {
                 Vec::new(),
             ))
         })
+        .await
+    }
+
+    #[tool(
+        description = "Attach a photo or file to a wiki page, the same as the CLI's page attach: pictures are shrunk automatically (at most 2560 px on the long edge, aiming for under 2 MB). Give the file either as path (an absolute path on the server host) or as data_base64 with filename (up to 20 MB). Optional insert appends the Markdown reference to the page body and needs expect_rev. Returns attachment_id, the Markdown reference to insert, and the page rev. The page's attachments are listed by page_read."
+    )]
+    pub(crate) async fn page_attach(
+        &self,
+        Parameters(req): Parameters<crate::page_attach::PageAttachReq>,
+    ) -> String {
+        let target = req.page.clone();
+        let author = req.author.clone();
+        let protected = vec![self.cfg.vault_path.clone(), self.cfg.key_file.clone()];
+        self.write_with(
+            "page_attach",
+            &target,
+            author.as_deref(),
+            |vault, _author| {
+                let current = find_page(vault, &req.page)?.clone();
+                let value = crate::page_attach::attach(vault, &current, &req, &protected)?;
+                Ok((value, Vec::new()))
+            },
+        )
         .await
     }
 }

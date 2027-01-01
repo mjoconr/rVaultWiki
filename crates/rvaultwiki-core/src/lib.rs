@@ -10,6 +10,7 @@
 //! * [`sse`]    – Server-Sent-Events parser for rVaultSync live updates
 //! * [`sync`]    – wire types + offline-first sync client for the shared rVaultSync server (`rvault-sync-server`)
 
+pub mod attach;
 pub mod autolock;
 pub mod crypto;
 pub mod error;

@@ -4181,7 +4181,6 @@ version = "1.0.21"
 dependencies = [
  "base64 0.22.1",
  "clap",
- "image",
  "rand 0.8.8",
  "rpassword",
  "rvaultwiki-core",
@@ -4202,6 +4201,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "hkdf",
+ "image",
  "rand 0.8.8",
  "regex",
  "reqwest 0.12.28",
