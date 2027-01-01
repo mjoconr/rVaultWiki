@@ -1,27 +1,22 @@
-//! Asynchronous, fixed-shape notification after a wiki/outline write.
+//! Fixed-shape direct notification that a vault outline changed.
 //!
 //! The request uses the canonical HMAC signature scheme
 //! (`METHOD\nPATH\nTIMESTAMP\nSHA256(body)\nEVENT_ID` with `X-Key-Id`,
 //! `X-Timestamp`, `X-Event-Id`, `X-Signature`) over mutual TLS. The payload
-//! carries only the changed outline root node id; the notifier owns the
-//! allowlisted outline-owner map and all text/rate-limit policy.
+//! carries the outline root node id, change count, last editor and whether one
+//! editor authored the whole window; the notifier owns the allowlisted
+//! outline-owner map and delivery channels.
 //!
 //! A notification failure never fails or rolls back the wiki write.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 use url::Url;
 
-use crate::audit::AuditLog;
 use crate::config::NotifyConfig;
-
-const MIN_NOTIFY_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub struct Notifier {
@@ -30,7 +25,6 @@ pub struct Notifier {
     key_id: String,
     hmac: Vec<u8>,
     client: reqwest::Client,
-    last_sent: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Notifier {
@@ -79,44 +73,25 @@ impl Notifier {
             key_id: cfg.key_id.clone(),
             hmac: cfg.hmac.clone(),
             client,
-            last_sent: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
-    /// Spawn a coalesced notification for `outline_id` (the immutable root
-    /// outline node id). Returns immediately; never affects the caller's result.
-    pub fn spawn_notify(self: &Arc<Self>, outline_id: String, audit: Arc<AuditLog>) {
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            {
-                let mut last = this.last_sent.lock().await;
-                let now = Instant::now();
-                if let Some(prev) = last.get(&outline_id) {
-                    if now.duration_since(*prev) < MIN_NOTIFY_INTERVAL {
-                        audit.event(
-                            "notify",
-                            serde_json::json!({ "outline": outline_id, "result": "coalesced" }),
-                        );
-                        return;
-                    }
-                }
-                last.insert(outline_id.clone(), now);
-            }
-            match this.post(&outline_id).await {
-                Ok(status) => audit.event(
-                    "notify",
-                    serde_json::json!({ "outline": outline_id, "status": status }),
-                ),
-                Err(error) => audit.event(
-                    "notify",
-                    serde_json::json!({ "outline": outline_id, "error": error }),
-                ),
-            }
-        });
-    }
-
-    async fn post(&self, outline_id: &str) -> Result<u16, String> {
-        let body = serde_json::json!({ "outline": outline_id }).to_string();
+    /// Send one combined outline-change notice. Returns the HTTP status on
+    /// success; callers decide whether to retry.
+    pub async fn post_notice(
+        &self,
+        outline_id: &str,
+        change_count: u32,
+        last_editor: &str,
+        single_editor: bool,
+    ) -> Result<u16, String> {
+        let body = serde_json::json!({
+            "outline": outline_id,
+            "change_count": change_count,
+            "last_editor": last_editor,
+            "single_editor": single_editor,
+        })
+        .to_string();
         let (ts, event_id, signature) = self.sign("POST", &self.path, &body);
 
         let resp = self

@@ -543,7 +543,7 @@ impl McpHandler {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.cfg.author);
-            let (mut value, outlines) = f(&mut session.vault, author)?;
+            let (mut value, _outlines) = f(&mut session.vault, author)?;
             let (sync_report, sync_warning) = session.sync_after_write().await;
             if let Some(obj) = value.as_object_mut() {
                 if let Some(report) = &sync_report {
@@ -554,13 +554,6 @@ impl McpHandler {
                 }
                 if let Some(warning) = &sync_warning {
                     obj.insert("warning".to_string(), Value::String(warning.clone()));
-                }
-            }
-            if sync_warning.is_none() {
-                if let Some(notifier) = &self.notifier {
-                    for outline in outlines {
-                        notifier.spawn_notify(outline, Arc::clone(&self.audit));
-                    }
                 }
             }
             Ok::<Value, String>(value)
@@ -1211,6 +1204,8 @@ mod tests {
             audit_log: None,
             author: "Grok Bot".to_string(),
             sync_read_max_age: Duration::from_secs(30),
+            notify_quiet: Duration::from_secs(90),
+            notify_max_hold: Duration::from_secs(600),
             notify: None,
         };
         McpHandler::new(Arc::new(cfg), Arc::new(AuditLog::new(None).unwrap()), None)
