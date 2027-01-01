@@ -4,6 +4,7 @@ members = [
     "crates/rvaultwiki-core",
     "crates/rvaultwiki-import",
     "crates/rvaultwiki-cli",
+    "crates/rvaultwiki-mcp",
     "apps/rvaultwiki-app/src-tauri",
 ]
 # `cargo build` / `cargo test` at the root only touch the pure-Rust crates
@@ -12,6 +13,7 @@ default-members = [
     "crates/rvaultwiki-core",
     "crates/rvaultwiki-import",
     "crates/rvaultwiki-cli",
+    "crates/rvaultwiki-mcp",
 ]
 
 [workspace.package]
@@ -47,6 +49,11 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"
 tempfile = "3"
+rmcp = { version = "3.17.1", default-features = false, features = ["macros", "server", "transport-streamable-http-server"] }
+oauth-as = { version = "1.2.0", features = ["http", "axum"] }
+schemars = "1"
+hmac = "0.12"
+subtle = "2"
 
 [profile.release]
 lto = true

@@ -1,0 +1,84 @@
+# MCP server
+
+`rvaultwiki-mcp` exposes a shared encrypted vault's pages and outlines to an MCP client over **Streamable HTTP**, protected by **OAuth 2.1**. It is a headless Rust binary built from `crates/rvaultwiki-mcp`; it uses the same encrypted vault library and sync client as the app and CLI.
+
+It is meant to run on a dedicated host as the only writer of its own vault copy. Put it behind a TLS reverse proxy and bind it to loopback.
+
+## Authentication
+
+The server is both the OAuth 2.1 authorization server and the resource server:
+
+- one pre-registered confidential client (configured by `RVAULTWIKI_MCP_OAUTH_CLIENT_ID` and `RVAULTWIKI_MCP_OAUTH_CLIENT_SECRET`);
+- authorization code + PKCE (S256, mandatory);
+- one operator login using the Argon2id hash in `RVAULTWIKI_MCP_OPERATOR_PASSWORD_HASH`;
+- one-shot consent screen, rotating refresh tokens, opaque access tokens (default 1 hour);
+- token and authorization-code records are encrypted at rest in SQLite and looked up by SHA-256 hash; the record encryption key is a 32-byte file created `0600` beside the database.
+
+Every request to `/mcp`, including `initialize` and `tools/list`, requires a live Bearer token. The server publishes OAuth authorization-server metadata (`/.well-known/oauth-authorization-server`) and protected-resource metadata (`/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/mcp`).
+
+Generate the operator password hash by piping a 12+ character password to the binary:
+
+```bash
+printf '%s\n' 'choose a long operator password' | rvaultwiki-mcp hash-password
+```
+
+Set the resulting PHC string (starting `$argon2`) as `RVAULTWIKI_MCP_OPERATOR_PASSWORD_HASH`.
+
+## Configuration
+
+| Variable | Meaning |
+|---|---|
+| `RVAULTWIKI_MCP_STATE_DIR` | State directory (default `/var/lib/rvaultwiki-mcp`) |
+| `RVAULTWIKI_MCP_VAULT_PATH` (aliases `RVAULTWIKI_MCP_VAULT`, `RVAULTWIKI_VAULT`) | Path to the local encrypted `.vault` file (default `$STATE_DIR/vault.vault`) |
+| `RVAULTWIKI_MCP_VAULT_KEY_PATH` (aliases `RVAULTWIKI_MCP_KEY_FILE`, `RVAULTWIKI_KEY_FILE`) | Path to the 32-byte vault data key file (default `/etc/rvaultwiki-mcp/vault.key`) |
+| `RVAULTWIKI_MCP_BIND_ADDR` (alias `RVAULTWIKI_MCP_BIND`) | Loopback listen address (default `127.0.0.1:8791`) |
+| `RVAULTWIKI_MCP_PUBLIC_URL` | Public origin, e.g. `https://mcp.example.com` (issuer and resource base) |
+| `RVAULTWIKI_MCP_ALLOWED_HOSTS` | Optional extra comma-separated HTTP `Host` values accepted by the MCP transport |
+| `RVAULTWIKI_MCP_OAUTH_CLIENT_ID` | Pre-registered OAuth client ID (default `grok-bot`) |
+| `RVAULTWIKI_MCP_OAUTH_CLIENT_SECRET` (or `_FILE`) | Pre-registered client secret (at least 32 characters) |
+| `RVAULTWIKI_MCP_OAUTH_REDIRECT_URIS` | Optional comma-separated exact redirect URIs; defaults to the common Grok connector callbacks |
+| `RVAULTWIKI_MCP_OPERATOR_NAME` | Operator subject name shown in the OAuth store/audit (default `operator`) |
+| `RVAULTWIKI_MCP_OPERATOR_PASSWORD_HASH` (or `_FILE`) | Argon2 PHC hash of the operator password |
+| `RVAULTWIKI_MCP_OAUTH_DB` | SQLite OAuth store path (default `$STATE_DIR/oauth.sqlite`); a 32-byte `oauth.sqlite.key` is created beside it `0600` on first start |
+| `RVAULTWIKI_MCP_AUDIT_LOG` | JSON-lines audit log path (default `$STATE_DIR/audit.jsonl`; no page text, secrets or Authorization values) |
+| `RVAULTWIKI_MCP_AUTHOR` | Author label recorded on outline revisions (default `Grok Bot`) |
+| `RVAULTWIKI_MCP_SYNC_READ_MAX_AGE_SECS` | Maximum age of the local copy before a read triggers a sync (default `30`; `0` = every read) |
+
+Limits: MCP request bodies are capped at 256 KiB, Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute.
+
+A variable ending `_FILE` names a file whose trimmed contents are used instead of the variable value, so secrets can be delivered as files without entering the environment.
+
+### Optional update notification
+
+After a successful outline write and sync, the server can POST a fixed-shape JSON body `{"outline":"node_<uuid>"}` asynchronously to a notifier. The notification carries only the outline root node id; no page text, labels, secrets or vault ids. A notification failure never affects the wiki write.
+
+| Variable | Meaning |
+|---|---|
+| `RVAULTWIKI_MCP_NOTIFY_URL` | HTTPS notifier URL; omit to disable notifications |
+| `RVAULTWIKI_MCP_NOTIFY_KEY_ID` | HMAC key id sent as `X-Key-Id` |
+| `RVAULTWIKI_MCP_NOTIFY_HMAC` (or `_FILE`) | Hex-encoded HMAC-SHA256 secret (32+ bytes) |
+| `RVAULTWIKI_MCP_NOTIFY_CA_FILE` | PEM CA bundle for the notifier's TLS certificate |
+| `RVAULTWIKI_MCP_NOTIFY_CERT_FILE` | PEM client certificate chain for mutual TLS |
+| `RVAULTWIKI_MCP_NOTIFY_KEY_FILE` | PEM private key for the client certificate |
+
+Requests are signed with the canonical string:
+
+```text
+METHOD\nPATH\nTIMESTAMP\nSHA256(body)\nEVENT_ID
+```
+
+sent as `X-Key-Id`, `X-Timestamp`, `X-Event-Id` and `X-Signature` (lowercase hex HMAC-SHA256). Notifications are coalesced per outline for 5 minutes in the client; the receiver is expected to enforce its own limits and owner mapping.
+
+## Tools
+
+Fixed allow-listed surface; no secret drawer access, sealed-secret unsealing, key export, password change, sync-token access, attachments-as-files or shell access.
+
+- `vault_info`, `vault_sync`, `changes_since`
+- `outline_list`, `outline_read`, `outline_add`, `outline_edit`, `outline_status`, `outline_move`, `outline_delete`, `outline_restore`, `outline_timeline`
+- `page_list`, `page_read`, `page_search`, `page_create`, `page_edit`, `page_delete`
+
+Outline writes require the item's current `head_rev` (`expect_rev`) and record the configured author. Page edits require the current `rev`. Every tool returns JSON `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}`.
+
+## Vault and sync
+
+Use a dedicated shared vault (member copy) for the server, not a personal primary vault. Keep the vault file and key file private to the service account. Reads pull changes on a throttle; writes pull before editing and push after saving. A confirmed member whose access is revoked has its local vault copy deleted on the next sync, matching the CLI behaviour. Stop other CLI or app processes from writing the same vault file on that host: the server takes the same `<vault>.lock` exclusive lock as the CLI.

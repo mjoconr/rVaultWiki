@@ -5,7 +5,7 @@ The command-line tool runs on Linux (x86_64), macOS (Apple Silicon and Intel) an
 | Download | Contents |
 |---|---|
 | `rvaultwiki-cli-linux-x86_64`, `rvaultwiki-cli-macos-aarch64`, `rvaultwiki-cli-macos-x86_64`, `rvaultwiki-cli-windows-x86_64.exe` | The CLI only. Rename it to `rvaultwiki-cli` (or `rvaultwiki-cli.exe`) after checking it. |
-| `rvaultwiki-tools-vx.y.z-<platform>.tar.gz` (`.zip` on Windows) | Both `rvaultwiki-cli` and `rvaultwiki-import`, already under their normal names, plus README and LICENSE. |
+| `rvaultwiki-tools-vx.y.z-<platform>.tar.gz` (`.zip` on Windows) | `rvaultwiki-cli`, `rvaultwiki-import` and `rvaultwiki-mcp`, already under their normal names, plus README and LICENSE. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all of the files above. Download it from the **same release**. |
 
 Always verify the download **before** renaming or extracting it, because the checksum file uses the original file names. If the check fails, do not run the file; delete it and download it again.
@@ -66,7 +66,8 @@ $actual = (Get-FileHash ".\$file" -Algorithm SHA256).Hash
 if ($expected -and ($expected -eq $actual)) { "Checksum OK" } else { throw "Checksum mismatch" }
 ```
 
-If the checksum is OK, rename the file to `rvaultwiki-cli.exe` and put it in a folder on your `PATH`, or run it as `.vaultwiki-cli.exe`.
+If the checksum is OK, rename the file to `rvaultwiki-cli.exe` and put it in a folder on your `PATH`, or run it as `.
+vaultwiki-cli.exe`.
 
 ## Using the tools archive
 

@@ -68,6 +68,8 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
 ```
 crates/rvaultwiki-core         vault, crypto, models, wiki links, search, secret detection, sync client
 crates/rvaultwiki-import       VoodooPad 5 .vpdoc reader + RTF/RTFD → Markdown, CLI `rvaultwiki-import`
+crates/rvaultwiki-cli          headless CLI for outlines, pages and the sealed secret drop-box
+crates/rvaultwiki-mcp          OAuth-protected MCP server over Streamable HTTP
 apps/rvaultwiki-app            Tauri 2 desktop + iPhone app (React + TypeScript UI)
 ```
 

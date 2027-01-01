@@ -31,5 +31,6 @@
 - [CLI and agent guide](cli.md)
   - [Installing the CLI](cli-install.md)
   - [Sharing a to-do outline with an agent](agent-workflow.md)
+- [MCP server](mcp.md)
 - [Security and privacy](security.md)
 - [Building from source](developers.md)
