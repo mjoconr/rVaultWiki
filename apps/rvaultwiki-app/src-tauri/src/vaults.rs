@@ -187,6 +187,157 @@ pub fn migrate(reg: &mut Registry, vault_dir: &Path) -> bool {
     true
 }
 
+/// Return the container id and the path inside an iOS app data container.
+fn ios_container(path: &str) -> Option<(&str, &str)> {
+    const MARKER: &str = "/Containers/Data/Application/";
+    let start = path.find(MARKER)? + MARKER.len();
+    let (id, rest) = path[start..].split_once('/')?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some((id, rest))
+}
+
+fn replaced_by_different_vault(path: &str, entry: &Entry) -> bool {
+    match &entry.vault_id {
+        Some(expected) if Path::new(path).is_file() => {
+            rvaultwiki_core::Vault::peek_vault_id(path).is_ok_and(|actual| &actual != expected)
+        }
+        _ => false,
+    }
+}
+
+/// Keep what was recorded later and recover details lost when the container moved.
+fn merge_relocated(current: &mut Entry, old: Entry) {
+    let opened_after = match (current.last_opened, old.last_opened) {
+        (Some(c), Some(o)) => c >= o,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if !opened_after {
+        current.hidden |= old.hidden;
+        current.member |= old.member;
+    }
+    if current.vault_id.is_none() {
+        current.vault_id = old.vault_id;
+    }
+    let same_name = current.name.is_none() || current.name == old.name;
+    if current.label.is_none() && (!opened_after || same_name) {
+        current.label = old.label;
+    }
+    if current.name.is_none() {
+        current.name = old.name;
+    }
+    current.last_opened = current.last_opened.max(old.last_opened);
+}
+
+/// iOS can change the app container path during an update while keeping its
+/// files. Move saved records to the same files in the current container,
+/// including records left behind by earlier updates on already-used installs.
+pub fn relocate_moved_container(reg: &mut Registry, vault_dir: &Path) -> bool {
+    const MARKER: &str = "/Containers/Data/Application/";
+    if !reg
+        .last_path
+        .iter()
+        .chain(reg.entries.keys())
+        .any(|p| p.contains(MARKER))
+    {
+        return false;
+    }
+    let dir = vault_dir
+        .canonicalize()
+        .unwrap_or_else(|_| vault_dir.to_path_buf());
+    let members = member_dir(&dir);
+    let members = members.canonicalize().unwrap_or(members);
+    let dirs = [dir, members];
+    let relocated = |stored: &str| -> Option<String> {
+        let (old_id, old_rest) = ios_container(stored)?;
+        let (parent, file) = old_rest.rsplit_once('/')?;
+        let file_path = Path::new(file);
+        if file_path.file_name().and_then(|f| f.to_str()) != Some(file)
+            || file_path.extension().and_then(|e| e.to_str()) != Some("vault")
+        {
+            return None;
+        }
+        dirs.iter().find_map(|d| {
+            let (id, rest) = ios_container(d.to_str()?)?;
+            (id != old_id && parent == rest).then(|| d.join(file).display().to_string())
+        })
+    };
+
+    let mut moved: Vec<(String, String, Entry)> = Vec::new();
+    for (stored, entry) in &reg.entries {
+        if entry.external {
+            continue;
+        }
+        if let Some(new) = relocated(stored) {
+            moved.push((stored.clone(), new, entry.clone()));
+        }
+    }
+    let mut changed = !moved.is_empty();
+    let mut rejected = std::collections::BTreeSet::new();
+    for (stored, new, entry) in &moved {
+        reg.entries.remove(stored);
+        if replaced_by_different_vault(new, entry) {
+            rejected.insert(stored.clone());
+        }
+    }
+    moved.sort_by(|a, b| b.2.last_opened.cmp(&a.2.last_opened));
+
+    let mut recovered: BTreeMap<String, Entry> = BTreeMap::new();
+    for (stored, new, entry) in moved {
+        if rejected.contains(&stored) {
+            continue;
+        }
+        match recovered.get_mut(&new) {
+            Some(newer) => {
+                if newer.vault_id.is_none()
+                    || entry.vault_id.is_none()
+                    || newer.vault_id == entry.vault_id
+                {
+                    merge_relocated(newer, entry);
+                }
+            }
+            None => {
+                recovered.insert(new, entry);
+            }
+        }
+    }
+    let mut conflicting = Vec::new();
+    for (new, old) in recovered {
+        match reg.entries.get_mut(&new) {
+            Some(current) => {
+                if current.external {
+                    continue;
+                }
+                if current.vault_id.is_some()
+                    && old.vault_id.is_some()
+                    && current.vault_id != old.vault_id
+                {
+                    conflicting.push(new.clone());
+                    continue;
+                }
+                merge_relocated(current, old);
+            }
+            None => {
+                reg.entries.insert(new, old);
+            }
+        }
+    }
+
+    if let Some(last) = reg.last_path.clone() {
+        if !reg.entries.get(&last).is_some_and(|e| e.external) {
+            if let Some(new) = relocated(&last) {
+                changed = true;
+                if rejected.contains(&last) || conflicting.contains(&new) {
+                    reg.last_path = None;
+                } else {
+                    reg.last_path = Some(new);
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Every known vault: the vault folder plus external files that still exist.
 /// Hidden ones are included only when `include_hidden`. Sorted by label.
 pub fn list(reg: &Registry, vault_dir: &Path, include_hidden: bool) -> Vec<KnownVault> {
@@ -595,5 +746,135 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let nested = touch(&sub.join("n.vault"));
         assert!(!allowed(&Registry::default(), &f.dir, Path::new(&nested)));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn ios_update_restores_last_vault_and_labels_from_previous_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Containers/Data/Application");
+        let old = base.join("11111111-1111-4111-8111-111111111111");
+        let new = base.join("22222222-2222-4222-8222-222222222222");
+        let suffix = Path::new("Library/Application Support/io.github.mjoconr.rvaultwiki");
+        let data = old.join(suffix);
+        let dir = data.join("vaults");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(data.join(MEMBER_DIR)).unwrap();
+        let a = touch(&dir.join("Alpha.vault"));
+        let z = touch(&dir.join("Zulu.vault"));
+        let h = touch(&dir.join("Hidden.vault"));
+        let m = touch(&data.join(MEMBER_DIR).join("Shared.vault"));
+
+        let mut r = Registry::default();
+        migrate(&mut r, &dir);
+        record_opened(&mut r, &a, "ida", "Alpha", 10);
+        record_opened(&mut r, &h, "idh", "Hidden", 15);
+        remove(&mut r, &dir, &h);
+        record_opened(&mut r, &m, "idm", "Shared", 20);
+        set_member(&mut r, &m, true);
+        record_opened(&mut r, &z, "idz", "Zulu", 30);
+        set_label(&mut r, &z, "My favourite");
+        save(&data, &r).unwrap();
+
+        std::fs::rename(&old, &new).unwrap();
+        let data = new.join(suffix);
+        let dir = data.join("vaults");
+        let z = key(&dir.join("Zulu.vault"));
+        let m = key(&data.join(MEMBER_DIR).join("Shared.vault"));
+        let mut r = load(&data);
+        assert!(!migrate(&mut r, &dir));
+        assert!(relocate_moved_container(&mut r, &dir));
+        save(&data, &r).unwrap();
+
+        let mut r = load(&data);
+        let all = list(&r, &dir, true);
+        assert_eq!(preferred(&r, &all), Some(z.clone()));
+        assert_eq!(r.entries[&z].label.as_deref(), Some("My favourite"));
+        assert!(all
+            .iter()
+            .any(|v| v.file_name == "Hidden.vault" && v.hidden));
+        assert!(r.entries[&m].member);
+        assert_eq!(r.entries[&m].last_opened, Some(20));
+        assert!(r.entries.keys().all(|k| Path::new(k).starts_with(&new)));
+        assert!(!relocate_moved_container(&mut r, &dir));
+
+        let legacy_last = old.join(suffix).join(MEMBER_DIR).join("Shared.vault");
+        r.last_path = Some(legacy_last.display().to_string());
+        assert!(relocate_moved_container(&mut r, &dir));
+        assert_eq!(preferred(&r, &list(&r, &dir, false)), Some(m));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ios_relocation_keeps_changes_made_after_an_earlier_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Containers/Data/Application");
+        let old = base.join("11111111-1111-4111-8111-111111111111");
+        let new = base.join("22222222-2222-4222-8222-222222222222");
+        let dir = new.join("vaults");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = touch(&dir.join("Alpha.vault"));
+        let z = touch(&dir.join("Zulu.vault"));
+        let old_a = old.join("vaults/Alpha.vault").display().to_string();
+        let old_z = old.join("vaults/Zulu.vault").display().to_string();
+
+        let mut r = Registry::default();
+        record_opened(&mut r, &old_a, "ida", "Alpha", 10);
+        record_opened(&mut r, &old_z, "idz", "Zulu", 20);
+        set_label(&mut r, &old_z, "Favourite");
+        record_opened(&mut r, &z, "idz", "Zulu", 30);
+        record_opened(&mut r, &a, "ida", "Alpha", 40);
+        remove(&mut r, &dir, &z);
+
+        assert!(relocate_moved_container(&mut r, &dir));
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(preferred(&r, &list(&r, &dir, true)), Some(a.clone()));
+        assert!(r.entries[&z].hidden);
+        assert_eq!(r.entries[&z].label.as_deref(), Some("Favourite"));
+
+        let mut stale = Registry::default();
+        record_opened(&mut stale, &old_z, "idz", "Zulu", 20);
+        record_opened(&mut stale, &z, "different", "Another vault", 50);
+        stale.last_path = Some(old_z);
+        assert!(relocate_moved_container(&mut stale, &dir));
+        assert_eq!(stale.last_path, None);
+        assert_eq!(stale.entries[&z].vault_id.as_deref(), Some("different"));
+        assert!(!stale.entries.contains_key(&a));
+        let expected_z = new.join("vaults/Zulu.vault").display().to_string();
+        assert_eq!(stale.entries.keys().collect::<Vec<_>>(), vec![&expected_z]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocation_leaves_desktop_and_external_vaults_unchanged() {
+        let f = fixture();
+        let a = touch(&f.dir.join("Alpha.vault"));
+        let old = "/private/var/mobile/Containers/Data/Application/11111111-1111-4111-8111-111111111111/Library/Application Support/io.github.mjoconr.rvaultwiki/vaults/Alpha.vault";
+        let mut r = Registry::default();
+        record_opened(&mut r, old, "ida", "Alpha", 10);
+        let before = r.clone();
+        assert!(!relocate_moved_container(&mut r, &f.dir));
+        assert_eq!(r, before);
+
+        let new = f
+            .dir
+            .join("Containers/Data/Application/22222222-2222-4222-8222-222222222222");
+        let dir = new.join("Library/Application Support/io.github.mjoconr.rvaultwiki/vaults");
+        std::fs::create_dir_all(&dir).unwrap();
+        touch(&dir.join("Alpha.vault"));
+        r.entries.get_mut(old).unwrap().external = true;
+        let other = old.replace("/vaults/", "/Documents/");
+        r.entries.insert(other, Entry::default());
+        r.entries.insert(a, Entry::default());
+        let before = r.clone();
+        assert!(!relocate_moved_container(&mut r, &dir));
+        assert_eq!(r, before);
     }
 }

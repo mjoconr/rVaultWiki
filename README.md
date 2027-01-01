@@ -19,10 +19,13 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
   `CamelCase` and `ALLCAPS` names all work. Links are never added inside
   code, URLs or existing links. Write `[[New Page]]` to create a page when you
   click the link. Cmd/Ctrl-click follows a link in the editor.
+- **Find and replace in the current view (Cmd+F on Mac, Ctrl+F elsewhere).** The top-bar search finds every page and outline by title or contents. The separate find row under the tabs searches only the current page or outline, highlights matches and can replace one or all of them.
 - **Backlinks, full-text search and a quick switcher (Cmd/Ctrl+K).** Search
   never indexes secret values. Any secret still sitting in page text shows as `••••••`.
-- **Tabs** are remembered per computer. They are stored in the encrypted vault
-  and are not synced.
+- **Tabs** are for wiki pages and are remembered per computer. Wiki tabs are
+  stored in the encrypted vault and are not synced. Open outlines from the
+  **Pages** list on the left; one outline opens at a time and is highlighted there.
+  The button at the right end of the tab row switches between the wiki and the outline.
 - **Secrets drawer.** Typed secrets (API key, token, password, private key,
   connection string, generic). The page keeps only a `[[secret:<id>|Label]]`
   reference. Each secret has **Show/Hide**, **Copy** (done in Rust, and the clipboard
@@ -68,6 +71,8 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
 ```
 crates/rvaultwiki-core         vault, crypto, models, wiki links, search, secret detection, sync client
 crates/rvaultwiki-import       VoodooPad 5 .vpdoc reader + RTF/RTFD → Markdown, CLI `rvaultwiki-import`
+crates/rvaultwiki-cli          headless CLI for outlines, pages and the sealed secret drop-box
+crates/rvaultwiki-mcp          OAuth-protected MCP server over Streamable HTTP
 apps/rvaultwiki-app            Tauri 2 desktop + iPhone app (React + TypeScript UI)
 ```
 

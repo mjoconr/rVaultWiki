@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { backend, errorText } from "../api";
+import { setOutlineFindAdapter } from "../lib/find";
+import { FindButton } from "./FindButton";
 import type {
   OutlineNode,
   OutlinePruneReport,
+  OutlineMutationOutcome,
   OutlineStatus,
   OutlineTree,
   OutlineTreeNode,
@@ -11,18 +14,40 @@ import { OutlineTimeline } from "./OutlineTimeline";
 import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
-import { confirmDialog } from "./PromptDialog";
+import { guardOutlineTouchSelection } from "../lib/outlineTouchSelection";
+import { OutlineStatusPopup, STATUS_MARKS } from "./OutlineStatusPopup";
+import { confirmDialog, isPromptDialogOpen } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
 import { resolveSharedLink } from "../lib/outlineLinks";
 import { outlineEditBottomPadding, outlineEditScrollDelta, type OutlineEditGeometry } from "../lib/outlineEditScroll";
 import {
-  dropToMove,
   outdentMove,
   zoneForPointer,
   type DropHint,
   type DropTreeIndex,
 } from "../lib/outlineDrop";
 import { changedDotRows, TITLE_DOT } from "../lib/outlineItemDots";
+import { blockedFirst, displayedDropToMove, displayedVerticalMove } from "../lib/outlineOrder";
+import {
+  isTypingTarget,
+  isUndoShortcut,
+  planUndoMove,
+  spotOf,
+  type OutlineMoveRecord,
+  type OutlineSpot,
+} from "../lib/outlineUndo";
+import { OutlineEditingFlag, outlineIsBeingEdited } from "../lib/outlineEditingFlag";
+import { onlyMovesSince } from "../lib/outlineMoveDraft";
+
+interface EditSession {
+  id: string;
+  text: string;
+  savedText: string;
+  /** The previous save failed; stop the next move so the person can review the text. */
+  needsReview?: boolean;
+}
+
+class MoveStopped extends Error {}
 
 interface Props {
   vaultId?: string;
@@ -34,7 +59,7 @@ interface Props {
   onOutlineChanged?: () => void;
   onRootTitleChange?: (title: string) => void;
   onOpenArchivedPage?: (pageId: string, vaultId?: string) => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: ReactNode) => void;
   /** Called after this outline was deleted, so the tab can be closed. */
   onOutlineDeleted?: () => void;
   /** Open a wiki page or outline that an item links to. */
@@ -47,6 +72,7 @@ interface Props {
   seenBeforeOpen?: number | null;
   /** Author name this device writes as in this vault ("Owner" unless a member label is set). */
   localAuthor?: string;
+  onFind?: () => void;
 }
 
 export type LinkedTarget =
@@ -57,16 +83,18 @@ export type LinkedTarget =
 /** Node to highlight after opening another outline from a node link. */
 let pendingNodeHighlight: string | null = null;
 
-const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
+/** Show one outline item, as when opening a result from global search. */
+export function showOutlineItem(id: string) {
+  pendingNodeHighlight = id;
+  window.dispatchEvent(new Event("rvw-show-outline-item"));
+}
 
-/** Small status symbols. Each status has its own shape, so colour is never the only cue. */
-const STATUS_MARKS: Record<OutlineStatus, string> = {
-  open: "○",
-  done: "✓",
-  blocked: "!",
-  decided: "◆",
-  info: "•",
-};
+/** How many recent outline moves can be undone. */
+const MOVE_UNDO_LIMIT = 20;
+
+const IS_MAC_LIKE = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+
+const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
 
 const LONG_PRESS_MS = 500;
 /** Hold synced outline refreshes while an edit is focused and typing is recent. */
@@ -257,6 +285,129 @@ function indexTree(roots: OutlineTreeNode[]): FlatIndex {
   return { byId, parentOf, siblingsOf, allIds, childrenOf };
 }
 
+/** Places held updates beside the title without changing the header's layout. */
+function OutlineUpdatesPill({ count, onApply }: { count: number; onApply: () => void }) {
+  const ref = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
+    const pill = ref.current;
+    const group = pill?.parentElement;
+    if (!pill || !group) return;
+    const headings = () =>
+      Array.from(group.querySelectorAll<HTMLElement>(":scope > .shared-badge, :scope > .outline-title"));
+    const clearMasks = (elements: HTMLElement[]) => {
+      for (const el of elements) {
+        el.style.removeProperty("mask-image");
+        el.style.removeProperty("-webkit-mask-image");
+      }
+    };
+    let masked: HTMLElement[] = [];
+    const resize = new ResizeObserver(() => place());
+
+    function place() {
+      if (!pill || !group) return;
+      clearMasks(masked);
+      masked = [];
+      pill.classList.remove("is-compact");
+      const g = group.getBoundingClientRect();
+      const elements = headings();
+      const anchor = elements[elements.length - 1];
+      const height = pill.offsetHeight;
+      const gap = document.documentElement.classList.contains("phone-layout") ? 6 : 8;
+      const lines: { right: number; center: number; top: number; bottom: number }[] = [];
+      if (anchor) {
+        const range = document.createRange();
+        range.selectNodeContents(anchor);
+        for (const r of Array.from(range.getClientRects())) {
+          if (!r.width || !r.height) continue;
+          const center = (r.top + r.bottom) / 2;
+          const line = lines.find((l) => {
+            const overlap = Math.min(l.bottom, r.bottom) - Math.max(l.top, r.top);
+            return overlap > Math.min(l.bottom - l.top, r.height) / 2;
+          });
+          if (line) line.right = Math.max(line.right, r.right);
+          else lines.push({ right: r.right, center, top: r.top, bottom: r.bottom });
+        }
+      }
+      const findSpace = () =>
+        [...lines].reverse().find((l) => Math.max(0, l.right - g.left + gap) + pill.offsetWidth <= g.width);
+      let line = findSpace();
+      if (lines.length > 0 && !line) {
+        // Use a smaller label when the title leaves little room, especially on iPhone.
+        pill.classList.add("is-compact");
+        line = findSpace();
+      }
+      const width = pill.offsetWidth;
+      const fits = lines.length === 0 || line !== undefined;
+      line ??= lines[0];
+      const maxLeft = Math.max(0, g.width - width);
+      const left = fits ? (line ? Math.max(0, line.right - g.left + gap) : 0) : maxLeft;
+      const center = line ? line.center - g.top : g.height / 2;
+      const top =
+        g.height < height
+          ? (g.height - height) / 2
+          : Math.max(0, Math.min(center - height / 2, g.height - height));
+      pill.style.left = `${left}px`;
+      pill.style.top = `${top}px`;
+
+      if (!fits) {
+        for (const el of elements) {
+          const r = el.getBoundingClientRect();
+          const x = g.left + left - r.left;
+          const y1 = g.top + top - r.top;
+          const y2 = y1 + height;
+          if (r.right <= g.left + left || r.left >= g.left + left + width || y2 <= 0 || y1 >= r.height) continue;
+          // Hide only the part behind the pill; masking does not change layout.
+          const mask = [
+            `linear-gradient(to right, #000 ${Math.max(0, x - 10)}px, transparent ${Math.max(0, x - 2)}px)`,
+            `linear-gradient(to bottom, #000 ${y1}px, transparent ${y1}px)`,
+            `linear-gradient(to bottom, transparent ${y2}px, #000 ${y2}px)`,
+          ].join(", ");
+          el.style.setProperty("mask-image", mask);
+          el.style.setProperty("-webkit-mask-image", mask);
+          masked.push(el);
+        }
+      }
+    }
+
+    const observe = () => {
+      resize.disconnect();
+      resize.observe(group);
+      resize.observe(pill);
+      headings().forEach((el) => resize.observe(el));
+    };
+    place();
+    observe();
+    const mutations = new MutationObserver(() => {
+      observe();
+      place();
+    });
+    mutations.observe(group, { childList: true, subtree: true, characterData: true });
+    return () => {
+      resize.disconnect();
+      mutations.disconnect();
+      clearMasks(masked);
+    };
+  }, [count]);
+
+  const label = `${count} update${count === 1 ? "" : "s"} waiting`;
+  return (
+    <button
+      ref={ref}
+      type="button"
+      className="outline-updates-pill"
+      title={label}
+      aria-label={label}
+      onMouseDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={onApply}
+    >
+      <span className="outline-updates-full">{label}</span>
+      <span className="outline-updates-compact" aria-hidden="true">↻ {count}</span>
+    </button>
+  );
+}
+
 export function OutlineView(p: Props) {
   const collapseKey = `rvw.outline.collapsed.${p.vaultId ?? "primary"}.${p.outlineId}`;
   const [tree, setTree] = useState<OutlineTree | null>(null);
@@ -279,6 +430,11 @@ export function OutlineView(p: Props) {
   const [editText, setEditText] = useState("");
   const [itemMenu, setItemMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [toolbarMenu, setToolbarMenu] = useState<{ x: number; y: number } | null>(null);
+  const [statusPopup, setStatusPopup] = useState<
+    | { kind: "menu"; node: OutlineNode; anchor: HTMLElement }
+    | { kind: "key"; anchor: HTMLElement }
+    | null
+  >(null);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const [filterText, setFilterText] = useState("");
   const [hideDone, setHideDone] = useState(false);
@@ -293,6 +449,30 @@ export function OutlineView(p: Props) {
   } | null>(null);
   const suppressClickRef = useRef(false);
   const [newItemText, setNewItemText] = useState("");
+
+  // Synced "editing" marker: set while an item is in edit mode or the quick-add
+  // box has unadded text, refreshed while that lasts, cleared when editing
+  // stops or the outline closes. Agents hold outline notices while it is active.
+  const editingFlagRef = useRef<OutlineEditingFlag | null>(null);
+  const outlineIdForFlag = p.outlineId;
+  const vaultIdForFlag = p.vaultId;
+  useEffect(() => {
+    const flag = new OutlineEditingFlag({
+      set: () => backend.setOutlineEditing(outlineIdForFlag, vaultIdForFlag),
+      clear: () => backend.clearOutlineEditing(outlineIdForFlag, vaultIdForFlag),
+      sync: () => backend.syncNow(vaultIdForFlag),
+    });
+    editingFlagRef.current = flag;
+    return () => {
+      editingFlagRef.current = null;
+      flag.dispose();
+    };
+  }, [outlineIdForFlag, vaultIdForFlag]);
+  useEffect(() => {
+    editingFlagRef.current?.update(
+      outlineIsBeingEdited({ itemEditing: editingId !== null, quickAddText: newItemText }),
+    );
+  }, [editingId, newItemText, outlineIdForFlag, vaultIdForFlag]);
 
   // Drawers / modals
   const [drawer, setDrawer] = useState<
@@ -317,9 +497,43 @@ export function OutlineView(p: Props) {
   const draftNewIds = useRef<Set<string>>(new Set());
   /** head_rev of the row when editing began, so a remote change during the edit is detected. */
   const editBaseRev = useRef<string | null>(null);
+  const pendingOutlineEdits = useRef(new Set<Promise<boolean>>());
+  /** Live contents of the open editor, including changes made while a move is saving. */
+  const editSession = useRef<EditSession | null>(null);
+  /** Saves started by finishing an edit, which a following move must wait for. */
+  const finishingEdits = useRef(new Set<Promise<boolean>>());
+  const structuralMoves = useRef<Promise<void> | null>(null);
+  /** Revisions produced by this view's own edits and moves, keyed by item and previous revision. */
+  const localChanges = useRef(new Map<string, OutlineNode>());
   const [highlightId, setHighlightId] = useState<string | null>(null);
+  /** A successful local addition to reveal after React has rendered the new row. */
+  const [addedItem, setAddedItem] = useState<{
+    id: string;
+    focus: boolean;
+    outlineId: string;
+    vaultId?: string;
+  } | null>(null);
+  const revealedAddedItem = useRef<typeof addedItem>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
+  /** Recent saved moves, newest last, so an accidental move can be put back. */
+  const moveUndoRef = useRef<OutlineMoveRecord[]>([]);
+  /** Undo a move (the newest when none is given); replaced every render so it sees the current tree. */
+  const undoMoveRef = useRef<(rec?: OutlineMoveRecord) => Promise<void>>(async () => {});
+
+  // Cmd+Z (Mac) / Ctrl+Z undoes the last outline move, but only outside text
+  // fields: while typing, the keys stay the normal text undo.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || !isUndoShortcut(e, IS_MAC_LIKE)) return;
+      if (isPromptDialogOpen() || isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+      if (moveUndoRef.current.length === 0) return;
+      e.preventDefault();
+      void undoMoveRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const dragRef = useRef<{
     id: string;
     pointerId: number;
@@ -367,14 +581,7 @@ export function OutlineView(p: Props) {
     const c = sc.getBoundingClientRect();
     const vv = window.visualViewport;
     const bar = sc.parentElement?.querySelector<HTMLElement>(".outline-edit-bar");
-    const pill = sc.querySelector<HTMLElement>(".outline-updates-pill");
     const containerTop = c.top + sc.clientTop;
-    let stickyBottom: number | null = null;
-    if (pill) {
-      const pr = pill.getBoundingClientRect();
-      // The pill only covers rows once it sticks to the top of the container.
-      if (pr.top <= containerTop + 8) stickyBottom = pr.bottom;
-    }
     return {
       rowTop: r.top,
       rowBottom: r.bottom,
@@ -383,7 +590,6 @@ export function OutlineView(p: Props) {
       viewportTop: vv?.offsetTop ?? 0,
       viewportHeight: vv?.height ?? window.innerHeight,
       toolbarTop: bar ? bar.getBoundingClientRect().top : null,
-      stickyBottom,
     };
   };
 
@@ -494,9 +700,11 @@ export function OutlineView(p: Props) {
   useEffect(() => {
     setLoading(true);
     setZoomNodeId(null);
+    editSession.current = null;
     setEditingId(null);
     setItemMenu(null);
     setToolbarMenu(null);
+    setStatusPopup(null);
     setDetailsId(null);
     load();
   }, [load]);
@@ -669,6 +877,7 @@ export function OutlineView(p: Props) {
   // Keep the field visible as typed text wraps onto more lines.
   const changeEditText = (el: HTMLTextAreaElement, value: string) => {
     const before = editGeometry();
+    if (editSession.current) editSession.current.text = value;
     setEditText(value);
     autosizeEdit(el);
     if (before && Math.abs(outlineEditScrollDelta(before)) <= 0.5) revealEditedRow();
@@ -745,13 +954,61 @@ export function OutlineView(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree]);
 
+  const rememberLocalChange = (id: string, from: string | null | undefined, out: OutlineMutationOutcome) => {
+    if (from && out.outcome === "saved") localChanges.current.set(id + ":" + from, out.node);
+  };
+
+  const latestLocal = (id: string, rev: string | null | undefined): OutlineNode | null => {
+    if (!rev) return null;
+    let next = localChanges.current.get(id + ":" + rev) ?? null;
+    const seen = new Set<string>([rev]);
+    while (next && !seen.has(next.head_rev)) {
+      seen.add(next.head_rev);
+      const following = localChanges.current.get(id + ":" + next.head_rev);
+      if (!following) break;
+      next = following;
+    }
+    return next;
+  };
+
   const startEdit = (node: OutlineNode) => {
     lastTypedAt.current = Date.now();
     setItemMenu(null);
     setEditingId(node.id);
-    editBaseRev.current = node.head_rev;
-    setEditText(draftNewIds.current.has(node.id) ? "" : node.text);
+    const latest = latestLocal(node.id, node.head_rev) ?? node;
+    editBaseRev.current = latest.head_rev;
+    const text = draftNewIds.current.has(node.id) ? "" : latest.text;
+    editSession.current = { id: node.id, text, savedText: latest.text };
+    setEditText(text);
     setTimeout(() => editInputRef.current?.focus(), 0);
+  };
+
+  /** Save text, allowing it through only when the intervening changes were just moves. */
+  const saveEditedText = async (id: string, text: string, base: string): Promise<OutlineMutationOutcome> => {
+    let out = await backend.editOutlineNode({ vaultId: p.vaultId, id, text, expectRev: base });
+    if (out.outcome === "saved") {
+      rememberLocalChange(id, base, out);
+      return out;
+    }
+    if (out.outcome !== "conflict" || out.current.deleted) return out;
+    const current = out.current;
+    if (current.text === text) return { outcome: "no_op", node: current };
+    try {
+      const page = await backend.getOutlineTimeline({ vaultId: p.vaultId, nodeId: id, limit: 200 });
+      if (onlyMovesSince(page.entries.map((entry) => entry.rev), base, current.head_rev)) {
+        out = await backend.editOutlineNode({
+          vaultId: p.vaultId,
+          id,
+          text,
+          expectRev: current.head_rev,
+        });
+        rememberLocalChange(id, current.head_rev, out);
+        rememberLocalChange(id, base, out);
+      }
+    } catch {
+      // If history cannot be read, keep the conflict and leave the typed text in the editor.
+    }
+    return out;
   };
 
   const discardDraft = async (id: string) => {
@@ -765,9 +1022,78 @@ export function OutlineView(p: Props) {
     p.onOutlineChanged?.();
   };
 
-  const commitEdit = async (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
-    const trimmed = editText.trim();
+  const conflictMessage = (current: OutlineNode | null, text: string, restored: boolean, error?: string) => {
+    const reason = error ? "Could not save your text (" + error + ")." : "This item changed elsewhere.";
+    if (restored) {
+      return current
+        ? reason + " Your text is still in the editor. Saved text: “" + current.text +
+          "”. Escape keeps the saved text; saving again replaces it with yours."
+        : reason + " Your text is still in the editor.";
+    }
+    return reason + " Your unsaved text was: “" + text + "”." + (current ? " It is also recorded in Timeline." : "");
+  };
+
+  const commitEdit = (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
+    const session = editSession.current;
+    // A blur can arrive after the edit already finished.
+    if (!session || session.id !== node.id) return Promise.resolve(false);
+    const deferred = structuralMoves.current !== null;
+    let job: Promise<boolean>;
+    if (deferred) {
+      job = (async () => {
+        while (structuralMoves.current) await structuralMoves.current;
+        if (editSession.current !== session) return false;
+        // The move could not save the draft. Leave it open for the person to review.
+        if (session.needsReview) return false;
+        const finishing = commitEditNow(node, addSiblingAfter);
+        finishingEdits.current.add(finishing);
+        try {
+          return await finishing;
+        } finally {
+          finishingEdits.current.delete(finishing);
+        }
+      })();
+    } else {
+      job = commitEditNow(node, addSiblingAfter);
+      finishingEdits.current.add(job);
+    }
+    pendingOutlineEdits.current.add(job);
+    const cleanup = () => {
+      pendingOutlineEdits.current.delete(job);
+      finishingEdits.current.delete(job);
+    };
+    void job.then(cleanup, cleanup);
+    return job;
+  };
+
+  const restoreUnsaved = (
+    session: EditSession,
+    current: OutlineNode | null,
+    base: string | null,
+    error?: string,
+  ) => {
+    const canRestore = editSession.current === null && !current?.deleted;
+    if (canRestore) {
+      editSession.current = {
+        id: session.id,
+        text: session.text,
+        savedText: current?.text ?? session.savedText,
+        needsReview: true,
+      };
+      editBaseRev.current = base;
+      setEditingId(session.id);
+      setEditText(session.text);
+    }
+    setErr(conflictMessage(current, session.text, canRestore, error));
+    p.onToast?.(error ? "Could not save — your text was kept" : "Edit conflicted — your text was kept");
+  };
+
+  const commitEditNow = async (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
+    const session = editSession.current!;
+    const trimmed = session.text.trim();
+    const base = editBaseRev.current ?? node.head_rev;
     const isDraft = draftNewIds.current.has(node.id);
+    editSession.current = null;
     setEditingId(null);
     if (isDraft && !trimmed) {
       // A new item left empty is discarded instead of keeping placeholder text.
@@ -775,22 +1101,21 @@ export function OutlineView(p: Props) {
       return false;
     }
     if (isDraft) draftNewIds.current.delete(node.id);
-    if (!trimmed || trimmed === node.text) {
+    if (!trimmed || trimmed === session.savedText) {
       if (addSiblingAfter) {
         await handleAddSibling(node);
       }
       return true;
     }
     try {
-      const out = await backend.editOutlineNode({
-        vaultId: p.vaultId,
-        id: node.id,
-        text: trimmed,
-        expectRev: editBaseRev.current ?? node.head_rev,
-      });
+      const out = await saveEditedText(node.id, trimmed, base);
       if (out.outcome === "conflict") {
-        p.onToast?.("Edit conflicted with a remote change — conflict recorded in Timeline");
-      } else if (out.outcome === "saved" && out.warnings.length > 0) {
+        await reloadKeepingPlace();
+        p.onOutlineChanged?.();
+        restoreUnsaved(session, out.current, out.current.deleted ? null : out.current.head_rev);
+        return false;
+      }
+      if (out.outcome === "saved" && out.warnings.length > 0) {
         p.onToast?.(out.warnings[0]);
       }
       await reloadKeepingPlace();
@@ -799,10 +1124,106 @@ export function OutlineView(p: Props) {
         await handleAddSibling(node);
       }
     } catch (e) {
-      setErr(errorText(e));
+      restoreUnsaved(session, null, base, errorText(e));
+      return false;
     }
     return true;
   };
+
+  /** Save any open draft before changing the outline's structure. */
+  const moveKeepingDraft = (
+    params: {
+      vaultId?: string;
+      id: string;
+      newParentId: string;
+      beforeId?: string | null;
+      afterId?: string | null;
+      expectRev?: string | null;
+    },
+    notifyConflict = true,
+  ): Promise<OutlineMutationOutcome> => {
+    const previous = structuralMoves.current;
+    const earlierSaves = Array.from(finishingEdits.current);
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    structuralMoves.current = done;
+
+    const run = async (): Promise<OutlineMutationOutcome> => {
+      try {
+        if (previous) await previous;
+        if (earlierSaves.length) await Promise.all(earlierSaves);
+
+        const session = editSession.current;
+        if (session) {
+          if (session.needsReview) {
+            // The previous save failed. Stop this move and let the person review the text.
+            session.needsReview = false;
+            throw new MoveStopped();
+          }
+          const text = session.text.trim();
+          const base = editBaseRev.current;
+          if (text && base && text !== session.savedText) {
+            let saved: OutlineMutationOutcome;
+            try {
+              saved = await saveEditedText(session.id, text, base);
+            } catch (e) {
+              session.needsReview = true;
+              setErr(conflictMessage(null, session.text, editSession.current === session, errorText(e)));
+              throw new MoveStopped();
+            }
+            if (saved.outcome === "conflict") {
+              await reloadKeepingPlace();
+              p.onOutlineChanged?.();
+              const same = editSession.current === session;
+              if (same) {
+                session.needsReview = true;
+                if (!saved.current.deleted) {
+                  editBaseRev.current = saved.current.head_rev;
+                  session.savedText = saved.current.text;
+                }
+              }
+              setErr(conflictMessage(saved.current, session.text, same));
+              p.onToast?.("Edit conflicted — your text was kept");
+              throw new MoveStopped();
+            }
+            draftNewIds.current.delete(session.id);
+            session.savedText = saved.node.text;
+            if (editSession.current === session) editBaseRev.current = saved.node.head_rev;
+            if (saved.outcome === "saved" && saved.warnings.length > 0) p.onToast?.(saved.warnings[0]);
+            p.onOutlineChanged?.();
+          } else if (text) {
+            draftNewIds.current.delete(session.id);
+          }
+        }
+
+        const editingTarget = editSession.current?.id === params.id;
+        const initialRev = editingTarget ? (editBaseRev.current ?? params.expectRev) : params.expectRev;
+        const before = latestLocal(params.id, initialRev);
+        const expectRev = before?.head_rev ?? initialRev;
+        const out = await backend.moveOutlineNode({ ...params, expectRev });
+        rememberLocalChange(params.id, expectRev, out);
+        if (out.outcome === "saved" && editSession.current?.id === params.id) {
+          const editorRev = editBaseRev.current;
+          const editorLatest = latestLocal(params.id, editorRev);
+          if (editorRev === expectRev || editorLatest?.head_rev === out.node.head_rev) {
+            editBaseRev.current = out.node.head_rev;
+            editSession.current.savedText = out.node.text;
+          }
+        }
+        if (notifyConflict && out.outcome === "conflict") {
+          p.onToast?.("Move conflicted with another change — conflict recorded in Timeline");
+        }
+        return out;
+      } finally {
+        if (structuralMoves.current === done) structuralMoves.current = null;
+        finish();
+      }
+    };
+    return run();
+  };
+
   const handleAddChild = async (parentId: string, initialText = "New item") => {
     try {
       const out = await backend.addOutlineNode({
@@ -818,6 +1239,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
         startEdit(out.node);
+        setAddedItem({ id: out.node.id, focus: true, outlineId: p.outlineId, vaultId: p.vaultId });
       }
     } catch (e) {
       setErr(errorText(e));
@@ -843,9 +1265,83 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
         startEdit(out.node);
+        setAddedItem({ id: out.node.id, focus: true, outlineId: p.outlineId, vaultId: p.vaultId });
       }
     } catch (e) {
       setErr(errorText(e));
+    }
+  };
+
+  // ---------------------------------------------------------------- move undo
+
+  /** Remember a saved move and offer Undo in a toast (the only way on a phone). */
+  const noteMove = (node: OutlineNode, from: OutlineSpot | null, out: OutlineMutationOutcome) => {
+    if (!from || out.outcome !== "saved" || !out.node.parent_id) return;
+    const rec: OutlineMoveRecord = {
+      nodeId: node.id,
+      from,
+      movedParentId: out.node.parent_id,
+      movedOrderKey: out.node.order_key,
+    };
+    moveUndoRef.current = [...moveUndoRef.current, rec].slice(-MOVE_UNDO_LIMIT);
+    const text = out.node.text.trim();
+    const label = text.length > 40 ? text.slice(0, 40) + "…" : text || "item";
+    p.onToast?.(
+      <span>
+        Moved “{label}”.{" "}
+        <button
+          className="toast-undo"
+          title={p.phone ? "Put it back" : IS_MAC_LIKE ? "Put it back (⌘Z)" : "Put it back (Ctrl+Z)"}
+          onClick={() => void undoMoveRef.current(rec)}
+        >
+          Undo
+        </button>
+      </span>
+    );
+  };
+
+  undoMoveRef.current = async (wanted?: OutlineMoveRecord) => {
+    const stack = moveUndoRef.current;
+    const rec = wanted ?? stack[stack.length - 1];
+    if (!rec || !stack.includes(rec)) {
+      if (wanted) p.onToast?.("That move was already undone.");
+      return;
+    }
+    moveUndoRef.current = stack.filter((r) => r !== rec);
+    const cur = flat.byId.get(rec.nodeId)?.node;
+    const plan = planUndoMove(flat, rec, cur);
+    if (!plan.ok) {
+      p.onToast?.(plan.reason);
+      return;
+    }
+    try {
+      // A new move, checked against the item's current revision: a change made
+      // elsewhere in the meantime is kept, not overwritten.
+      const out = await moveKeepingDraft({
+        vaultId: p.vaultId,
+        id: rec.nodeId,
+        newParentId: plan.req.newParentId,
+        beforeId: plan.req.beforeId,
+        afterId: plan.req.afterId,
+        expectRev: cur?.head_rev,
+      }, false);
+      if (out.outcome === "conflict") {
+        p.onToast?.("Could not undo the move: the item was changed elsewhere — see Timeline");
+      } else {
+        p.onToast?.("Move undone");
+        if (collapsed[plan.req.newParentId]) {
+          persistCollapsed({ ...collapsed, [plan.req.newParentId]: false });
+        }
+      }
+      await reloadKeepingPlace();
+      p.onOutlineChanged?.();
+      if (out.outcome !== "conflict") flashNode(rec.nodeId);
+    } catch (e) {
+      if (e instanceof MoveStopped) {
+        moveUndoRef.current = [...moveUndoRef.current, rec];
+      } else {
+        setErr(errorText(e));
+      }
     }
   };
 
@@ -854,8 +1350,9 @@ export function OutlineView(p: Props) {
     const idx = sibs.findIndex((s) => s.node.id === node.id);
     if (idx <= 0) return;
     const prevSibling = sibs[idx - 1].node;
+    const from = spotOf(flat, node.id);
     try {
-      await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: prevSibling.id,
@@ -866,8 +1363,9 @@ export function OutlineView(p: Props) {
       }
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -875,8 +1373,9 @@ export function OutlineView(p: Props) {
     const idx = dropIndex();
     const req = idx ? outdentMove(idx, node.id) : null;
     if (!req) return;
+    const from = spotOf(flat, node.id);
     try {
-      await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: req.newParentId,
@@ -885,22 +1384,21 @@ export function OutlineView(p: Props) {
       });
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
   const handleMoveVertical = async (node: OutlineNode, dir: -1 | 1) => {
     const parentId = flat.parentOf.get(node.id);
     if (!parentId) return;
-    const sibs = flat.siblingsOf.get(node.id) ?? [];
-    const idx = sibs.findIndex((s) => s.node.id === node.id);
-    const targetIdx = idx + dir;
-    if (targetIdx < 0 || targetIdx >= sibs.length) return;
-    const beforeId = dir === -1 ? sibs[targetIdx].node.id : null;
-    const afterId = dir === 1 ? sibs[targetIdx].node.id : null;
+    const req = displayedVerticalMove(flat.siblingsOf.get(node.id) ?? [], parentId, node.id, dir, isHidden);
+    if (!req) return;
+    const { beforeId, afterId } = req;
+    const from = spotOf(flat, node.id);
     try {
-      await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: parentId,
@@ -910,8 +1408,9 @@ export function OutlineView(p: Props) {
       });
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -928,12 +1427,6 @@ export function OutlineView(p: Props) {
     } catch (e) {
       setErr(errorText(e));
     }
-  };
-
-  const cycleStatus = (node: OutlineNode) => {
-    const idx = STATUSES.indexOf(node.status);
-    const next = STATUSES[(idx + 1) % STATUSES.length];
-    handleStatus(node, next);
   };
 
   const handleDelete = async (node: OutlineNode) => {
@@ -996,13 +1489,16 @@ export function OutlineView(p: Props) {
     if (!text || !activeRoot) return;
     setNewItemText("");
     try {
-      await backend.addOutlineNode({
+      const out = await backend.addOutlineNode({
         vaultId: p.vaultId,
         parentId: activeRoot.node.id,
         text,
       });
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      if (out.outcome === "saved") {
+        setAddedItem({ id: out.node.id, focus: false, outlineId: p.outlineId, vaultId: p.vaultId });
+      }
     } catch (err2) {
       setErr(errorText(err2));
     }
@@ -1077,6 +1573,25 @@ export function OutlineView(p: Props) {
     tn.children.length > 0 &&
     tn.node.status === "info";
 
+  const showLoading = loading && !tree;
+  const itemMenuOpenRef = useRef(false);
+  itemMenuOpenRef.current = itemMenu !== null;
+  const touchSelectionGuard = useRef<ReturnType<typeof guardOutlineTouchSelection> | null>(null);
+  useLayoutEffect(() => {
+    const root = mainRef.current;
+    if (!root) return;
+    const guard = guardOutlineTouchSelection(document, root, () => itemMenuOpenRef.current);
+    touchSelectionGuard.current = guard;
+    return () => {
+      guard.dispose();
+      touchSelectionGuard.current = null;
+    };
+  }, [showLoading]);
+
+  useEffect(() => {
+    if (itemMenu) touchSelectionGuard.current?.clearForMenu();
+  }, [itemMenu]);
+
   const cancelLongPress = () => {
     const lp = longPressRef.current;
     if (lp) window.clearTimeout(lp.timer);
@@ -1084,6 +1599,8 @@ export function OutlineView(p: Props) {
   };
 
   const openItemMenu = (id: string, x: number, y: number) => {
+    touchSelectionGuard.current?.clearForMenu();
+    setStatusPopup(null);
     setToolbarMenu(null);
     setItemMenu({ id, x, y });
   };
@@ -1102,7 +1619,7 @@ export function OutlineView(p: Props) {
     const tn = flat.byId.get(id);
     if (!tn) return [];
     if (collapsed[id] && query === "") return [];
-    return tn.children.filter((c) => !isHidden(c)).map((c) => c.node.id);
+    return blockedFirst(tn.children.filter((c) => !isHidden(c))).map((c) => c.node.id);
   };
 
   const flashNode = (id: string) => {
@@ -1138,15 +1655,167 @@ export function OutlineView(p: Props) {
     return false;
   };
 
-  useEffect(() => {
-    if (!tree || !pendingNodeHighlight) return;
-    const id = pendingNodeHighlight;
-    if (flat.byId.has(id)) {
-      pendingNodeHighlight = null;
-      revealNode(id);
+  // Reveal only items the person added here. Synced updates keep their scroll
+  // position so that reading and typing are not interrupted.
+  useLayoutEffect(() => {
+    if (!addedItem || !tree || revealedAddedItem.current === addedItem) return;
+    const finish = () => {
+      revealedAddedItem.current = addedItem;
+      setAddedItem((cur) => (cur === addedItem ? null : cur));
+    };
+    if (addedItem.outlineId !== p.outlineId || addedItem.vaultId !== p.vaultId) {
+      finish();
+      return;
     }
+    const id = addedItem.id;
+    if (addedItem.focus && editingId !== id) {
+      finish();
+      return;
+    }
+    if (!flat.byId.has(id)) return;
+
+    let needRender = false;
+    const outsideZoom = !!zoomNodeId && !isInZoom(id);
+    if (outsideZoom) {
+      setZoomNodeId(null);
+      needRender = true;
+    }
+    const stopAt = outsideZoom ? rootTreeNode?.node.id : activeRoot?.node.id;
+    const next = { ...collapsed };
+    let expand = false;
+    let cur: string | null | undefined = id;
+    const visited = new Set<string>();
+    while (cur && cur !== stopAt && !visited.has(cur)) {
+      visited.add(cur);
+      const tn = flat.byId.get(cur);
+      if (!tn) break;
+      if (cur !== id && next[cur]) {
+        next[cur] = false;
+        expand = true;
+      }
+      if (query && !subtreeMatches(tn, query)) {
+        setFilterText("");
+        needRender = true;
+      }
+      if (hideDone && tn.node.status === "done" && !hasUnfinishedDescendant(tn)) {
+        setHideDone(false);
+        needRender = true;
+      }
+      cur = flat.parentOf.get(cur);
+    }
+    if (expand) {
+      persistCollapsed(next);
+      needRender = true;
+    }
+    if (needRender) return;
+
+    const row = mainRef.current?.querySelector<HTMLElement>(`.outline-row[data-node-id="${CSS.escape(id)}"]`);
+    finish();
+    if (!row) return;
+    if (addedItem.focus) {
+      const input = row.querySelector<HTMLTextAreaElement>("textarea.outline-edit-input");
+      if (input && document.activeElement !== input) input.focus({ preventScroll: true });
+    }
+    row.scrollIntoView({ block: "center", inline: "nearest", behavior: "auto" });
+    if (addedItem.focus && p.phone) revealEditedRow();
+    flashNode(id);
+    // Each local addition is consumed once, after the row and its ancestors are rendered.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addedItem, tree, flat, collapsed, zoomNodeId, filterText, hideDone, editingId, p.outlineId, p.vaultId]);
+
+  const revealNodeLive = useRef(revealNode);
+  revealNodeLive.current = revealNode;
+  useEffect(() => {
+    const show = () => {
+      if (!tree || !pendingNodeHighlight) return;
+      const id = pendingNodeHighlight;
+      if (flat.byId.has(id)) {
+        pendingNodeHighlight = null;
+        revealNodeLive.current(id);
+      }
+    };
+    show();
+    window.addEventListener("rvw-show-outline-item", show);
+    return () => window.removeEventListener("rvw-show-outline-item", show);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree]);
+
+  const findLive = useRef({ flat, collapsed, zoomNodeId, isInZoom, tree, editingId, persistCollapsed, load, hideDone, filterText, p });
+  findLive.current = { flat, collapsed, zoomNodeId, isInZoom, tree, editingId, persistCollapsed, load, hideDone, filterText, p };
+  useLayoutEffect(() => {
+    if (!tree || !rootTreeNode) return;
+    const docs = flat.allIds
+      .filter((id) => id !== rootTreeNode.node.id)
+      .map((id) => flat.byId.get(id)!.node)
+      .filter((n) => !n.deleted)
+      .map((n) => ({ id: n.id, text: n.text }));
+    const adapter = {
+      key: "outline:" + (p.vaultId ?? "primary") + ":" + p.outlineId,
+      docs,
+      reveal: (id: string) => {
+        const s = findLive.current;
+        const next = { ...s.collapsed };
+        let changed = false;
+        let cur = s.flat.parentOf.get(id);
+        while (cur) {
+          if (next[cur]) {
+            next[cur] = false;
+            changed = true;
+          }
+          cur = s.flat.parentOf.get(cur);
+        }
+        if (changed) s.persistCollapsed(next);
+        if (s.zoomNodeId && !s.isInZoom(id)) setZoomNodeId(null);
+        const target = s.flat.byId.get(id);
+        if (target) {
+          let nodeId: string | null | undefined = id;
+          while (nodeId) {
+            const tn = s.flat.byId.get(nodeId);
+            if (!tn) break;
+            if (s.filterText.trim() && !subtreeMatches(tn, s.filterText.trim().toLowerCase())) setFilterText("");
+            if (s.hideDone && tn.node.status === "done" && !hasUnfinishedDescendant(tn)) setHideDone(false);
+            nodeId = s.flat.parentOf.get(nodeId);
+          }
+        }
+      },
+      replace: async (changes: { id: string; expected: string; text: string }[]) => {
+        if (pendingOutlineEdits.current.size) {
+          await Promise.all(Array.from(pendingOutlineEdits.current));
+          throw new Error("The outline item you were editing has been saved. Check the matches and try replacing again.");
+        }
+        const s = findLive.current;
+        if (s.editingId) throw new Error("Finish editing the outline item before replacing text.");
+        let failed = 0;
+        let failure = "";
+        try {
+          for (const c of changes) {
+            const node = s.flat.byId.get(c.id)?.node;
+            if (!node || node.text !== c.expected) {
+              failed++;
+              continue;
+            }
+            const out = await backend.editOutlineNode({
+              vaultId: s.p.vaultId,
+              id: c.id,
+              text: c.text,
+              expectRev: node.head_rev,
+            });
+            if (out.outcome === "conflict") failed++;
+            else if (out.outcome === "saved" && out.warnings.length) s.p.onToast?.(out.warnings[0]);
+          }
+        } catch (e) {
+          failure = errorText(e);
+        } finally {
+          await findLive.current.load();
+          findLive.current.p.onOutlineChanged?.();
+        }
+        if (failure) throw new Error(failure);
+        if (failed) throw new Error(failed === 1 ? "One item changed elsewhere and was not replaced." : failed + " items changed elsewhere and were not replaced.");
+      },
+    };
+    setOutlineFindAdapter(adapter);
+    return () => setOutlineFindAdapter(null, adapter);
+  }, [tree, rootTreeNode, flat, p.outlineId, p.vaultId]);
 
   const jumpToNode = async (nodeId: string) => {
     if (flat.byId.has(nodeId)) {
@@ -1217,8 +1886,9 @@ export function OutlineView(p: Props) {
   const applyMove = async (id: string, req: { newParentId: string; beforeId: string | null; afterId: string | null }) => {
     const node = flat.byId.get(id)?.node;
     if (!node) return;
+    const from = spotOf(flat, id);
     try {
-      const out = await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id,
         newParentId: req.newParentId,
@@ -1226,16 +1896,14 @@ export function OutlineView(p: Props) {
         afterId: req.afterId,
         expectRev: node.head_rev,
       });
-      if (out.outcome === "conflict") {
-        p.onToast?.("Move conflicted with a remote change — conflict recorded in Timeline");
-      }
       if (req.newParentId && collapsed[req.newParentId]) {
         persistCollapsed({ ...collapsed, [req.newParentId]: false });
       }
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -1254,7 +1922,7 @@ export function OutlineView(p: Props) {
       hint = { targetId: activeRoot.node.id, zone: "child" };
     }
     if (!hint) return null;
-    return dropToMove(idx, sourceId, hint, visibleDropChildren) ? hint : null;
+    return displayedDropToMove({ ...idx, byId: flat.byId }, sourceId, hint, visibleDropChildren, isHidden) ? hint : null;
   };
 
   const autoScroll = (y: number) => {
@@ -1274,7 +1942,7 @@ export function OutlineView(p: Props) {
     if (!d || !d.active || !commit || !d.hint) return;
     const idx = dropIndex();
     if (!idx) return;
-    const req = dropToMove(idx, d.id, d.hint, visibleDropChildren);
+    const req = displayedDropToMove({ ...idx, byId: flat.byId }, d.id, d.hint, visibleDropChildren, isHidden);
     if (req) void applyMove(d.id, req);
   };
 
@@ -1364,7 +2032,7 @@ export function OutlineView(p: Props) {
     const concisionWarn = isEditing && (words > 25 || hasMultiSentence(editText));
     const menuOpen = itemMenu?.id === node.id;
     const metaTitle = `${node.modified_by} · ${formatRelative(node.modified_at)} (${formatExactLocal(node.modified_at)})`;
-    const visibleChildren = children.filter((c) => !isHidden(c));
+    const visibleChildren = blockedFirst(children.filter((c) => !isHidden(c)));
 
     let sectionCount = "";
     if (section) {
@@ -1408,6 +2076,7 @@ export function OutlineView(p: Props) {
             const y = e.clientY;
             const timer = window.setTimeout(() => {
               if (longPressRef.current) longPressRef.current.fired = true;
+              touchSelectionGuard.current?.clearForMenu();
               suppressClickRef.current = true;
               // Arm dragging: moving now drags the item, lifting without moving opens the menu.
               const d = dragRef.current;
@@ -1474,9 +2143,24 @@ export function OutlineView(p: Props) {
             <button
               type="button"
               className={`status-mark status-${node.status}`}
-              onClick={() => cycleStatus(node)}
-              title={`Status: ${node.status}. Click to change.`}
+              onClick={(e) => {
+                const anchor = e.currentTarget;
+                setItemMenu(null);
+                setToolbarMenu(null);
+                setStatusPopup(statusPopup?.kind === "menu" && statusPopup.anchor === anchor
+                  ? null
+                  : { kind: "menu", node, anchor });
+              }}
+              onPointerDown={(e) => {
+                if (e.pointerType === "touch" || e.pointerType === "pen") {
+                  e.stopPropagation();
+                  cancelLongPress();
+                }
+              }}
+              title={`Status: ${node.status}. Choose to change.`}
               aria-label={`Status: ${node.status}`}
+              aria-haspopup="menu"
+              aria-expanded={statusPopup?.kind === "menu" && statusPopup.node.id === node.id}
             >
               <span aria-hidden="true">{STATUS_MARKS[node.status]}</span>
             </button>
@@ -1506,6 +2190,7 @@ export function OutlineView(p: Props) {
                       commitEdit(node, !e.shiftKey);
                     } else if (e.key === "Escape") {
                       e.preventDefault();
+                      editSession.current = null;
                       setEditingId(null);
                       if (draftNewIds.current.has(node.id) && !editText.trim()) {
                         void discardDraft(node.id);
@@ -1515,15 +2200,17 @@ export function OutlineView(p: Props) {
                       e.stopPropagation();
                       const outdent = e.shiftKey;
                       const caret = e.currentTarget.selectionStart ?? editText.length;
-                      void commitEdit(node, false).then(async (kept) => {
-                        if (kept === false) return;
-                        if (outdent) await handleOutdent(node);
-                        else await handleIndent(node);
+                      if (draftNewIds.current.has(node.id) && !editText.trim()) {
+                        void commitEdit(node, false);
+                        return;
+                      }
+                      const session = editSession.current;
+                      void (outdent ? handleOutdent(node) : handleIndent(node)).then(() => {
+                        if (!session || editSession.current !== session) return;
                         // Stay in the same field so repeated Tab / Shift+Tab keeps working.
-                        setEditingId(node.id);
                         window.setTimeout(() => {
                           const ta = editInputRef.current;
-                          if (!ta) return;
+                          if (!ta || editSession.current !== session) return;
                           ta.focus({ preventScroll: true });
                           try {
                             ta.setSelectionRange(caret, caret);
@@ -1686,7 +2373,7 @@ export function OutlineView(p: Props) {
 
   const toolbarMenuItems: MenuItem[] = [
     {
-      label: findOpen ? "Close find" : "Find…",
+      label: findOpen ? "Close filter" : "Filter items…",
       onClick: () => {
         if (findOpen) {
           setFilterText("");
@@ -1733,11 +2420,11 @@ export function OutlineView(p: Props) {
   const keepFocus = (e: React.SyntheticEvent) => e.preventDefault();
 
   if (loading && !tree) {
-    return <div className="outline-view muted">Loading outline…</div>;
+    return <div className="outline-view muted" data-outline-file-drop={`outline:${p.vaultId ?? "primary"}:${p.outlineId}`}>Loading outline…</div>;
   }
 
   return (
-    <div className="outline-shell">
+    <div className="outline-shell" data-outline-file-drop={`outline:${p.vaultId ?? "primary"}:${p.outlineId}`}>
       <div
         ref={mainRef}
         className={`outline-main safe-area safe-area-content${p.phone && editingNode ? " editing-active" : ""}`}>
@@ -1754,8 +2441,10 @@ export function OutlineView(p: Props) {
                 {dotRows.has(TITLE_DOT) && changedDot}
               </h2>
             )}
+            {heldUpdates > 0 && <OutlineUpdatesPill count={heldUpdates} onApply={applyHeldUpdates} />}
           </div>
           <div className="outline-toolbar-actions">
+            {p.phone && p.onFind && <FindButton outline onClick={p.onFind} />}
             {findOpen && (
               <input
                 ref={findInputRef}
@@ -1769,8 +2458,8 @@ export function OutlineView(p: Props) {
                     setFindOpen(false);
                   }
                 }}
-                placeholder="Find"
-                aria-label="Find in this outline"
+                placeholder="Filter"
+                aria-label="Filter this outline"
               />
             )}
             <button
@@ -1787,6 +2476,22 @@ export function OutlineView(p: Props) {
             </button>
             <button
               type="button"
+              className={`outline-icon-btn outline-status-key-btn ${statusPopup?.kind === "key" ? "active" : ""}`}
+              aria-label="Status key"
+              aria-haspopup="dialog"
+              aria-expanded={statusPopup?.kind === "key"}
+              title="What the status icons mean"
+              onClick={(e) => {
+                const anchor = e.currentTarget;
+                setItemMenu(null);
+                setToolbarMenu(null);
+                setStatusPopup(statusPopup?.kind === "key" ? null : { kind: "key", anchor });
+              }}
+            >
+              <span aria-hidden="true">{p.phone ? "?" : "Key"}</span>
+            </button>
+            <button
+              type="button"
               className={`outline-icon-btn outline-overflow-btn ${toolbarMenu || drawer?.kind === "timeline" || hideDone || filterText ? "active" : ""}`}
               aria-label="More outline actions"
               aria-haspopup="menu"
@@ -1797,6 +2502,7 @@ export function OutlineView(p: Props) {
                   return;
                 }
                 setItemMenu(null);
+                setStatusPopup(null);
                 const r = e.currentTarget.getBoundingClientRect();
                 setToolbarMenu({ x: r.right, y: r.bottom });
               }}
@@ -1825,12 +2531,6 @@ export function OutlineView(p: Props) {
 
         {err && <div className="error small">{err}</div>}
 
-        {heldUpdates > 0 && (
-          <button type="button" className="outline-updates-pill" onMouseDown={(e) => e.preventDefault()} onPointerDown={(e) => e.preventDefault()} onClick={applyHeldUpdates}>
-            {heldUpdates} update{heldUpdates === 1 ? "" : "s"} waiting
-          </button>
-        )}
-
         <div className="outline-tree">
           {activeRoot ? (
             <>
@@ -1839,7 +2539,7 @@ export function OutlineView(p: Props) {
                   No items yet. Add one below — press Enter to add siblings, Tab / Shift+Tab to indent or outdent.
                 </div>
               )}
-              {activeRoot.children.map((child) => renderBranch(child, 0))}
+              {blockedFirst(activeRoot.children).map((child) => renderBranch(child, 0))}
               {activeRoot.children.length > 0 &&
                 activeRoot.children.every((child) => isHidden(child)) && (
                   <div className="muted small outline-empty">
@@ -1866,6 +2566,19 @@ export function OutlineView(p: Props) {
           </form>
         )}
       </div>
+
+      {statusPopup && statusPopup.anchor.isConnected &&
+        (statusPopup.kind === "key" || flat.byId.has(statusPopup.node.id)) && (
+        <OutlineStatusPopup
+          key={statusPopup.kind === "menu" ? statusPopup.node.id : "key"}
+          anchor={statusPopup.anchor}
+          phone={p.phone}
+          kind={statusPopup.kind}
+          current={statusPopup.kind === "menu" ? statusPopup.node.status : undefined}
+          onSelect={statusPopup.kind === "menu" ? (status) => void handleStatus(statusPopup.node, status) : undefined}
+          onClose={() => setStatusPopup(null)}
+        />
+      )}
 
       {itemMenu && menuNode && (
         <ContextMenu

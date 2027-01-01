@@ -3,7 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
-import { orderIds, outlineOrderKey, readOrder, rememberOrder } from "./lib/navOrder";
+import { orderIds, outlineOrderKey, readOrder, rememberOrder, tabOrderKey, writeOrder } from "./lib/navOrder";
+import { isOutlineTabId, readLastOutline, restoreWikiNavigation, withSingleOutline, writeLastOutline } from "./lib/wikiTabs";
 import type {
   ImportSummary,
   LinkSettings,
@@ -32,8 +33,20 @@ import { Modal } from "./components/Modal";
 import { VideoLinkDialog } from "./components/VideoLinkDialog";
 import { fileKind, formatSize, videoLinkMarkdown, videoTooLarge } from "./lib/attachmentLimits";
 import { preparePicture } from "./lib/shrinkImage";
+import {
+  appendAttachmentLink,
+  AttachmentKeptElsewhere,
+  createDropQueue,
+  dropFilesOnOutline,
+  fileDropTarget,
+  resolveOutlinePage,
+  type OutlineDropPage,
+  type OutlineDropTarget,
+} from "./lib/outlineFileDrop";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
-import { OutlineView } from "./components/OutlineView";
+import { OutlineView, showOutlineItem } from "./components/OutlineView";
+import { FindBar } from "./components/FindBar";
+import { FindButton } from "./components/FindButton";
 import { PageView } from "./components/PageView";
 import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./components/SecretsDrawer";
 import { QuickSecretDialog, headingAbove, userBefore, type QuickSecretRequest } from "./components/QuickSecret";
@@ -50,6 +63,7 @@ import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown"
 import { resolveOutlineLinks, resolveSharedLink } from "./lib/outlineLinks";
 import { markOutlineSeen, outlineChangedSinceSeen, readOutlineSeen, seenPointFor } from "./lib/outlineSeen";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
+import { mountsWithoutPage, performDeletePage, withoutDeletedPageTab, type DeleteTarget } from "./lib/deletePage";
 
 interface Draft {
   id: string;
@@ -245,10 +259,14 @@ export default function App() {
   // Updated as soon as a refresh returns, before React renders the new state.
   const outlineStateRef = useRef<{ primary: OutlineSummary[]; mounts: MountedVaultView[] }>({ primary: primaryOutlines, mounts: mountedVaults });
   const outlineGeneration = useRef(0);
+  const outlineLinkWrites = useRef(0);
   const [activeExtraKey, setActiveExtraKey] = useState<string | null>(null);
   const pendingActiveExtraKeyRef = useRef<string | null>(null);
   const extraTabsHydratedRef = useRef(false);
+  const [restoreCheck, setRestoreCheck] = useState(0);
+  const restoreReadyRef = useRef(false);
   const loadPageRef = useRef<((id: string, vaultId?: string) => Promise<void>) | null>(null);
+  const openMountedPageRef = useRef<((id: string, vaultId: string) => Promise<void>) | null>(null);
   const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
   const [recent, setRecent] = useState<PageRef[]>([]);
@@ -298,6 +316,58 @@ export default function App() {
   const [unreadableDismissed, setUnreadableDismissed] = useState("");
 
   const editor = useRef<EditorHandle>(null);
+  const [findBar, setFindBar] = useState({ open: false, nonce: 0, initial: "" });
+  const findQuery = useRef("");
+  const findContext = useRef<{ key: string | null }>({ key: null });
+  const findReturnFocus = useRef<HTMLElement | null>(null);
+  const openFind = useCallback(() => {
+    if (!findContext.current.key) return;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let selected = "";
+    if (active && !active.closest(".find-bar")) {
+      findReturnFocus.current = active.closest(".toolbar .search") ? null : active;
+      if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
+        try {
+          selected = active.value.slice(active.selectionStart ?? 0, active.selectionEnd ?? 0);
+        } catch {
+          selected = "";
+        }
+      } else {
+        selected = window.getSelection()?.toString() ?? "";
+      }
+    }
+    if (selected.length > 200 || /[\r\n]/.test(selected) || active?.closest(".toolbar .search")) selected = "";
+    setFindBar((f) => {
+      if (!f.open) findQuery.current = selected;
+      return { open: true, nonce: f.nonce + 1, initial: f.open ? f.initial : selected };
+    });
+  }, []);
+  const closeFind = useCallback(() => {
+    setFindBar((f) => ({ ...f, open: false, initial: "" }));
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest(".find-bar")) active.blur();
+    const previous = findReturnFocus.current;
+    findReturnFocus.current = null;
+    if (previous?.isConnected && !mobileUserAgent) previous.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!vault) {
+      setFindBar((f) => (f.open ? { ...f, open: false, initial: "" } : f));
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod || e.altKey || e.shiftKey || e.isComposing || typeof e.key !== "string" || e.key.toLowerCase() !== "f") return;
+      if (isPromptDialogOpen() || document.querySelector('[aria-modal="true"]')) return;
+      if (!findContext.current.key) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openFind();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [vault, openFind]);
   /** The editor selection captured when the 🔑 toolbar button was pressed. */
   const pressedSelection = useRef<EditorSelection | null>(null);
   // Pending "jump to this secret" request from the Secrets drawer (nonce so repeats re-run).
@@ -313,6 +383,8 @@ export default function App() {
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
   const saving = useRef<Promise<boolean> | null>(null);
+  const deletingPage = useRef<DeleteTarget | null>(null);
+  const deletedPages = useRef<Set<string>>(new Set());
   const syncing = useRef(false);
   const quietWrites = useRef(false);
   const syncDebounce = useRef<number>(0);
@@ -419,7 +491,11 @@ export default function App() {
   // ---------------------------------------------------------------- data loading
 
   const refreshPages = useCallback(async () => {
-    const [p, r] = await Promise.all([backend.listPages(), backend.recentPages(20)]);
+    const [loadedPages, loadedRecent] = await Promise.all([backend.listPages(), backend.recentPages(20)]);
+    // Ignore a list requested before a completed delete and returned after it.
+    const alive = (x: PageRef) => !deletedPages.current.has(`primary:${x.id}`);
+    const p = loadedPages.filter(alive);
+    const r = loadedRecent.filter(alive);
     setPages(p);
     setRecent(r);
     p.forEach((x) => (titleCache.current[x.id] = x.display_name));
@@ -438,16 +514,20 @@ export default function App() {
   const refreshMountsAndOutlines = useCallback(async () => {
     const generation = outlineGeneration.current;
     try {
-      const [mounts, outs] = await Promise.all([
+      const [loadedMounts, outs] = await Promise.all([
         backend.listMountedVaults(),
         backend.listOutlines(),
       ]);
       if (generation !== outlineGeneration.current) return;
+      let mounts = loadedMounts;
+      for (const key of deletedPages.current) {
+        const split = key.lastIndexOf(":");
+        const vid = key.slice(0, split);
+        if (vid !== "primary") mounts = mountsWithoutPage(mounts, { id: key.slice(split + 1), vaultId: vid });
+      }
       outlineStateRef.current = { primary: outs, mounts };
       setMountedVaults(mounts);
       setPrimaryOutlines(outs);
-      let restoredActive: OpenTab | null = null;
-      const pendingKey = pendingActiveExtraKeyRef.current;
       setExtraTabs((prev) => {
         const next: OpenTab[] = [];
         for (const t of prev) {
@@ -456,7 +536,6 @@ export default function App() {
               const found = outs.find((o) => o.id === t.id);
               if (!found) continue;
               const updated = { ...t, title: found.title };
-              if (pendingKey === updated.key) restoredActive = updated;
               next.push(updated);
             } else {
               next.push(t);
@@ -478,25 +557,20 @@ export default function App() {
             const found = mv.outlines.find((o) => o.id === t.id);
             if (!found) continue;
             const updated = { ...t, title: found.title, mountName: mv.display_name };
-            if (pendingKey === updated.key) restoredActive = updated;
             next.push(updated);
           } else {
             const pg = mv.pages.find((p) => p.id === t.id);
             if (!pg) continue;
             const updated = { ...t, title: pg.display_name, mountName: mv.display_name };
-            if (pendingKey === updated.key) restoredActive = updated;
             next.push(updated);
           }
         }
         return next;
       });
-      if (restoredActive) {
-        const target: OpenTab = restoredActive;
-        pendingActiveExtraKeyRef.current = null;
-        setActiveExtraKey(target.key);
-        if (target.kind === "page" && target.vaultId) {
-          void loadPageRef.current?.(target.id, target.vaultId);
-        }
+      // Restore after React has committed the refreshed list.
+      if (pendingActiveExtraKeyRef.current) {
+        restoreReadyRef.current = true;
+        setRestoreCheck((n) => n + 1);
       }
     } catch {
       // ignore when locked
@@ -506,6 +580,11 @@ export default function App() {
   const flush = useCallback(async (): Promise<boolean> => {
     while (saving.current) await saving.current;
     const d = draftRef.current;
+    const deleting = deletingPage.current;
+    if (d && deleting && d.id === deleting.id && (d.vaultId || undefined) === (deleting.vaultId || undefined)) {
+      // Deleting this page: don't save it at the same time. Keep the draft if it has changes.
+      return !isDirty(d);
+    }
     if (!d || !isDirty(d)) return true;
     const snapshot = { title: d.title, body: d.body, aliases: d.aliases, categories: d.categories };
     const job = (async (): Promise<boolean> => {
@@ -531,7 +610,16 @@ export default function App() {
         draftRef.current = next(draftRef.current);
         setDraft(next);
         setBundle((cur) => (cur && cur.page.id === b.page.id ? b : cur));
-        if (snapshot.title !== d.saved.title || snapshot.aliases !== d.saved.aliases) void refreshPages();
+        if (d.vaultId && snapshot.title !== d.saved.title) {
+          const newTitle = b.page.display_name;
+          setExtraTabs((prev) =>
+            prev.map((t) => (t.kind === "page" && t.vaultId === d.vaultId && t.id === d.id ? { ...t, title: newTitle } : t)),
+          );
+        }
+        if (snapshot.title !== d.saved.title || snapshot.aliases !== d.saved.aliases) {
+          void refreshPages();
+          if (d.vaultId) void refreshMountsAndOutlines();
+        }
         titleCache.current[d.id] = b.page.display_name;
         return true;
       } catch (e) {
@@ -547,7 +635,7 @@ export default function App() {
       saving.current = null;
     }
     // `keepConflictCopy` (below) only uses refs, state setters and stable callbacks.
-  }, [refreshPages, toast]);
+  }, [refreshPages, refreshMountsAndOutlines, toast]);
 
   /**
    * The page changed elsewhere (sync / live sync) or was deleted while the
@@ -572,19 +660,27 @@ export default function App() {
           aliases: splitList(cur.aliases),
           categories: splitList(cur.categories),
           expected_rev: copy.rev,
-        });
+        }, d.vaultId);
       } catch (e) {
         toast(`Couldn't save your latest typing into “${copy.display_name}”: ${errorText(e)}`);
       }
     }
     const originalGone = b.page.id !== d.id;
     if (draftRef.current?.id === d.id) {
-      draftRef.current = draftFrom(b);
+      draftRef.current = draftFrom(b, d.vaultId);
       setBundle(b);
-      setDraft(draftFrom(b));
+      setDraft(draftFrom(b, d.vaultId));
       setScan(scanFrom(b));
       titleCache.current[b.page.id] = b.page.display_name;
-      if (originalGone) {
+      if (originalGone && d.vaultId) {
+        const vid = d.vaultId;
+        const oldKey = `page:${vid}:${d.id}`;
+        const newKey = `page:${vid}:${b.page.id}`;
+        setExtraTabs((prev) =>
+          prev.map((t) => (t.key === oldKey ? { ...t, key: newKey, id: b.page.id, title: b.page.display_name } : t)),
+        );
+        setActiveExtraKey((key) => (key === oldKey ? newKey : key));
+      } else if (originalGone) {
         setUi((u) => {
           const tabs = u.open_tab_page_ids.map((t) => (t === d.id ? b.page.id : t));
           return { ...u, open_tab_page_ids: tabs.filter((t, i) => tabs.indexOf(t) === i), active_tab_page_id: b.page.id };
@@ -592,6 +688,7 @@ export default function App() {
       }
     }
     void refreshPages();
+    if (d.vaultId) void refreshMountsAndOutlines();
     if (originalGone) {
       toast(`This page was deleted on another device while you were editing it. Your text was kept as “${copy.display_name}”.`);
     } else {
@@ -603,7 +700,8 @@ export default function App() {
             onClick={(e) => {
               e.stopPropagation();
               setToastMsg(null);
-              void openPageRef.current(copy.id, { newTab: true });
+              if (d.vaultId) void openMountedPageRef.current?.(copy.id, d.vaultId);
+              else void openPageRef.current(copy.id, { newTab: true });
             }}
           >
             Open your version
@@ -614,7 +712,14 @@ export default function App() {
   };
 
   const loadPage = useCallback(async (id: string, vaultId?: string) => {
-    const b = await backend.getPage(id, vaultId);
+    let writes: number;
+    let b: PageBundle;
+    let tries = 0;
+    do {
+      writes = outlineLinkWrites.current;
+      b = await backend.getPage(id, vaultId);
+      tries++;
+    } while (writes !== outlineLinkWrites.current && tries < 3);
     titleCache.current[id] = b.page.display_name;
     setBundle(b);
     setDraft(draftFrom(b, vaultId));
@@ -626,8 +731,8 @@ export default function App() {
   };
 
   const openOutline = useCallback(
-    async (outlineId: string, vaultId?: string, initialTitle?: string) => {
-      if (!(await flush())) return;
+    async (outlineId: string, vaultId?: string, initialTitle?: string): Promise<boolean> => {
+      if (!(await flush())) return false;
       const key = `outline:${vaultId ?? "primary"}:${outlineId}`;
       const lookup = () => {
         const { primary, mounts } = outlineStateRef.current;
@@ -643,27 +748,19 @@ export default function App() {
         title = found?.title ?? initialTitle;
       }
       const mountName = mv?.display_name;
-      setExtraTabs((prev) => {
-        const existing = prev.find((t) => t.key === key);
-        if (existing) {
-          const nextTitle = title ?? existing.title;
-          const nextMount = mountName ?? existing.mountName;
-          if (nextTitle === existing.title && nextMount === existing.mountName) return prev;
-          return prev.map((t) => (t.key === key ? { ...t, title: nextTitle, mountName: nextMount } : t));
-        }
-        return [
-          ...prev,
-          {
-            key,
-            kind: "outline",
-            id: outlineId,
-            vaultId,
-            title: title ?? "Outline",
-            mountName,
-          },
-        ];
-      });
+      setExtraTabs((prev) =>
+        withSingleOutline(prev, {
+          key,
+          kind: "outline",
+          id: outlineId,
+          vaultId,
+          title: title ?? prev.find((t) => t.key === key)?.title ?? "Outline",
+          mountName,
+        }),
+      );
+      pendingActiveExtraKeyRef.current = null;
       setActiveExtraKey(key);
+      return true;
     },
     [flush, refreshMountsAndOutlines],
   );
@@ -690,6 +787,7 @@ export default function App() {
                 },
               ]
         );
+        pendingActiveExtraKeyRef.current = null;
         setActiveExtraKey(key);
       } catch (e) {
         toast(errorText(e));
@@ -697,6 +795,7 @@ export default function App() {
     },
     [flush, loadPage, mountedVaults, toast],
   );
+  openMountedPageRef.current = openMountedPage;
 
   const createNewOutline = useCallback(
     async (vaultId?: string) => {
@@ -740,6 +839,7 @@ export default function App() {
       // A failed save keeps the draft open (flush already said why).
       if (!(await flush())) return false;
       const current = !activeExtraKey ? (draftRef.current?.id ?? null) : null;
+      pendingActiveExtraKeyRef.current = null;
       setActiveExtraKey(null);
       if (current === id && !draftRef.current?.vaultId) return true;
       try {
@@ -845,19 +945,27 @@ export default function App() {
       }
       const p = await backend.listPages();
       setPages(p);
-      const savedExtras: OpenTab[] = (u.open_extra_tabs ?? [])
-        .filter((t) => t && t.key && t.id && (t.kind === "page" || t.kind === "outline"))
-        .map((t) => ({
-          key: t.key,
-          kind: t.kind,
-          id: t.id,
-          vaultId: t.vault_id ?? undefined,
-          title: t.title || t.id,
-          mountName: t.mount_name ?? undefined,
-        }));
-      setExtraTabs(savedExtras);
-      pendingActiveExtraKeyRef.current = u.active_extra_tab_key ?? null;
+      const restored = restoreWikiNavigation(u, readLastOutline(v.vault_id));
+      setExtraTabs(restored.extras);
+      pendingActiveExtraKeyRef.current = restored.activeKey;
+      restoreReadyRef.current = false;
+      setActiveExtraKey(null);
       extraTabsHydratedRef.current = true;
+      const migratedOrder = readOrder(tabOrderKey(v.vault_id));
+      if (migratedOrder?.some(isOutlineTabId)) {
+        writeOrder(tabOrderKey(v.vault_id), migratedOrder.filter((id) => !isOutlineTabId(id)));
+      }
+      if (restored.migrated) {
+        writeLastOutline(
+          v.vault_id,
+          restored.outline
+            ? { id: restored.outline.id, vaultId: restored.outline.vaultId, active: restored.activeKey === restored.outline.key }
+            : null,
+        );
+      }
+      const wikiExtras = (u.open_extra_tabs ?? []).filter(
+        (t) => t && t.kind === "page" && typeof t.key === "string" && !isOutlineTabId(t.key),
+      );
       backend.recentPages(20).then(setRecent).catch(() => {});
       p.forEach((x) => (titleCache.current[x.id] = x.display_name));
       const exists = new Set(p.map((x) => x.id));
@@ -865,13 +973,17 @@ export default function App() {
       let active = u.active_tab_page_id && exists.has(u.active_tab_page_id) ? u.active_tab_page_id : (tabs[0] ?? v.default_page_id);
       if (!active && p[0]) active = p[0].id;
       if (active && !tabs.includes(active)) tabs.push(active);
-      setUi({
+      const restoredUi: UiState = {
         ...u,
         open_tab_page_ids: tabs,
         active_tab_page_id: active,
-        open_extra_tabs: u.open_extra_tabs ?? [],
-        active_extra_tab_key: u.active_extra_tab_key ?? null,
-      });
+        open_extra_tabs: restored.migrated ? wikiExtras : (u.open_extra_tabs ?? []),
+        active_extra_tab_key: restored.migrated
+          ? (restored.activeKey && isOutlineTabId(restored.activeKey) ? null : restored.activeKey)
+          : (u.active_extra_tab_key ?? null),
+      };
+      setUi(restoredUi);
+      if (restored.migrated) await backend.setUiState(restoredUi).catch(() => {});
       if (active) await loadPage(active).catch((e) => toast(errorText(e)));
       await refreshMountsAndOutlines();
       if (v.unreadable_records > 0 || v.newer_records > 0) toast(unreadableText(v.unreadable_records, v.newer_records));
@@ -883,6 +995,7 @@ export default function App() {
   /** Forget everything of the open vault (pages, tabs, drafts, sync status) without showing the lock screen. */
   const resetVaultState = useCallback(() => {
     outlineGeneration.current++;
+    deletedPages.current.clear();
     outlineStateRef.current = { primary: [], mounts: [] };
     setBundle(null);
     setDraft(null);
@@ -936,7 +1049,7 @@ export default function App() {
         aliases: splitList(d.aliases),
         categories: splitList(d.categories),
         expected_rev: d.rev,
-      });
+      }, d.vaultId);
       return true;
     } catch {
       return false;
@@ -1059,10 +1172,37 @@ export default function App() {
 
   // ---------------------------------------------------------------- persistence
 
-  // Keep persisted extra tabs (mounted pages + outlines) synced into UiState.
+  // Restore the saved view once the refreshed pages and outlines have rendered.
+  useEffect(() => {
+    if (!vault || !extraTabsHydratedRef.current || !restoreReadyRef.current) return;
+    const key = pendingActiveExtraKeyRef.current;
+    if (!key) return;
+    const target = extraTabs.find((t) => t.key === key);
+    if (!target) {
+      pendingActiveExtraKeyRef.current = null;
+      return;
+    }
+    if (target.vaultId) {
+      const mv = outlineStateRef.current.mounts.find((m) => m.shared_vault_id === target.vaultId);
+      if (!mv?.open) return;
+    }
+    pendingActiveExtraKeyRef.current = null;
+    setActiveExtraKey(target.key);
+    if (target.kind === "page" && target.vaultId) {
+      void loadPageRef.current?.(target.id, target.vaultId);
+    }
+  }, [vault, extraTabs, restoreCheck]);
+
+  // Saved tabs contain wiki pages only. Remember one outline separately.
   useEffect(() => {
     if (!vault || !extraTabsHydratedRef.current) return;
-    const persisted = extraTabs.map((t) => ({
+    const currentKey = activeExtraKey ?? pendingActiveExtraKeyRef.current ?? null;
+    const outline = extraTabs.find((t) => t.kind === "outline");
+    writeLastOutline(
+      vault.vault_id,
+      outline ? { id: outline.id, vaultId: outline.vaultId, active: currentKey === outline.key } : null,
+    );
+    const persisted = extraTabs.filter((t) => t.kind === "page").map((t) => ({
       key: t.key,
       kind: t.kind,
       id: t.id,
@@ -1070,7 +1210,7 @@ export default function App() {
       title: t.title,
       mount_name: t.mountName ?? null,
     }));
-    const nextActiveKey = activeExtraKey ?? pendingActiveExtraKeyRef.current ?? null;
+    const nextActiveKey = currentKey && !isOutlineTabId(currentKey) ? currentKey : null;
     setUi((u) => {
       const sameKey = (u.active_extra_tab_key ?? null) === nextActiveKey;
       const prev = u.open_extra_tabs ?? [];
@@ -1085,7 +1225,7 @@ export default function App() {
       if (sameKey && sameTabs) return u;
       return { ...u, open_extra_tabs: persisted, active_extra_tab_key: nextActiveKey };
     });
-  }, [vault, extraTabs, activeExtraKey]);
+  }, [vault, extraTabs, activeExtraKey, restoreCheck]);
 
   // Remember open tabs (debounced) in the encrypted vault.
   const dUi = useDebounced(ui, 400);
@@ -1368,7 +1508,7 @@ export default function App() {
           void refreshMountsAndOutlines();
           await refreshPages();
           const d = draftRef.current;
-          if (d && !isDirty(d)) await loadPage(d.id);
+          if (d && !isDirty(d)) await loadPage(d.id, d.vaultId);
           setSyncTitle(`Updated live ${new Date().toLocaleTimeString()}`);
         } catch {
           toast("This page was changed on another device.");
@@ -1421,6 +1561,33 @@ export default function App() {
     },
     [flush, ui, vault, loadPage],
   );
+
+  /** Return from an outline to the wiki page that was underneath it. */
+  const returnToWiki = useCallback(async () => {
+    if (!(await flush())) return;
+    const d = draftRef.current;
+    if (d?.vaultId) {
+      const shared = extraTabs.find((t) => t.kind === "page" && t.vaultId === d.vaultId && t.id === d.id);
+      if (shared) {
+        pendingActiveExtraKeyRef.current = null;
+        setActiveExtraKey(shared.key);
+        return;
+      }
+    }
+    if (d && !d.vaultId) {
+      pendingActiveExtraKeyRef.current = null;
+      setActiveExtraKey(null);
+      return;
+    }
+    const candidates = [ui.active_tab_page_id, ...ui.open_tab_page_ids, vault?.default_page_id];
+    const target = candidates.find((id): id is string => !!id);
+    if (target) {
+      await openPage(target);
+    } else {
+      pendingActiveExtraKeyRef.current = null;
+      setActiveExtraKey(null);
+    }
+  }, [flush, extraTabs, ui.active_tab_page_id, ui.open_tab_page_ids, vault, openPage]);
 
   const goBack = useCallback(async () => {
     const prev = history.back[history.back.length - 1];
@@ -1521,47 +1688,164 @@ export default function App() {
   const setHome = useCallback(async () => {
     if (!draft) return;
     try {
-      setVault(await backend.setDefaultPage(draft.id));
-      toast(`“${draft.title}” is now the Home page.`);
+      if (draft.vaultId) {
+        const v = await backend.setDefaultPage(draft.id, draft.vaultId);
+        const mountedId = draft.vaultId;
+        const update = (mounts: MountedVaultView[]) =>
+          mounts.map((m) => (m.shared_vault_id === mountedId ? { ...m, default_page_id: v.default_page_id } : m));
+        outlineStateRef.current = { ...outlineStateRef.current, mounts: update(outlineStateRef.current.mounts) };
+        setMountedVaults(update);
+        await refreshMountsAndOutlines();
+        const name = mountedVaults.find((m) => m.shared_vault_id === mountedId)?.display_name;
+        toast(name ? `“${draft.title}” is now the Home page of “${name}”.` : `“${draft.title}” is now the Home page of this shared vault.`);
+      } else {
+        setVault(await backend.setDefaultPage(draft.id));
+        toast(`“${draft.title}” is now the Home page.`);
+      }
     } catch (e) {
       toast(errorText(e));
     }
-  }, [draft, toast]);
+  }, [draft, mountedVaults, refreshMountsAndOutlines, toast]);
 
   const deletePage = useCallback(async () => {
-    if (!draft) return;
+    if (!draft || deletingPage.current) return;
     if (!(await confirmDialog({
       title: "Delete page",
       message: `Delete the page “${draft.title}” with its secrets and attachments? This syncs to your other computers.`,
       okLabel: "Delete",
       destructive: true,
     }))) return;
+    if (deletingPage.current) return;
+    const target = { id: draft.id, vaultId: draft.vaultId, title: draft.title };
+    const id = target.id;
+    const mountedId = target.vaultId;
+    const generation = outlineGeneration.current;
+    deletingPage.current = target;
     try {
-      const id = draft.id;
-      setDraft(null);
-      const v = await backend.deletePage(id);
-      setVault(v);
-      await refreshPages();
-      const rest = ui.open_tab_page_ids.filter((t) => t !== id);
-      const next = rest[0] ?? v.default_page_id;
-      setHistory((h) => ({ back: h.back.filter((x) => x !== id), fwd: h.fwd.filter((x) => x !== id) }));
-      if (next) {
-        await loadPage(next);
-        setUi((u) => ({ ...u, open_tab_page_ids: rest.includes(next) ? rest : [...rest, next], active_tab_page_id: next }));
-      }
-    } catch (e) {
-      toast(errorText(e));
+      // Let a save already in progress finish before deleting the page.
+      while (saving.current) await saving.current;
+      await performDeletePage(target, {
+        deletePage: (pageId, vaultId) => backend.deletePage(pageId, vaultId),
+        removeLocally: (_target, v) => {
+          if (generation !== outlineGeneration.current) return;
+          setToastMsg(null);
+          deletedPages.current.add(`${mountedId ?? "primary"}:${id}`);
+          if (mountedId) {
+            outlineStateRef.current = {
+              ...outlineStateRef.current,
+              mounts: mountsWithoutPage(outlineStateRef.current.mounts, target),
+            };
+            setMountedVaults((prev) => mountsWithoutPage(prev, target));
+          } else {
+            setVault(v);
+            setPages((prev) => prev.filter((p) => p.id !== id));
+            setRecent((prev) => prev.filter((p) => p.id !== id));
+          }
+          setExtraTabs((prev) => withoutDeletedPageTab(prev, target));
+          const deletedKey = `page:${mountedId ?? "primary"}:${id}`;
+          if (pendingActiveExtraKeyRef.current === deletedKey) pendingActiveExtraKeyRef.current = null;
+          setActiveExtraKey((cur) => (cur === deletedKey ? null : cur));
+          setUi((u) => {
+            const primaryRest = mountedId ? u.open_tab_page_ids : u.open_tab_page_ids.filter((t) => t !== id);
+            return {
+              ...u,
+              open_tab_page_ids: primaryRest,
+              active_tab_page_id:
+                !mountedId && u.active_tab_page_id === id
+                  ? (primaryRest[0] ?? v.default_page_id ?? null)
+                  : u.active_tab_page_id,
+              ...(u.open_extra_tabs
+                ? {
+                    open_extra_tabs: u.open_extra_tabs.filter(
+                      (t) => !(t.kind === "page" && t.id === id && (t.vault_id || undefined) === (mountedId || undefined)),
+                    ),
+                  }
+                : {}),
+              active_extra_tab_key: u.active_extra_tab_key === deletedKey ? null : u.active_extra_tab_key,
+            };
+          });
+          if (!mountedId) {
+            setHistory((h) => ({ back: h.back.filter((x) => x !== id), fwd: h.fwd.filter((x) => x !== id) }));
+          }
+          const cur = draftRef.current;
+          if (!cur || (cur.id === id && (cur.vaultId || undefined) === (mountedId || undefined))) {
+            draftRef.current = null;
+            setDraft(null);
+            setBundle(null);
+            setScan(null);
+            setDrawer(false);
+          }
+        },
+        refresh: async () => {
+          if (generation !== outlineGeneration.current) return;
+          const results = await Promise.allSettled([refreshPages(), refreshMountsAndOutlines()]);
+          if (results.some((r) => r.status === "rejected")) throw new Error("refresh failed");
+        },
+        openNext: async (_target, v) => {
+          if (generation !== outlineGeneration.current || draftRef.current) return;
+          const primaryTabs = mountedId ? ui.open_tab_page_ids : ui.open_tab_page_ids.filter((t) => t !== id);
+          const isGone = (pageId: string) => deletedPages.current.has(`primary:${pageId}`);
+          const clear = () => {
+            draftRef.current = null;
+            setDraft(null);
+            setBundle(null);
+            setScan(null);
+          };
+          try {
+            if (mountedId) {
+              const sharedTabs = withoutDeletedPageTab(extraTabs, target).filter(
+                (t) =>
+                  t.kind === "page" &&
+                  t.vaultId &&
+                  !deletedPages.current.has(`${t.vaultId}:${t.id}`) &&
+                  outlineStateRef.current.mounts.some(
+                    (m) => m.shared_vault_id === t.vaultId && m.open && m.pages.some((p) => p.id === t.id),
+                  ),
+              );
+              const shared = sharedTabs.find((t) => t.vaultId === mountedId) ?? sharedTabs[0];
+              if (shared?.vaultId) {
+                await loadPage(shared.id, shared.vaultId);
+                pendingActiveExtraKeyRef.current = null;
+                setActiveExtraKey(shared.key);
+                return;
+              }
+            }
+            const candidates = mountedId
+              ? [ui.active_tab_page_id, ...primaryTabs, vault?.default_page_id]
+              : [...primaryTabs, v.default_page_id];
+            const next = candidates.find((c): c is string => !!c && !isGone(c));
+            if (!next) {
+              clear();
+              if (!mountedId) setUi((u) => ({ ...u, open_tab_page_ids: [], active_tab_page_id: null }));
+              return;
+            }
+            await loadPage(next);
+            pendingActiveExtraKeyRef.current = null;
+            setActiveExtraKey(null);
+            setUi((u) => {
+              const rest = mountedId ? u.open_tab_page_ids : u.open_tab_page_ids.filter((t) => t !== id);
+              return { ...u, open_tab_page_ids: rest.includes(next) ? rest : [...rest, next], active_tab_page_id: next };
+            });
+          } catch (e) {
+            clear();
+            throw e;
+          }
+        },
+        error: toast,
+      });
+    } finally {
+      deletingPage.current = null;
     }
-  }, [draft, ui, refreshPages, loadPage, toast]);
+  }, [draft, ui, vault, extraTabs, refreshPages, refreshMountsAndOutlines, loadPage, toast]);
 
   const extractAll = useCallback(async () => {
     if (!draft) return;
     setBusy(true);
     try {
       if (!(await flush())) return;
-      const b = await backend.extractAllSecrets(draft.id);
+      const b = await backend.extractAllSecrets(draft.id, draft.vaultId);
       setBundle(b);
-      setDraft(draftFrom(b));
+      setDraft(draftFrom(b, draft.vaultId));
       setScan(scanFrom(b));
       toast(`Moved to Secrets. The page now shows placeholders instead of the values.`);
       void refreshPages();
@@ -1579,14 +1863,14 @@ export default function App() {
       setBusy(true);
       try {
         if (!(await flush())) throw new Error("Save the page first — it couldn't be saved.");
-        const fresh = await backend.getPage(draft.id);
+        const fresh = await backend.getPage(draft.id, draft.vaultId);
         const match =
           fresh.candidates.find((x) => x.fingerprint === c.fingerprint && x.start_utf16 === c.start_utf16) ??
           fresh.candidates.find((x) => x.fingerprint === c.fingerprint);
         if (!match) throw new Error("That secret is no longer in the page.");
-        const b = await backend.extractSecret(draft.id, match, meta?.label, meta);
+        const b = await backend.extractSecret(draft.id, match, meta?.label, meta, draft.vaultId);
         setBundle(b);
-        setDraft(draftFrom(b));
+        setDraft(draftFrom(b, draft.vaultId));
         setScan(scanFrom(b));
         void refreshPages();
       } catch (e) {
@@ -1842,13 +2126,16 @@ export default function App() {
     if (!draft) return;
     await flush();
     try {
-      const b = await backend.getPage(draft.id);
+      const b = await backend.getPage(draft.id, draft.vaultId);
+      const current = draftRef.current;
+      if (!current || current.id !== draft.id || current.vaultId !== draft.vaultId) return;
       setBundle(b);
       void refreshPages();
+      if (draft.vaultId) void refreshMountsAndOutlines();
     } catch (e) {
       toast(errorText(e));
     }
-  }, [draft, flush, refreshPages, toast]);
+  }, [draft, flush, refreshPages, refreshMountsAndOutlines, toast]);
 
   /** Text waiting to go into the editor once it is showing again (after Preview). */
   const pendingInsert = useRef<string[]>([]);
@@ -1929,7 +2216,7 @@ export default function App() {
     }
     if (!label) label = headingAbove(body, start) ?? d.title.trim();
     if (!username) username = userBefore(body, start);
-    setQuickSecret({ pageId: d.id, start, end, expected: body.slice(start, end), value, label: label || "Secret", username, source });
+    setQuickSecret({ pageId: d.id, vaultId: d.vaultId, start, end, expected: body.slice(start, end), value, label: label || "Secret", username, source });
   }, [toast]);
 
   const quickSecretSaved = useCallback(
@@ -1955,7 +2242,7 @@ export default function App() {
   );
 
   /** Videos over 20 MB waiting for the "add as link" dialog (shown one at a time). */
-  const [bigVideos, setBigVideos] = useState<{ pageId: string; filename: string; size: number }[]>([]);
+  const [bigVideos, setBigVideos] = useState<{ pageId: string; filename: string; size: number; outline?: { target: OutlineDropTarget; title: string } }[]>([]);
 
   /**
    * Adds files to the open page (pasted, dropped or picked):
@@ -2001,7 +2288,7 @@ export default function App() {
             data = pic.blob;
             if (pic.shrunk) notes.push("Shrunk “" + name + "” from " + formatSize(pic.originalSize) + " to " + formatSize(data.size) + ".");
           }
-          const a = await backend.addAttachmentBytes(page.id, filename, await fileToBase64(data));
+          const a = await backend.addAttachmentBytes(page.id, filename, await fileToBase64(data), page.vaultId);
           insert(a.mime_type.startsWith("image/") ? "![" + a.filename + "](attachment:" + a.id + ")" : "[" + a.filename + "](attachment:" + a.id + ")");
         } catch (e) {
           toast(errorText(e));
@@ -2035,8 +2322,220 @@ export default function App() {
     await attachPaths([picked]);
   }, [attachPaths]);
 
+  const outlineDropQueue = useRef(createDropQueue());
+
+  const guardOutlineDrop = (target: OutlineDropTarget) => {
+    if (outlineGeneration.current !== target.generation) {
+      throw new Error("The vault was closed, so the file wasn’t added.");
+    }
+  };
+
+  /** Add a link at the end of the outline's page without losing the open editor's text. */
+  const appendOutlineLink = async (page: OutlineDropPage, target: OutlineDropTarget, link: string) => {
+    const matches = (d: Draft | null): d is Draft =>
+      !!d && d.id === page.id && (d.vaultId || undefined) === (target.vaultId || undefined);
+    for (let wait = 0; ; wait++) {
+      guardOutlineDrop(target);
+      if (wait >= 10) throw new Error("The wiki page is busy, so the file wasn’t added.");
+      while (saving.current) await saving.current;
+      guardOutlineDrop(target);
+      const deleting = deletingPage.current;
+      if (deleting && deleting.id === page.id && (deleting.vaultId || undefined) === (target.vaultId || undefined)) {
+        throw new Error("The wiki page is being deleted, so the file wasn’t added.");
+      }
+      const d = draftRef.current;
+      if (matches(d) && isDirty(d)) {
+        if (!(await flush())) throw new Error("Couldn’t save the wiki page, so the file wasn’t added.");
+        continue;
+      }
+      break;
+    }
+
+    const initial = draftRef.current;
+    const job = (async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        guardOutlineDrop(target);
+        const fresh = await backend.getPage(page.id, target.storageVaultId);
+        guardOutlineDrop(target);
+        const saved = await backend.savePage(
+          {
+            id: fresh.page.id,
+            display_name: fresh.page.display_name,
+            body_md: appendAttachmentLink(fresh.page.body_md, link),
+            aliases: fresh.page.aliases,
+            categories: fresh.page.categories,
+            expected_rev: fresh.rev,
+          },
+          target.storageVaultId,
+        );
+        guardOutlineDrop(target);
+        if (saved.conflict_copy) {
+          if (saved.page.id !== page.id) {
+            throw new AttachmentKeptElsewhere("The wiki page was deleted. The file link was kept in “" + saved.conflict_copy.display_name + "”.");
+          }
+          // This copy was made only by our append. Remove it and append to the latest page.
+          await backend.deletePage(saved.conflict_copy.id, target.storageVaultId);
+          continue;
+        }
+        outlineLinkWrites.current++;
+        const cur = draftRef.current;
+        if (matches(cur)) {
+          let next: Draft;
+          const stored = draftFrom(saved, cur.vaultId);
+          const unchanged =
+            matches(initial) &&
+            cur.title === initial.title &&
+            cur.body === initial.body &&
+            cur.aliases === initial.aliases &&
+            cur.categories === initial.categories;
+          if (cur.rev === saved.rev && !isDirty(cur)) {
+            next = stored;
+          } else if (unchanged && !isDirty(cur)) {
+            next = stored;
+          } else if (cur.body === saved.page.body_md && !isDirty(cur)) {
+            next = stored;
+          } else {
+            next = { ...cur, body: appendAttachmentLink(cur.body, link), saved: stored.saved, rev: saved.rev };
+          }
+          draftRef.current = next;
+          setDraft((state) => (matches(state) ? next : state));
+          setBundle((b) => (b && b.page.id === page.id ? saved : b));
+          setScan(scanFrom(saved));
+        }
+        return;
+      }
+      throw new Error("The wiki page kept changing, so the file wasn’t added.");
+    })();
+    const lock: Promise<boolean> = job.then(
+      () => true,
+      () => true,
+    );
+    saving.current = lock;
+    try {
+      await job;
+    } finally {
+      if (saving.current === lock) saving.current = null;
+    }
+  };
+
+  const showOutlineDropToast = (page: OutlineDropPage, target: OutlineDropTarget, message: string) => {
+    toast(
+      <span>
+        {message}{" "}
+        <button
+          className="toast-undo"
+          onClick={(e) => {
+            e.stopPropagation();
+            setToastMsg(null);
+            if (outlineGeneration.current !== target.generation) return;
+            if (target.vaultId) void openMountedPageRef.current?.(page.id, target.vaultId);
+            else void openPageRef.current(page.id, { newTab: true });
+          }}
+        >
+          Open page
+        </button>
+      </span>,
+    );
+  };
+
+  const refreshOutlineDrop = (target: OutlineDropTarget) => {
+    if (outlineGeneration.current !== target.generation) return;
+    if (target.vaultId) void refreshMountsAndOutlines();
+    else void refreshPages().catch((e) => toast(errorText(e)));
+  };
+
+  const dropOnOutline = (target: OutlineDropTarget, files: IncomingFile[]) =>
+    outlineDropQueue.current(async () => {
+      try {
+        const guard = () => guardOutlineDrop(target);
+        guard();
+        const result = await dropFilesOnOutline(
+          {
+            listOutlines: backend.listOutlines,
+            listPages: backend.listPages,
+            createPage: backend.createPage,
+            readAttachmentSource: backend.readAttachmentSource,
+            decode: base64ToBlob,
+            encode: fileToBase64,
+            preparePicture,
+            addAttachmentBytes: backend.addAttachmentBytes,
+            deleteAttachment: backend.deleteAttachment,
+            appendLink: appendOutlineLink,
+            guard,
+            errorText,
+          },
+          target,
+          files,
+        );
+        guard();
+        refreshOutlineDrop(target);
+        if (result.bigVideos.length > 0) {
+          const videos = result.bigVideos.map((v) => ({
+            pageId: result.page?.id ?? "",
+            ...v,
+            outline: { target, title: result.title },
+          }));
+          setBigVideos((q) => [...q, ...videos]);
+        }
+        if (result.page && result.added.length > 0) {
+          const what = result.added.length === 1 ? "“" + result.added[0] + "”" : result.added.length + " files";
+          const message = "Added " + what + " to the " + (result.created ? "new " : "") + "wiki page “" + result.page.title + "”.";
+          showOutlineDropToast(result.page, target, [message, ...result.notes, ...result.errors].join(" "));
+        } else if (result.errors.length > 0) {
+          toast(result.errors.join(" "));
+        }
+      } catch (e) {
+        if (outlineGeneration.current === target.generation) {
+          refreshOutlineDrop(target);
+          toast(errorText(e));
+        }
+      }
+    });
+
+  const addOutlineVideoLink = (outline: { target: OutlineDropTarget; title: string }, pageId: string, link: string) =>
+    outlineDropQueue.current(async () => {
+      const { target } = outline;
+      try {
+        const guard = () => guardOutlineDrop(target);
+        guard();
+        let page: OutlineDropPage;
+        let created = false;
+        if (pageId) {
+          const b = await backend.getPage(pageId, target.storageVaultId);
+          guard();
+          page = { id: b.page.id, title: b.page.display_name };
+        } else {
+          const resolved = await resolveOutlinePage(backend, target, guard, outline.title);
+          page = resolved.page;
+          created = resolved.created;
+        }
+        await appendOutlineLink(page, target, link);
+        guard();
+        refreshOutlineDrop(target);
+        showOutlineDropToast(page, target, "Added the video link to the " + (created ? "new " : "") + "wiki page “" + page.title + "”.");
+      } catch (e) {
+        if (outlineGeneration.current === target.generation) {
+          refreshOutlineDrop(target);
+          toast(errorText(e));
+        }
+      }
+    });
+
+  const outlineDropRef = useRef<(key: string, files: IncomingFile[]) => Promise<void> | void>(() => undefined);
+  outlineDropRef.current = (key, files) => {
+    if (!vault || !activeExtraTab || activeExtraTab.kind !== "outline" || activeExtraTab.key !== key) return;
+    return dropOnOutline(
+      {
+        outlineId: activeExtraTab.id,
+        vaultId: activeExtraTab.vaultId,
+        storageVaultId: activeExtraTab.vaultId ?? vault.vault_id,
+        generation: outlineGeneration.current,
+      },
+      files,
+    );
+  };
   // Files dropped onto the window arrive as paths from Tauri on desktop (the
-  // web view's own drop event doesn't fire there). Only drops over the page count.
+  // web view's own drop event doesn't fire there). Only drops over a page or an outline count.
   const attachPathsRef = useRef(attachPaths);
   attachPathsRef.current = attachPaths;
   const lastHtmlDrop = useRef(0);
@@ -2049,7 +2548,12 @@ export default function App() {
         if (Date.now() - lastHtmlDrop.current < 1500) return;
         const ratio = window.devicePixelRatio || 1;
         const el = document.elementFromPoint(event.payload.position.x / ratio, event.payload.position.y / ratio);
-        if (!el || !el.closest(".editor, .editor-input, .page-view")) return;
+        const dropTarget = fileDropTarget(el);
+        if (!dropTarget) return;
+        if (dropTarget.kind === "outline") {
+          void outlineDropRef.current(dropTarget.key, event.payload.paths.map((path) => ({ name: "", mime: "", size: 0, path })));
+          return;
+        }
         void attachPathsRef.current(event.payload.paths);
       })
       .then((u) => {
@@ -2060,6 +2564,31 @@ export default function App() {
     return () => {
       disposed = true;
       unlisten?.();
+    };
+  }, []);
+
+  // Web-view drops (when Tauri doesn't deliver the files itself).
+  useEffect(() => {
+    const over = (e: DragEvent) => {
+      if (!Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+      const el = e.target instanceof Element ? e.target : null;
+      if (fileDropTarget(el)?.kind === "outline") e.preventDefault();
+    };
+    const drop = (e: DragEvent) => {
+      const el = e.target instanceof Element ? e.target : null;
+      const dropTarget = fileDropTarget(el);
+      if (dropTarget?.kind !== "outline") return;
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      lastHtmlDrop.current = Date.now();
+      void outlineDropRef.current(dropTarget.key, files.map((f) => ({ name: f.name, mime: f.type, size: f.size, blob: f })));
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
     };
   }, []);
 
@@ -2145,6 +2674,11 @@ export default function App() {
         goHome();
       } else if (k === "w" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
+        // Closing an outline view must not close the hidden wiki page underneath it.
+        if (activeExtraKey && isOutlineTabId(activeExtraKey)) {
+          void returnToWiki();
+          return;
+        }
         const id = draftRef.current?.id;
         if (id) void closeTab(id);
       } else if (k === "k") {
@@ -2176,7 +2710,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [vault, phone, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret]);
+  }, [vault, phone, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret, activeExtraKey, returnToWiki]);
 
   // Desktop sidebar: keyboard shortcut and native View menu share one toggle.
   const unlockedForSidebar = !!vault;
@@ -2511,6 +3045,52 @@ export default function App() {
       };
     }),
   ];
+  const wikiTabs = tabs.filter((t) => t.kind !== "outline");
+  const lastOutline = extraTabs.find((t) => t.kind === "outline") ?? null;
+  const viewingOutline = activeExtraTab?.kind === "outline";
+  const findViewKey = viewingOutline
+    ? activeExtraTab!.key
+    : draft
+      ? "page:" + (draft.vaultId ?? "primary") + ":" + draft.id
+      : null;
+  findContext.current = { key: findViewKey };
+  const replaceFindPage = async (expected: string, next: string) => {
+    const d = draftRef.current;
+    if (!d || draft?.id !== d.id || draft.vaultId !== d.vaultId || d.body !== expected) {
+      throw new Error("The page changed. Check the matches and try replacing again.");
+    }
+    const updated = { ...d, body: next };
+    draftRef.current = updated;
+    setDraft((cur) => (cur && cur.id === d.id && cur.vaultId === d.vaultId ? { ...cur, body: next } : cur));
+    if (!(await flush())) throw new Error("The replacement has not been saved yet. Your changes are still in the page.");
+  };
+  const lastOutlineTitle = lastOutline
+    ? ((lastOutline.vaultId
+        ? mountedVaults.find((m) => m.shared_vault_id === lastOutline.vaultId)?.outlines
+        : primaryOutlines
+      )?.find((o) => o.id === lastOutline.id)?.title ?? lastOutline.title)
+    : "";
+  const outlineSwitch = viewingOutline
+    ? {
+        label: phone ? "← Wiki" : "← Back to wiki page",
+        title: "Return to the previous wiki page",
+        active: false,
+        onClick: () => void returnToWiki(),
+      }
+    : lastOutline
+      ? {
+          label: (phone ? "≡ " : "≡ Open outline: ") + lastOutlineTitle,
+          title: "Open outline: " + lastOutlineTitle,
+          active: true,
+          onClick: () => void openOutline(lastOutline.id, lastOutline.vaultId, lastOutlineTitle),
+        }
+      : {
+          label: phone ? "≡ Outlines" : "≡ Choose outline",
+          title: "Show the Pages list to choose an outline",
+          active: false,
+          onClick: () => setSidebar("pages"),
+        };
+
   // Until the debounced rescan lands, carry the last scan's spans over to the
   // text being typed, so link / secret highlights and the banner don't blink.
   const openResolvedLink = (l: LinkSpan, newTab: boolean) => {
@@ -2570,6 +3150,12 @@ export default function App() {
         onHome={goHome}
         onNewPage={() => void newPage()}
         onOpen={(id) => void openPage(id)}
+        outlines={primaryOutlines}
+        onOpenOutline={(id, nodeId) => {
+          void openOutline(id).then((opened) => {
+            if (opened && nodeId) showOutlineItem(nodeId);
+          });
+        }}
         onSwitcher={() => setSwitcher(true)}
         sidebar={sidebar}
         onSidebar={setSidebar}
@@ -2597,7 +3183,8 @@ export default function App() {
       <TabBar
         key={vault.vault_id}
         vaultId={vault.vault_id}
-        tabs={tabs}
+        tabs={wikiTabs}
+        outlineSwitch={outlineSwitch}
         active={activeExtraTab ? activeExtraTab.key : ui.active_tab_page_id}
         onSelect={(id) => {
           const extra = extraTabs.find((t) => t.key === id);
@@ -2619,6 +3206,24 @@ export default function App() {
         }}
         onNew={() => void newPage()}
       />
+      {findBar.open && findViewKey && (
+        <FindBar
+          key={(vault.vault_id ?? "") + ":" + findViewKey}
+          viewKey={findViewKey}
+          outline={viewingOutline}
+          body={draft?.body ?? ""}
+          preview={preview}
+          editor={editor}
+          focusNonce={findBar.nonce}
+          initialQuery={findQuery.current}
+          onQueryChange={(q) => {
+            findQuery.current = q;
+          }}
+          onClose={closeFind}
+          onShowEditor={() => setPreview(false)}
+          replacePage={replaceFindPage}
+        />
+      )}
       <div className="main">
         {sidebar && (
           <Sidebar
@@ -2653,6 +3258,7 @@ export default function App() {
           {activeExtraTab?.kind === "outline" ? (
             <OutlineView
               key={activeExtraTab.key}
+              onFind={openFind}
               seenBeforeOpen={
                 outlineVisitBaseline && outlineVisitBaseline.key === activeExtraTab.key
                   ? outlineVisitBaseline.at
@@ -2752,6 +3358,7 @@ export default function App() {
                     </button>
                   </>
                 )}
+                {phone && <FindButton onClick={openFind} />}
                 <button onClick={() => setShowProps((s) => !s)} title="Aliases & categories" className={showProps ? "active" : ""}>
                   ⋯
                 </button>
@@ -2828,7 +3435,7 @@ export default function App() {
                     )}
                   </div>
                   <div className="row">
-                    {draft.id === vault.default_page_id ? (
+                    {draft.id === (draft.vaultId ? mountedVaults.find((m) => m.shared_vault_id === draft.vaultId)?.default_page_id : vault.default_page_id) ? (
                       <button disabled title="This is the Home page">
                         Home Page
                       </button>
@@ -2840,8 +3447,8 @@ export default function App() {
                     <button
                       className="danger"
                       onClick={() => void deletePage()}
-                      disabled={pages.length <= 1}
-                      title={pages.length <= 1 ? "A vault needs at least one page" : "Delete this page"}
+                      disabled={(draft.vaultId ? (mountedVaults.find((m) => m.shared_vault_id === draft!.vaultId)?.pages.length ?? 0) : pages.length) <= 1}
+                      title={(draft.vaultId ? (mountedVaults.find((m) => m.shared_vault_id === draft!.vaultId)?.pages.length ?? 0) : pages.length) <= 1 ? "A vault needs at least one page" : "Delete this page"}
                     >
                       Delete Page
                     </button>
@@ -2935,6 +3542,7 @@ export default function App() {
         {draft && bundle && (
           <SecretsDrawer
             pageId={draft.id}
+            vaultId={draft.vaultId}
             open={drawer}
             newDraft={secretDrafts[draft.id]}
             onNewDraftChange={(d) =>
@@ -2988,6 +3596,9 @@ export default function App() {
           vault={vault}
           ui={ui}
           activePageId={draft?.id ?? null}
+          activeMountedVaultId={draft?.vaultId}
+          activeMountedHome={!!draft?.vaultId && mountedVaults.find((m) => m.shared_vault_id === draft.vaultId)?.default_page_id === draft.id}
+          onMountedVaultsChanged={() => void refreshMountsAndOutlines()}
           lastSync={lastSync}
           onUi={updateUi}
           onVault={(v) => {
@@ -3054,6 +3665,10 @@ export default function App() {
           onAddLink={(url) => {
             const v = bigVideos[0];
             setBigVideos((q) => q.slice(1));
+            if (v.outline) {
+              void addOutlineVideoLink(v.outline, v.pageId, videoLinkMarkdown(v.filename, url));
+              return;
+            }
             if (draftRef.current?.id === v.pageId) insert(videoLinkMarkdown(v.filename, url));
             else toast("The page changed, so the video link wasn’t added.");
           }}

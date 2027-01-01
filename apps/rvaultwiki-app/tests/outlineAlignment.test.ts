@@ -23,7 +23,7 @@ test("every outline row reserves the same caret column, including rows without c
       assert.doesNotMatch(r.body, /(^|;)\s*(width|min-width|max-width|flex|flex-basis|margin|padding|display)\s*:/);
     }
   }
-  assert.ok(find(".outline-row > .outline-caret", /flex:\s*0 0 16px;\s*width:\s*16px;\s*min-width:\s*16px/));
+  assert.ok(find(".outline-row > .outline-caret", /flex:\s*0 0 24px;\s*width:\s*24px;\s*min-width:\s*24px/));
 });
 
 test("phone caret column is at least 28 px wide and tall for every row", () => {

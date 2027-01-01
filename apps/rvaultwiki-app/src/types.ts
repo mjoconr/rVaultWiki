@@ -578,6 +578,7 @@ export interface MountedVaultView {
   sync_role: "owner" | "member" | null;
   sealed_key_id: string | null;
   pending_sealed_secrets: number;
+  default_page_id?: Uuid | null;
   pages: PageRef[];
   outlines: OutlineSummary[];
 }

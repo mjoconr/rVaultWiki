@@ -17,16 +17,21 @@ Press **⋯** at the end of the title line for **Find**, **Hide done items**, **
 
 ## Statuses
 
-Each item has a small status mark. Open the item's **⋯** menu and choose **Mark open**, **Mark done**, **Mark blocked** or **Mark info**.
+Each item has a small status mark. Click or tap it and choose **Open**, **Blocked**, **Decided**, **Done** or **Info**. Press **Key** (or **?** on a phone) in the title line to see what each mark means. You can also open the item's **⋯** menu and choose **Mark open**, **Mark done**, **Mark blocked** or **Mark info**.
 
 ![An item's menu with the status choices marked](images/outlines-3-mac.png)
 
 | Mark | Means |
 |---|---|
 | ○ | Open |
-| ✓ | Done |
 | ! **Blocked** | Blocked |
-| ◆ | Info |
+| ◆ | Decided |
+| ✓ | Done |
+| • | Info |
+
+Blocked items are shown at the top of each list, including sub-items. Other items keep their existing order. Changing an item from **Blocked** to another status returns it to its saved position; sorting by status only changes how the outline is displayed.
+
+Drag and drop, **Move up**, and **Move down** use the displayed order and save a new position for the moved item only. If you drop a blocked item among non-blocked items, it goes to the end of the blocked items. If you drop a non-blocked item among blocked items, it goes to the start of the non-blocked items.
 
 ## Timeline
 

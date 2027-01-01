@@ -4,6 +4,7 @@ import { cleanSecretLabel, htmlToMarkdown } from "../lib/markdown";
 import { createSmartPunctuationGuard } from "../lib/smartPunctuation";
 import { isResolvedLink } from "../lib/outlineLinks";
 import { EditorGeometry, type TextHit, type TextRow } from "../lib/editorGeometry";
+import { domMap, rangeInMap } from "../lib/find";
 import { hasMod, modKey } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 
@@ -34,6 +35,8 @@ export interface EditorHandle {
   replaceRange: (start: number, end: number, expected: string, text: string) => boolean;
   /** The caret / selection in page-text offsets (also when nothing is selected). */
   caret: () => EditorSelection | null;
+  /** DOM ranges in the drawn text for page-text ranges, used by Find. */
+  findRanges: (ranges: { start: number; end: number }[]) => (Range | null)[];
 }
 
 export interface WikiLinkSuggestion {
@@ -1280,6 +1283,24 @@ export const Editor = forwardRef<EditorHandle, Props>(function Editor(props, ref
       if (!el) return null;
       const [s, e] = storedRange(el.selectionStart, el.selectionEnd);
       return { text: props.value.slice(s, e), start: s, end: e };
+    },
+    findRanges: (ranges: { start: number; end: number }[]) => {
+      const root = back.current;
+      if (!root) return ranges.map(() => null);
+      const v = viewRef.current;
+      const map = domMap(root);
+      return ranges.map((r) => {
+        let a = toView(v, r.start, "start");
+        let b = toView(v, r.end, "end");
+        if (b <= a) {
+          const link = v.hiddenLinks?.find((l) => r.start < l.e && r.end > l.s);
+          if (link) {
+            a = link.ds;
+            b = link.de;
+          }
+        }
+        return rangeInMap(map, a, b);
+      });
     },
     replaceRange: (start: number, end: number, expected: string, text: string) => {
       const el = ta.current;

@@ -8,6 +8,7 @@ import { Modal } from "./Modal";
 /** A "Paste as Secret" request: what to pre-fill and where the chip goes. */
 export interface QuickSecretRequest {
   pageId: string;
+  vaultId?: string;
   /** Page-text range (UTF-16) replaced by the secret reference on save. */
   start: number;
   end: number;
@@ -66,7 +67,7 @@ export function QuickSecretDialog(props: { req: QuickSecretRequest; onCancel: ()
     setBusy(true);
     setErr("");
     try {
-      const created = await backend.addSecret(req.pageId, l, kind, value, "", username.trim(), "");
+      const created = await backend.addSecret(req.pageId, l, kind, value, "", username.trim(), "", req.vaultId);
       props.onSaved(created);
     } catch (e) {
       setErr(errorText(e));

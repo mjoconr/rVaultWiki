@@ -2,7 +2,8 @@ import type React from "react";
 // Toolbar, tab bar and sidebar.
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import { backend } from "../api";
-import type { MountedVaultView, OutlineSummary, PageRef, SearchHit } from "../types";
+import type { MountedVaultView, OutlineSearchHit, OutlineSummary, PageRef, SearchHit } from "../types";
+import { MagnifierIcon } from "./FindButton";
 import { modKey, sidebarShortcut, useDebounced } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { moveInOrder, orderIds, outlineOrderKey, readOrder, rememberOrder, tabOrderKey, writeOrder } from "../lib/navOrder";
@@ -20,6 +21,8 @@ interface ToolbarProps {
   onHome: () => void;
   onNewPage: () => void;
   onOpen: (id: string) => void;
+  outlines?: OutlineSummary[];
+  onOpenOutline?: (id: string, nodeId?: string) => void;
   onSwitcher: () => void;
   sidebar: "pages" | "backlinks" | null;
   onSidebar: (s: "pages" | "backlinks" | null) => void;
@@ -84,24 +87,77 @@ function SidebarIcon() {
   );
 }
 
+export interface GlobalResult {
+  kind: "page" | "outline";
+  id: string;
+  nodeId?: string;
+  title: string;
+  tag?: string;
+  snippet: string;
+}
+
 export function Toolbar(p: ToolbarProps) {
   const [q, setQ] = useState("");
   const dq = useDebounced(q, 200);
-  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [found, setFound] = useState<{ query: string; pages: SearchHit[]; outlines: OutlineSearchHit[]; error?: boolean }>({
+    query: "",
+    pages: [],
+    outlines: [],
+  });
   const [openResults, setOpenResults] = useState(false);
+  const [selected, setSelected] = useState(0);
   const box = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!dq.trim()) return setHits([]);
+    if (!dq.trim()) {
+      setFound({ query: "", pages: [], outlines: [] });
+      return;
+    }
     let alive = true;
-    backend
-      .search(dq, 30)
-      .then((h) => alive && setHits(h))
-      .catch(() => {});
+    Promise.all([backend.search(dq, 30), backend.searchOutline(dq, undefined, 200)])
+      .then(([pages, outlines]) => alive && setFound({ query: dq, pages, outlines }))
+      .catch(() => alive && setFound({ query: dq, pages: [], outlines: [], error: true }));
     return () => {
       alive = false;
     };
   }, [dq]);
+
+  const terms = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const matchesAll = (text: string) => terms.length > 0 && terms.every((t) => text.toLowerCase().includes(t));
+  const ready = !!q.trim() && found.query === q;
+  const hits: GlobalResult[] = [];
+  if (q.trim()) {
+    const outlines = p.outlines ?? [];
+    const titleOutlines = outlines.filter((o) => matchesAll(o.title));
+    const pages = ready ? found.pages : [];
+    const pageResult = (h: SearchHit): GlobalResult => ({
+      kind: "page",
+      id: h.id,
+      title: h.display_name,
+      tag: h.field === "Name" ? "Page" : "Page · " + h.field,
+      snippet: h.snippet,
+    });
+    for (const h of pages) if (h.field === "Name") hits.push(pageResult(h));
+    for (const o of titleOutlines) hits.push({ kind: "outline", id: o.id, title: o.title, tag: "Outline", snippet: "" });
+    for (const h of pages) if (h.field !== "Name") hits.push(pageResult(h));
+    if (ready) {
+      let count = 0;
+      for (const h of found.outlines) {
+        if (h.node_id === h.outline_id) continue;
+        const o = outlines.find((x) => x.id === h.outline_id);
+        if (!o) continue;
+        hits.push({ kind: "outline", id: o.id, nodeId: h.node_id, title: o.title, tag: "Outline", snippet: h.snippet });
+        if (++count >= 30) break;
+      }
+    }
+  }
+  const activeHit = Math.min(selected, Math.max(0, hits.length - 1));
+  const openHit = (h: GlobalResult) => {
+    if (h.kind === "page") p.onOpen(h.id);
+    else p.onOpenOutline?.(h.id, h.nodeId);
+    setOpenResults(false);
+    if (p.phone) box.current?.querySelector("input")?.blur();
+  };
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -159,44 +215,59 @@ export function Toolbar(p: ToolbarProps) {
           </button>
         </>
       )}
-      <div className="search" ref={box}>
+      <div className="search" ref={box} role="search" aria-label="Search all pages and outlines">
+        <span className="global-search-icon"><MagnifierIcon size={16} /></span>
         <input
           type="search"
           enterKeyHint="search"
           autoCapitalize="off"
           autoCorrect="off"
-          placeholder={p.phone ? "Search…" : "Search pages…"}
+          placeholder={p.phone ? "Search…" : "Search all pages and outlines"}
+          aria-label="Search all pages and outlines"
           value={q}
           onChange={(e) => {
             setQ(e.target.value);
+            setSelected(0);
             setOpenResults(true);
           }}
           onFocus={() => setOpenResults(true)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && hits[0]) {
-              p.onOpen(hits[0].id);
-              setOpenResults(false);
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              setOpenResults(true);
+              if (hits.length) {
+                const next = (activeHit + (e.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
+                setSelected(next);
+                box.current?.querySelectorAll<HTMLElement>(".results li")[next]?.scrollIntoView({ block: "nearest" });
+              }
             }
-            if (e.key === "Escape") setOpenResults(false);
+            if (e.key === "Enter" && hits[activeHit]) {
+              e.preventDefault();
+              openHit(hits[activeHit]);
+            }
+            if (e.key === "Escape") {
+              setOpenResults(false);
+              e.currentTarget.blur();
+            }
           }}
         />
         {openResults && q.trim() && (
-          <ul className="results">
-            {hits.length === 0 && <li className="muted">No matches</li>}
-            {hits.map((h) => (
+          <ul className="results" aria-label="Search results">
+            {hits.map((h, i) => (
               <li
-                key={h.id}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  p.onOpen(h.id);
-                  setOpenResults(false);
-                }}
+                key={h.kind + ":" + h.id + ":" + (h.nodeId ?? "")}
+                className={i === activeHit ? "selected" : undefined}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => openHit(h)}
               >
-                <b>{h.display_name}</b>
-                {h.field !== "Name" && <span className="tag">{h.field}</span>}
+                <b>{h.title}</b>
+                <span className="tag">{h.tag}</span>
                 {h.snippet && <div className="muted small">{h.snippet}</div>}
               </li>
             ))}
+            {!ready && <li className="muted">Searching…</li>}
+            {ready && found.error && <li className="muted">Search failed. Try again.</li>}
+            {ready && !found.error && hits.length === 0 && <li className="muted">No matches</li>}
           </ul>
         )}
       </div>
@@ -254,6 +325,8 @@ export function TabBar(p: {
   onNew: () => void;
   /** The open vault: tab order is saved on this device for this vault. */
   vaultId?: string;
+  /** Separate control for switching to the outline or back to the wiki. */
+  outlineSwitch?: { label: string; title: string; active: boolean; onClick: () => void };
 }) {
   useOrderVersion();
   const reorder = useNavReorder("x");
@@ -272,7 +345,9 @@ export function TabBar(p: {
     const removed = new Set(
       prev && prev.key === tabKey ? prev.ids.filter((id) => !ids.includes(id)) : [],
     );
-    const saved = readOrder(tabKey);
+    const stored = readOrder(tabKey);
+    const saved = stored?.filter((id) => !id.startsWith("outline:")) ?? null;
+    if (stored && saved && stored.length !== saved.length) writeOrder(tabKey, saved);
     if (!ids.length && !removed.size) return;
     if (!saved && !ids.length) return;
     const kept = (saved ?? []).filter((id) => !removed.has(id));
@@ -291,8 +366,8 @@ export function TabBar(p: {
   // WKWebView the scrollable .tabbar can leave its own background unpainted (black)
   // until a click repaints it, so that layer stays transparent.
   return (
-    <div className="tabbar-bg">
-      <nav className="tabbar" role="tablist" data-reorder-container={tabGroup}>
+    <div className={p.outlineSwitch ? "tabbar-bg with-outline-switch" : "tabbar-bg"}>
+      <nav className="tabbar" role="tablist" aria-label="Wiki pages" data-reorder-container={tabGroup}>
       {orderedTabs.map((t) => (
         <div
           key={t.id}
@@ -331,6 +406,16 @@ export function TabBar(p: {
       </button>
       <span className="tabbar-fill" aria-hidden="true" />
       </nav>
+      {p.outlineSwitch && (
+        <button
+          type="button"
+          className={p.outlineSwitch.active ? "outline-switch active" : "outline-switch"}
+          onClick={p.outlineSwitch.onClick}
+          title={p.outlineSwitch.title}
+        >
+          <span className="ellipsis">{p.outlineSwitch.label}</span>
+        </button>
+      )}
     </div>
   );
 }
@@ -642,7 +727,8 @@ export function Sidebar(p: {
                       return (
                         <li
                           key={o.id}
-                          className={(key === p.activeOutlineKey ? "active " : "") + reorder.classes("sidebar:" + outlineOrderKey(p.vaultId), o.id)}
+                          aria-current={key === p.activeOutlineKey ? "page" : undefined}
+                          className={(key === p.activeOutlineKey ? "active active-outline " : "") + reorder.classes("sidebar:" + outlineOrderKey(p.vaultId), o.id)}
                           {...outlineReorderHandlers(
                             p.vaultId,
                             (p.outlines ?? []),
@@ -722,7 +808,8 @@ export function Sidebar(p: {
                       return (
                         <li
                           key={o.id}
-                          className={(key === p.activeOutlineKey ? "active " : "") + reorder.classes("sidebar:" + outlineOrderKey(mv.shared_vault_id), o.id)}
+                          aria-current={key === p.activeOutlineKey ? "page" : undefined}
+                          className={(key === p.activeOutlineKey ? "active active-outline " : "") + reorder.classes("sidebar:" + outlineOrderKey(mv.shared_vault_id), o.id)}
                           {...outlineReorderHandlers(
                             mv.shared_vault_id,
                             mv.outlines,

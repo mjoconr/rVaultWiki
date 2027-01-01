@@ -125,12 +125,29 @@ table.counts td:last-child { text-align: right; font-variant-numeric: tabular-nu
 /* Paints the empty strip to the right of ＋ itself (negative margins reach back over the 2px gap and up over the 4px padding). */
 .tabbar-fill { flex: 1 0 auto; align-self: stretch; margin: -4px 0 0 -2px; background: #eceff3; }
 
+.tabbar-bg.with-outline-switch { display: flex; align-items: stretch; }
+.tabbar-bg.with-outline-switch .tabbar { flex: 1; min-width: 0; }
+.outline-switch {
+  flex: none; display: flex; align-items: center; max-width: 300px; min-width: 0;
+  margin: 3px 8px; padding: 2px 10px; border: 1px solid var(--border);
+  border-radius: var(--radius); background: var(--panel); color: var(--text);
+  white-space: nowrap; cursor: pointer;
+}
+.outline-switch:hover, .outline-switch.active { background: var(--accent-soft); border-color: var(--accent); }
+.outline-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.app.phone .outline-switch { max-width: 42vw; margin: 3px 6px; padding: 2px 8px; font-size: 13px; }
+html.keyboard-compact .app .tabbar-bg.with-outline-switch { display: none; }
+
 .main { flex: 1; display: flex; min-height: 0; }
 .sidebar { width: 230px; border-right: 1px solid var(--border); background: var(--panel); display: flex; flex-direction: column; padding: 8px; gap: 6px; }
 .page-list { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; }
 .page-list li { padding: 4px 8px; border-radius: 4px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .page-list li:hover { background: #f0f2f5; }
 .page-list li.active { background: var(--accent-soft); }
+.sidebar .page-list li.active-outline {
+  background: var(--accent-soft); color: var(--text); font-weight: 600;
+  box-shadow: inset 3px 0 0 var(--accent);
+}
 .seg { display: flex; gap: 0; margin-bottom: 6px; }
 .seg button { border-radius: 0; flex: 1; }
 .seg button:first-child { border-radius: var(--radius) 0 0 var(--radius); }
@@ -698,6 +715,7 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 }
 
 .outline-title-group {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1691,19 +1709,31 @@ body.outline-dragging { cursor: grabbing; user-select: none; -webkit-user-select
   vertical-align: middle;
 }
 .outline-updates-pill {
-  position: sticky;
-  top: 6px;
-  z-index: 5;
+  position: absolute;
+  top: 0;
+  left: 0;
   display: block;
-  margin: 6px auto;
-  padding: 3px 12px;
+  height: 20px;
+  min-height: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 10px;
   border: 1px solid #2f6fd6;
   border-radius: 999px;
   background: #eaf1fc;
   color: #1d4f9c;
   font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
 }
+.outline-updates-compact { display: none; }
+.outline-updates-pill.is-compact .outline-updates-full { display: none; }
+.outline-updates-pill.is-compact .outline-updates-compact { display: inline; }
+.outline-updates-pill.is-compact { padding: 0 6px; }
+html.phone-layout .outline-updates-pill { padding: 0 6px; }
 
 
 /* ---------- reordering outlines and tabs ---------- */
@@ -1761,6 +1791,50 @@ body.nav-reordering * {
   user-select: text;
 }
 
+/* Touch long presses open the item menu instead of selecting displayed text.
+   Desktop mouse selection and text editing keep normal selection. */
+html.mobile-app .outline-tree,
+html.mobile-app .outline-tree .outline-row:not(.editing),
+html.mobile-app .outline-tree .outline-row:not(.editing) *,
+html.mobile-app .ctx-menu,
+html.mobile-app .ctx-menu * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row input,
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row textarea,
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""],
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""] *,
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"],
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"] * {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+@media (pointer: coarse) {
+  html .outline-tree,
+  html .outline-tree .outline-row:not(.editing),
+  html .outline-tree .outline-row:not(.editing) *,
+  html .ctx-menu,
+  html .ctx-menu * {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html .outline-tree.outline-tree .outline-row.outline-row input,
+  html .outline-tree.outline-tree .outline-row.outline-row textarea,
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""],
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""] *,
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"],
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"] * {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+}
+
 /* Keep outline controls and content in separate columns. */
 .outline-row > .outline-drag-handle,
 .outline-row > .outline-caret,
@@ -1784,19 +1858,19 @@ html.phone-layout .outline-row-main .outline-link-chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 16px;
-  width: 16px;
-  min-width: 16px;
+  flex: 0 0 24px;
+  width: 24px;
+  min-width: 24px;
   margin: 0;
   padding: 0;
   border: 0;
 }
 html.phone-layout .outline-row > .outline-caret {
-  flex: 0 0 28px;
-  width: 28px;
-  min-width: 28px;
+  flex: 0 0 32px;
+  width: 32px;
+  min-width: 32px;
   height: 32px;
-  min-height: 28px;
+  min-height: 32px;
 }
 .outline-row > .status-mark {
   flex: 0 0 20px;
@@ -1836,4 +1910,96 @@ html.phone-layout .outline-row > .status-mark {
 }
 .outline-row > .outline-row-actions {
   right: 22px;
+}
+
+/* Status chooser and key reuse the existing dropdown menu. */
+.outline-status-popup {
+  box-sizing: border-box;
+  min-width: 180px;
+  max-width: min(360px, calc(100vw - 12px));
+}
+html.phone-layout .outline-status-popup {
+  max-width: calc(100% - var(--safe-area-left) - var(--safe-area-right) - 12px);
+}
+.ctx-menu .outline-status-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  font-size: 14px;
+}
+.ctx-menu .outline-status-entry .status-mark {
+  cursor: inherit;
+  pointer-events: none;
+}
+.ctx-item.outline-status-entry:focus-visible,
+.ctx-item.outline-status-entry:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+  outline: none;
+}
+.ctx-item.outline-status-entry:focus-visible .status-mark,
+.ctx-item.outline-status-entry:hover:not(:disabled) .status-mark {
+  color: #fff;
+}
+.outline-status-current {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 11px;
+}
+html.phone-layout .ctx-menu button.outline-status-entry {
+  min-height: 40px;
+  font-size: 16px;
+}
+.outline-status-key-btn { font-size: 13px; }
+html.phone-layout .outline-status-key-btn { font-size: 17px; }
+.outline-status-key-title {
+  padding: 3px 8px 5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.outline-status-key-list {
+  display: grid;
+  grid-template-columns: 20px auto 1fr;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 0 8px 4px;
+  font-size: 13px;
+  color: var(--text);
+}
+html.phone-layout .outline-status-key-list { grid-template-columns: 28px auto 1fr; }
+.ctx-menu .outline-status-key-list .outline-status-entry { display: contents; }
+.outline-status-key-list dt { font-weight: 600; }
+.outline-status-key-list dd { margin: 0; }
+.outline-status-key-list dd:last-child { color: var(--muted); }
+
+/* Larger visible arrows, with a taller hit area that does not change row height. */
+.outline-row > .outline-caret {
+  font-size: 20px;
+  line-height: 1;
+}
+.outline-row > .outline-caret:not(.leaf) {
+  opacity: 1;
+  touch-action: manipulation;
+}
+.outline-row > .outline-caret:not(.leaf)::after {
+  content: "";
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  left: -2px;
+  right: -2px;
+}
+html.phone-layout .outline-row > .outline-caret { font-size: 24px; }
+html.phone-layout .outline-row > .outline-caret:not(.leaf)::after {
+  top: -6px;
+  bottom: -6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .outline-status-key-title,
+  .outline-status-key-list { color: #eceff4; }
+  .outline-status-key-list dd:last-child { color: #b0b8c5; }
 }

@@ -131,7 +131,8 @@ export const backend = {
     mutates(invoke<PageBundle>("save_page", { update, vaultId: vaultId ?? null }), vaultId),
   deletePage: (id: Uuid, vaultId?: string) =>
     mutates(invoke<VaultInfo>("delete_page", { id, vaultId: vaultId ?? null }), vaultId),
-  setDefaultPage: (id: Uuid) => mutates(invoke<VaultInfo>("set_default_page", { id })),
+  setDefaultPage: (id: Uuid, vaultId?: string) =>
+    mutates(invoke<VaultInfo>("set_default_page", { id, vaultId: vaultId ?? null }), vaultId),
   findLinks: (text: string, pageId: Uuid | null) => invoke<LinkSpan[]>("find_links", { text, pageId }),
   detectSecretsInText: (text: string, pageId: Uuid | null) =>
     invoke<SecretCandidate[]>("detect_secrets_in_text", { text, pageId }),
@@ -149,35 +150,38 @@ export const backend = {
   search: (query: string, limit?: number) => invoke<SearchHit[]>("search", { query, limit }),
 
   // secrets
-  listSecrets: (pageId: Uuid) => invoke<SecretView[]>("list_secrets", { pageId }),
+  listSecrets: (pageId: Uuid, vaultId?: string) => invoke<SecretView[]>("list_secrets", { pageId, vaultId: vaultId ?? null }),
   /** Fails with "SECRET_AUTH_REQUIRED" until access is confirmed — use `withSecretAuth`. */
-  revealSecret: (id: Uuid) => invoke<string>("reveal_secret", { id }),
+  revealSecret: (id: Uuid, vaultId?: string) => invoke<string>("reveal_secret", { id, vaultId: vaultId ?? null }),
   getSecretAuthStatus: () => invoke<SecretAuthStatus>("get_secret_auth_status"),
   /** Face ID / Touch ID prompt (no password / pin), or check the PIN / master password. */
   authorizeSecretAccess: (id: Uuid, action: "show" | "copy" | "edit", password?: string, pin?: string) =>
     invoke<SecretAuthStatus>("authorize_secret_access", { id, action, password, pin }),
-  addSecret: (pageId: Uuid, label: string, kind: SecretKind, value: string, notes: string, username: string, url: string) =>
-    mutates(invoke<SecretView>("add_secret", { pageId, label, kind, value, notes, username, url })),
-  updateSecret: (id: Uuid, label: string, kind: SecretKind, value: string | null, notes: string, username: string, url: string) =>
-    mutates(invoke<SecretView>("update_secret", { id, label, kind, value, notes, username, url })),
-  deleteSecret: (id: Uuid) => mutates(invoke<void>("delete_secret", { id })),
-  extractSecret: (pageId: Uuid, candidate: SecretCandidate, label?: string, meta?: SecretMeta) =>
-    mutates(invoke<PageBundle>("extract_secret", { pageId, candidate, label, meta })),
-  extractAllSecrets: (pageId: Uuid) => mutates(invoke<PageBundle>("extract_all_secrets", { pageId })),
-  copySecret: (id: Uuid, clearAfterSecs = 30) => invoke<void>("copy_secret", { id, clearAfterSecs }),
-  /** Plain text on the system clipboard ("Paste as Secret"). */
+  addSecret: (pageId: Uuid, label: string, kind: SecretKind, value: string, notes: string, username: string, url: string, vaultId?: string) =>
+    mutates(invoke<SecretView>("add_secret", { pageId, label, kind, value, notes, username, url, vaultId: vaultId ?? null }), vaultId),
+  updateSecret: (id: Uuid, label: string, kind: SecretKind, value: string | null, notes: string, username: string, url: string, vaultId?: string) =>
+    mutates(invoke<SecretView>("update_secret", { id, label, kind, value, notes, username, url, vaultId: vaultId ?? null }), vaultId),
+  deleteSecret: (id: Uuid, vaultId?: string) =>
+    mutates(invoke<void>("delete_secret", { id, vaultId: vaultId ?? null }), vaultId),
+  extractSecret: (pageId: Uuid, candidate: SecretCandidate, label?: string, meta?: SecretMeta, vaultId?: string) =>
+    mutates(invoke<PageBundle>("extract_secret", { pageId, candidate, label, meta, vaultId: vaultId ?? null }), vaultId),
+  extractAllSecrets: (pageId: Uuid, vaultId?: string) =>
+    mutates(invoke<PageBundle>("extract_all_secrets", { pageId, vaultId: vaultId ?? null }), vaultId),
+  copySecret: (id: Uuid, clearAfterSecs = 30, vaultId?: string) =>
+    invoke<void>("copy_secret", { id, clearAfterSecs, vaultId: vaultId ?? null }),
   readClipboardText: () => invoke<string>("read_clipboard_text"),
 
   // attachments
   attachmentDataUrl: (id: Uuid) => invoke<string>("attachment_data_url", { id }),
   readAttachmentSource: (sourcePath: string) =>
     invoke<AttachmentSource>("read_attachment_source", { sourcePath }),
-  addAttachmentFile: (pageId: Uuid, sourcePath: string) =>
-    mutates(invoke<AttachmentInfo>("add_attachment_file", { pageId, sourcePath })),
-  addAttachmentBytes: (pageId: Uuid, filename: string, dataB64: string) =>
-    mutates(invoke<AttachmentInfo>("add_attachment_bytes", { pageId, filename, dataB64 })),
+  addAttachmentFile: (pageId: Uuid, sourcePath: string, vaultId?: string) =>
+    mutates(invoke<AttachmentInfo>("add_attachment_file", { pageId, sourcePath, vaultId: vaultId ?? null }), vaultId),
+  addAttachmentBytes: (pageId: Uuid, filename: string, dataB64: string, vaultId?: string) =>
+    mutates(invoke<AttachmentInfo>("add_attachment_bytes", { pageId, filename, dataB64, vaultId: vaultId ?? null }), vaultId),
   exportAttachment: (id: Uuid, destPath: string) => invoke<void>("export_attachment", { id, destPath }),
-  deleteAttachment: (id: Uuid) => mutates(invoke<void>("delete_attachment", { id })),
+  deleteAttachment: (id: Uuid, vaultId?: string) =>
+    mutates(invoke<void>("delete_attachment", { id, vaultId: vaultId ?? null }), vaultId),
 
   // UI state
   tidyText: (text: string) => invoke<string>("tidy_text", { text }),
@@ -253,6 +257,16 @@ export const backend = {
     mutates(invoke<void>("unmount_shared_vault", { mountId })),
 
   // outlines
+  /**
+   * Mark an outline as being edited on this device, or refresh that marker.
+   * Deliberately not a mutates call: the caller syncs quietly so the outline
+   * is not redrawn (and no "update waiting" appears) just because of a marker.
+   */
+  setOutlineEditing: (outlineId: string, vaultId?: string) =>
+    invoke<unknown>("set_outline_editing", { vaultId: vaultId ?? null, outlineId }),
+  /** Clear this device's editing marker for an outline (not a mutates call, see above). */
+  clearOutlineEditing: (outlineId: string, vaultId?: string) =>
+    invoke<boolean>("clear_outline_editing", { vaultId: vaultId ?? null, outlineId }),
   listOutlines: (vaultId?: string) =>
     invoke<OutlineSummary[]>("list_outlines", { vaultId: vaultId ?? null }),
   getOutlineTree: (outlineId?: string, vaultId?: string, includeDeleted = false) =>
