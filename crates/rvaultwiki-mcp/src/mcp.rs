@@ -41,10 +41,17 @@ impl McpHandler {
     /// MCP server instructions come from the wiki page `AGENTS.md` in the
     /// vault, so the operator can update client guidance from the app/wiki.
     pub fn instructions(&self) -> Option<String> {
-        crate::vault::read_page_body(&self.cfg.vault_path, &self.cfg.key_file, "AGENTS.md")
-            .ok()
-            .flatten()
-            .filter(|body| !body.trim().is_empty())
+        let read =
+            || crate::vault::read_page_body(&self.cfg.vault_path, &self.cfg.key_file, "AGENTS.md");
+        // `get_info` is synchronous; move the blocking vault lock wait off the
+        // runtime workers when called from a multi-thread Tokio runtime.
+        let result = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(read)
+            }
+            _ => read(),
+        };
+        result.ok().flatten().filter(|body| !body.trim().is_empty())
     }
 
     fn allow_write(&self) -> bool {

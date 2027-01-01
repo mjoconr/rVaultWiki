@@ -1,6 +1,6 @@
 //! Local vault access: key file, exclusive OS lock, and rVaultSync coordination.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,26 +22,51 @@ pub struct VaultLock {
 impl VaultLock {
     pub fn acquire(vault_path: &Path) -> Result<Self, String> {
         let lock_path = lock_path_for(vault_path);
-        if let Some(parent) = lock_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-            }
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&lock_path)
-            .map_err(|e| format!("failed to open lockfile {}: {e}", lock_path.display()))?;
+        let file = open_lock_file(&lock_path)?;
         file.lock()
             .map_err(|e| format!("failed to lock {}: {e}", lock_path.display()))?;
         Ok(Self { _file: file })
     }
+
+    /// Acquire the OS vault lock without blocking a Tokio worker thread.
+    ///
+    /// The lock is held across the async sync call after a write, so a
+    /// synchronous `flock` here would let a couple of concurrent requests
+    /// occupy every runtime worker while the current lock holder is waiting
+    /// to be polled, stalling the whole server.
+    pub async fn acquire_async(vault_path: &Path) -> Result<Self, String> {
+        let lock_path = lock_path_for(vault_path);
+        let file = open_lock_file(&lock_path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(format!("failed to lock {}: {error}", lock_path.display()));
+                }
+            }
+        }
+    }
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<File, String> {
+    if let Some(parent) = lock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(lock_path)
+        .map_err(|e| format!("failed to open lockfile {}: {e}", lock_path.display()))
 }
 
 fn lock_path_for(vault_path: &Path) -> PathBuf {
@@ -133,7 +158,7 @@ impl VaultSession {
     }
 
     async fn open(cfg: &Config, mode: Mode) -> Result<Self, String> {
-        let lock = VaultLock::acquire(&cfg.vault_path)?;
+        let lock = VaultLock::acquire_async(&cfg.vault_path).await?;
         let key = read_key_file(&cfg.key_file)?;
         let mut vault = Vault::open_with_key(&cfg.vault_path, &key).map_err(|e| e.to_string())?;
 
@@ -243,5 +268,32 @@ fn sync_is_stale(max_age: Duration) -> bool {
     match LAST_SYNC.lock().ok().and_then(|g| *g) {
         Some(at) => at.elapsed() >= max_age,
         None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_lock_waiters_do_not_starve_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_path = dir.path().join("lock-test.vault");
+        let guard = VaultLock::acquire_async(&vault_path).await.unwrap();
+        let holder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(guard);
+        });
+        let p1 = vault_path.clone();
+        let p2 = vault_path.clone();
+        let w1 = tokio::spawn(async move { VaultLock::acquire_async(&p1).await.map(|_| ()) });
+        let w2 = tokio::spawn(async move { VaultLock::acquire_async(&p2).await.map(|_| ()) });
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            holder.await.unwrap();
+            w1.await.unwrap().unwrap();
+            w2.await.unwrap().unwrap();
+        })
+        .await;
+        assert!(result.is_ok(), "waiter tasks stalled the runtime");
     }
 }
