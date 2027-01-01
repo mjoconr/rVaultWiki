@@ -27,6 +27,7 @@ import {
   type DropTreeIndex,
 } from "../lib/outlineDrop";
 import { changedDotRows, TITLE_DOT } from "../lib/outlineItemDots";
+import { blockedFirst } from "../lib/outlineOrder";
 import {
   isTypingTarget,
   isUndoShortcut,
@@ -1709,7 +1710,7 @@ export function OutlineView(p: Props) {
     const concisionWarn = isEditing && (words > 25 || hasMultiSentence(editText));
     const menuOpen = itemMenu?.id === node.id;
     const metaTitle = `${node.modified_by} · ${formatRelative(node.modified_at)} (${formatExactLocal(node.modified_at)})`;
-    const visibleChildren = children.filter((c) => !isHidden(c));
+    const visibleChildren = blockedFirst(children.filter((c) => !isHidden(c)));
 
     let sectionCount = "";
     if (section) {
@@ -2212,7 +2213,7 @@ export function OutlineView(p: Props) {
                   No items yet. Add one below — press Enter to add siblings, Tab / Shift+Tab to indent or outdent.
                 </div>
               )}
-              {activeRoot.children.map((child) => renderBranch(child, 0))}
+              {blockedFirst(activeRoot.children).map((child) => renderBranch(child, 0))}
               {activeRoot.children.length > 0 &&
                 activeRoot.children.every((child) => isHidden(child)) && (
                   <div className="muted small outline-empty">

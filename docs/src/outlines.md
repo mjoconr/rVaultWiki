@@ -29,6 +29,8 @@ Each item has a small status mark. Click or tap it and choose **Open**, **Blocke
 | ✓ | Done |
 | • | Info |
 
+Blocked items are shown at the top of each list, including sub-items. Other items keep their existing order. Changing an item from **Blocked** to another status returns it to its saved position; this only changes how the outline is displayed.
+
 ## Timeline
 
 Choose **Timeline** in the outline **⋯** menu to see who changed what, and when.
