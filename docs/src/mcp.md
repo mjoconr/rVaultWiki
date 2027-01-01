@@ -93,7 +93,7 @@ sent as `X-Key-Id`, `X-Timestamp`, `X-Event-Id` and `X-Signature` (lowercase hex
 
 ## Client instructions from the vault (`AGENTS.md`)
 
-If the vault contains a wiki page named **`AGENTS.md`**, its Markdown body is returned as the MCP **`instructions`** field on `initialize`. This is the server's usage guide for connected clients, and it is editable from the wiki/app like any other page: change the `AGENTS.md` page, sync, and new/reconnecting MCP clients receive the updated instructions. The server keeps its local vault copy fresh with a background sync every 30 seconds.
+The MCP **`instructions`** field on `initialize` always starts with a short built-in rule set: the vault page `AGENTS.md` is the rule set to read at the start of each session, and two short rules to update related items and children together (when the owner unblocks or ticks an item, or writes "go ahead", "done" or "fixed"; and when a job finishes, tick the item, its children, the matching Issues line and the parent, then re-read). When the vault contains a wiki page named **`AGENTS.md`**, its Markdown body follows the short rules as the live server guidance for connected clients. The page is editable from the wiki/app like any other page: change `AGENTS.md`, sync, and new/reconnecting clients receive the updated instructions. If the page is missing, the built-in short rules are returned alone. The **`agent_rules`** tool returns the page body and revision live from the vault (or the built-in short rules when the page is missing). The server keeps its local vault copy fresh with a background sync every 30 seconds.
 
 A typical agent workflow for this vault, and the content kept in `AGENTS.md`, is:
 
@@ -108,12 +108,12 @@ A typical agent workflow for this vault, and the content kept in `AGENTS.md`, is
 
 Fixed allow-listed surface; no secret drawer access, sealed-secret unsealing, key export, password change, sync-token access, attachment downloads or shell access.
 
-- `vault_info`, `vault_sync`, `changes_since`
+- `vault_info`, `vault_sync`, `changes_since`, `agent_rules`
 - `outline_list`, `outline_read`, `outline_add`, `outline_edit`, `outline_status`, `outline_move`, `outline_delete`, `outline_restore`, `outline_timeline`
 - `page_list`, `page_read`, `page_search`, `page_create`, `page_edit`, `page_delete`
 - `page_attach`
 
-Outline writes require the item's current `head_rev` (`expect_rev`) and record the configured author. Page edits require the current `rev`. Every tool returns JSON `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}`.
+Outline writes require the item's current `head_rev` (`expect_rev`) and record the configured author. Page edits require the current `rev`. Every tool returns JSON `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}`. The outline list/read/status tool descriptions also carry the update-related-items-and-children-together rule.
 
 ### page_attach
 
