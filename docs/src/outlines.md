@@ -17,16 +17,17 @@ Press **⋯** at the end of the title line for **Find**, **Hide done items**, **
 
 ## Statuses
 
-Each item has a small status mark. Open the item's **⋯** menu and choose **Mark open**, **Mark done**, **Mark blocked** or **Mark info**.
+Each item has a small status mark. Click or tap it and choose **Open**, **Blocked**, **Decided**, **Done** or **Info**. Press **Key** (or **?** on a phone) in the title line to see what each mark means. You can also open the item's **⋯** menu and choose **Mark open**, **Mark done**, **Mark blocked** or **Mark info**.
 
 ![An item's menu with the status choices marked](images/outlines-3-mac.png)
 
 | Mark | Means |
 |---|---|
 | ○ | Open |
-| ✓ | Done |
 | ! **Blocked** | Blocked |
-| ◆ | Info |
+| ◆ | Decided |
+| ✓ | Done |
+| • | Info |
 
 ## Timeline
 
