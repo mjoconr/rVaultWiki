@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { backend, errorText } from "../api";
+import { setOutlineFindAdapter } from "../lib/find";
+import { FindButton } from "./FindButton";
 import type {
   OutlineNode,
   OutlinePruneReport,
@@ -57,6 +59,7 @@ interface Props {
   seenBeforeOpen?: number | null;
   /** Author name this device writes as in this vault ("Owner" unless a member label is set). */
   localAuthor?: string;
+  onFind?: () => void;
 }
 
 export type LinkedTarget =
@@ -66,6 +69,12 @@ export type LinkedTarget =
 
 /** Node to highlight after opening another outline from a node link. */
 let pendingNodeHighlight: string | null = null;
+
+/** Show one outline item, as when opening a result from global search. */
+export function showOutlineItem(id: string) {
+  pendingNodeHighlight = id;
+  window.dispatchEvent(new Event("rvw-show-outline-item"));
+}
 
 /** How many recent outline moves can be undone. */
 const MOVE_UNDO_LIMIT = 20;
@@ -451,6 +460,7 @@ export function OutlineView(p: Props) {
   const draftNewIds = useRef<Set<string>>(new Set());
   /** head_rev of the row when editing began, so a remote change during the edit is detected. */
   const editBaseRev = useRef<string | null>(null);
+  const pendingOutlineEdits = useRef(new Set<Promise<boolean>>());
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
@@ -910,7 +920,16 @@ export function OutlineView(p: Props) {
     p.onOutlineChanged?.();
   };
 
-  const commitEdit = async (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
+  const commitEdit = (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
+    const job = commitEditNow(node, addSiblingAfter);
+    pendingOutlineEdits.current.add(job);
+    void job.then(
+      () => pendingOutlineEdits.current.delete(job),
+      () => pendingOutlineEdits.current.delete(job),
+    );
+    return job;
+  };
+  const commitEditNow = async (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
     const trimmed = editText.trim();
     const isDraft = draftNewIds.current.has(node.id);
     setEditingId(null);
@@ -1353,15 +1372,99 @@ export function OutlineView(p: Props) {
     return false;
   };
 
+  const revealNodeLive = useRef(revealNode);
+  revealNodeLive.current = revealNode;
   useEffect(() => {
-    if (!tree || !pendingNodeHighlight) return;
-    const id = pendingNodeHighlight;
-    if (flat.byId.has(id)) {
-      pendingNodeHighlight = null;
-      revealNode(id);
-    }
+    const show = () => {
+      if (!tree || !pendingNodeHighlight) return;
+      const id = pendingNodeHighlight;
+      if (flat.byId.has(id)) {
+        pendingNodeHighlight = null;
+        revealNodeLive.current(id);
+      }
+    };
+    show();
+    window.addEventListener("rvw-show-outline-item", show);
+    return () => window.removeEventListener("rvw-show-outline-item", show);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree]);
+
+  const findLive = useRef({ flat, collapsed, zoomNodeId, isInZoom, tree, editingId, persistCollapsed, load, hideDone, filterText, p });
+  findLive.current = { flat, collapsed, zoomNodeId, isInZoom, tree, editingId, persistCollapsed, load, hideDone, filterText, p };
+  useLayoutEffect(() => {
+    if (!tree || !rootTreeNode) return;
+    const docs = flat.allIds
+      .filter((id) => id !== rootTreeNode.node.id)
+      .map((id) => flat.byId.get(id)!.node)
+      .filter((n) => !n.deleted)
+      .map((n) => ({ id: n.id, text: n.text }));
+    const adapter = {
+      key: "outline:" + (p.vaultId ?? "primary") + ":" + p.outlineId,
+      docs,
+      reveal: (id: string) => {
+        const s = findLive.current;
+        const next = { ...s.collapsed };
+        let changed = false;
+        let cur = s.flat.parentOf.get(id);
+        while (cur) {
+          if (next[cur]) {
+            next[cur] = false;
+            changed = true;
+          }
+          cur = s.flat.parentOf.get(cur);
+        }
+        if (changed) s.persistCollapsed(next);
+        if (s.zoomNodeId && !s.isInZoom(id)) setZoomNodeId(null);
+        const target = s.flat.byId.get(id);
+        if (target) {
+          let nodeId: string | null | undefined = id;
+          while (nodeId) {
+            const tn = s.flat.byId.get(nodeId);
+            if (!tn) break;
+            if (s.filterText.trim() && !subtreeMatches(tn, s.filterText.trim().toLowerCase())) setFilterText("");
+            if (s.hideDone && tn.node.status === "done" && !hasUnfinishedDescendant(tn)) setHideDone(false);
+            nodeId = s.flat.parentOf.get(nodeId);
+          }
+        }
+      },
+      replace: async (changes: { id: string; expected: string; text: string }[]) => {
+        if (pendingOutlineEdits.current.size) {
+          await Promise.all(Array.from(pendingOutlineEdits.current));
+          throw new Error("The outline item you were editing has been saved. Check the matches and try replacing again.");
+        }
+        const s = findLive.current;
+        if (s.editingId) throw new Error("Finish editing the outline item before replacing text.");
+        let failed = 0;
+        let failure = "";
+        try {
+          for (const c of changes) {
+            const node = s.flat.byId.get(c.id)?.node;
+            if (!node || node.text !== c.expected) {
+              failed++;
+              continue;
+            }
+            const out = await backend.editOutlineNode({
+              vaultId: s.p.vaultId,
+              id: c.id,
+              text: c.text,
+              expectRev: node.head_rev,
+            });
+            if (out.outcome === "conflict") failed++;
+            else if (out.outcome === "saved" && out.warnings.length) s.p.onToast?.(out.warnings[0]);
+          }
+        } catch (e) {
+          failure = errorText(e);
+        } finally {
+          await findLive.current.load();
+          findLive.current.p.onOutlineChanged?.();
+        }
+        if (failure) throw new Error(failure);
+        if (failed) throw new Error(failed === 1 ? "One item changed elsewhere and was not replaced." : failed + " items changed elsewhere and were not replaced.");
+      },
+    };
+    setOutlineFindAdapter(adapter);
+    return () => setOutlineFindAdapter(null, adapter);
+  }, [tree, rootTreeNode, flat, p.outlineId, p.vaultId]);
 
   const jumpToNode = async (nodeId: string) => {
     if (flat.byId.has(nodeId)) {
@@ -1918,7 +2021,7 @@ export function OutlineView(p: Props) {
 
   const toolbarMenuItems: MenuItem[] = [
     {
-      label: findOpen ? "Close find" : "Find…",
+      label: findOpen ? "Close filter" : "Filter items…",
       onClick: () => {
         if (findOpen) {
           setFilterText("");
@@ -1989,6 +2092,7 @@ export function OutlineView(p: Props) {
             {heldUpdates > 0 && <OutlineUpdatesPill count={heldUpdates} onApply={applyHeldUpdates} />}
           </div>
           <div className="outline-toolbar-actions">
+            {p.phone && p.onFind && <FindButton outline onClick={p.onFind} />}
             {findOpen && (
               <input
                 ref={findInputRef}
@@ -2002,8 +2106,8 @@ export function OutlineView(p: Props) {
                     setFindOpen(false);
                   }
                 }}
-                placeholder="Find"
-                aria-label="Find in this outline"
+                placeholder="Filter"
+                aria-label="Filter this outline"
               />
             )}
             <button
