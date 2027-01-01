@@ -15,6 +15,12 @@
 //!   `authorize_secret_access` succeeds.
 
 mod directory;
+#[cfg(target_os = "macos")]
+mod drag_drop_macos;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drop_collect;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod drop_payload;
 mod live_sync;
 mod mounts;
 mod outliner;
@@ -3009,6 +3015,8 @@ pub fn run() {
             enable_spell_checking(app.handle());
             #[cfg(target_os = "ios")]
             hide_form_accessory();
+            #[cfg(target_os = "macos")]
+            drag_drop_macos::install(app.handle());
             #[cfg(all(desktop, not(target_os = "macos")))]
             setup_tray(app.handle())?;
             Ok(())
