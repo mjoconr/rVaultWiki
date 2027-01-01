@@ -56,7 +56,7 @@ Set the resulting PHC string (starting `$argon2`) as `RVAULTWIKI_MCP_OPERATOR_PA
 | `RVAULTWIKI_MCP_AUTHOR` | Author label recorded on outline revisions (default `Grok Bot`) |
 | `RVAULTWIKI_MCP_SYNC_READ_MAX_AGE_SECS` | Maximum age of the local copy before a read triggers a sync (default `30`; `0` = every read) |
 
-Limits: MCP request bodies are capped at 256 KiB, Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute.
+Limits: MCP request bodies are capped at 256 KiB, Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute. `POST /login` and `/token` are limited to 10/minute per source address, and failed operator sign-ins are tracked per source address (20 failures / 15 minutes locks out only that source), using the last `X-Forwarded-For` entry set by the reverse proxy.
 
 A variable ending `_FILE` names a file whose trimmed contents are used instead of the variable value, so secrets can be delivered as files without entering the environment.
 

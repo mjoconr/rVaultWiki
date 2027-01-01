@@ -127,6 +127,10 @@ async fn run(cli: Cli) -> Result<(), String> {
         .merge(oauth_router)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&oauth_ctx),
+            oauth::limit_sensitive_routes,
+        ))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&oauth_ctx),
             oauth::authorize_login_redirect,
         ));
 

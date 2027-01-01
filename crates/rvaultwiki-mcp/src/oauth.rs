@@ -40,11 +40,16 @@ use crate::audit::AuditLog;
 use crate::config::Config;
 use crate::store::SqliteStorage;
 
+const LOGIN_FAILURE_LIMIT: u32 = 20;
+const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(900);
+const SENSITIVE_ROUTE_LIMIT: u32 = 10;
+
 pub struct HostState {
     sessions: Mutex<HashMap<String, String>>,
     csrf: Mutex<HashMap<String, String>>,
     approvals: Mutex<HashMap<String, Vec<String>>>,
-    login_failures: Mutex<(u32, Instant)>,
+    /// Per-source failed `/login` attempts: source -> (failures, window start).
+    login_failures: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl Default for HostState {
@@ -53,7 +58,7 @@ impl Default for HostState {
             sessions: Mutex::new(HashMap::new()),
             csrf: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
-            login_failures: Mutex::new((0, Instant::now())),
+            login_failures: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -64,6 +69,7 @@ pub struct OAuthContext {
     pub audit: Arc<AuditLog>,
     pub server: Arc<AuthorizationServer<SqliteStorage>>,
     rate: Mutex<HashMap<String, (u64, u32)>>,
+    source_rate: Mutex<HashMap<(String, String), (u64, u32)>>,
 }
 
 impl OAuthContext {
@@ -87,6 +93,29 @@ impl OAuthContext {
         }
         entry.1 += 1;
         entry.1 <= 120
+    }
+
+    /// Fixed-window per-source request limit for the sensitive OAuth routes
+    /// (`/login`, `/token`), so one source cannot exhaust a shared global budget.
+    fn allow_source(&self, bucket: &str, source: &str, limit: u32) -> bool {
+        let window = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() / 60)
+            .unwrap_or(0);
+        let Ok(mut limits) = self.source_rate.lock() else {
+            return false;
+        };
+        if limits.len() > 1024 {
+            limits.retain(|_, (w, _)| *w == window);
+        }
+        let entry = limits
+            .entry((bucket.to_string(), source.to_string()))
+            .or_insert((window, 0));
+        if entry.0 != window {
+            *entry = (window, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= limit
     }
 }
 
@@ -182,6 +211,7 @@ pub async fn build_oauth(
         audit: Arc::clone(&audit),
         server: Arc::clone(&server),
         rate: Mutex::new(HashMap::new()),
+        source_rate: Mutex::new(HashMap::new()),
     });
 
     Ok((ctx, Router::from(service)))
@@ -367,6 +397,7 @@ async fn login_post(
             "<p>Expected a form submission.</p>".into(),
         );
     }
+    let source = source_key(&headers);
     {
         let mut failures = match ctx.host.login_failures.lock() {
             Ok(f) => f,
@@ -377,14 +408,20 @@ async fn login_post(
                 )
             }
         };
-        if failures.0 >= 20 && failures.1.elapsed() < Duration::from_secs(900) {
+        if failures.len() > 1024 {
+            failures.retain(|_, (_, started)| started.elapsed() < LOGIN_FAILURE_WINDOW);
+        }
+        let entry = failures
+            .entry(source.clone())
+            .or_insert((0, Instant::now()));
+        if entry.1.elapsed() >= LOGIN_FAILURE_WINDOW {
+            *entry = (0, Instant::now());
+        }
+        if entry.0 >= LOGIN_FAILURE_LIMIT {
             return html(
                 StatusCode::TOO_MANY_REQUESTS,
                 "<p>Too many sign-in attempts. Try again later.</p>".into(),
             );
-        }
-        if failures.1.elapsed() >= Duration::from_secs(900) {
-            *failures = (0, Instant::now());
         }
     }
     let text = String::from_utf8_lossy(&body);
@@ -394,10 +431,13 @@ async fn login_post(
     let verified = verify_password(&ctx.cfg.operator_password_hash, &password);
     if !verified {
         if let Ok(mut failures) = ctx.host.login_failures.lock() {
-            failures.0 += 1;
-            if failures.0 == 1 {
-                failures.1 = Instant::now();
+            let entry = failures
+                .entry(source.clone())
+                .or_insert((0, Instant::now()));
+            if entry.1.elapsed() >= LOGIN_FAILURE_WINDOW {
+                *entry = (0, Instant::now());
             }
+            entry.0 += 1;
         }
         ctx.audit
             .event("login", serde_json::json!({ "result": "denied" }));
@@ -411,7 +451,7 @@ async fn login_post(
         sessions.insert(sid.clone(), ctx.cfg.operator_name.clone());
     }
     if let Ok(mut failures) = ctx.host.login_failures.lock() {
-        *failures = (0, Instant::now());
+        failures.remove(&source);
     }
     ctx.audit
         .event("login", serde_json::json!({ "result": "ok" }));
@@ -561,6 +601,68 @@ pub async fn authorize_login_redirect(
         return see_other(&format!("/login?{encoded}"));
     }
     next.run(req).await
+}
+
+/// Per-source fixed-window limit for the sensitive OAuth routes. The service
+/// listens on loopback behind Caddy, which appends the client address to
+/// `X-Forwarded-For`; the last entry is the address Caddy saw.
+pub async fn limit_sensitive_routes(
+    State(ctx): State<Arc<OAuthContext>>,
+    req: Request,
+    next: Next,
+) -> AxumResponse {
+    let bucket = match (req.uri().path(), req.method().as_str()) {
+        ("/login", "POST") => Some("login"),
+        ("/token", _) => Some("token"),
+        _ => None,
+    };
+    if let Some(bucket) = bucket {
+        let source = source_key(req.headers());
+        if !ctx.allow_source(bucket, &source, SENSITIVE_ROUTE_LIMIT) {
+            ctx.audit
+                .event("rate_limit", serde_json::json!({ "route": bucket }));
+            let mut resp = if bucket == "login" {
+                html(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "<p>Too many requests. Try again later.</p>".into(),
+                )
+            } else {
+                json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({ "error": "rate_limited" }).to_string(),
+                )
+            };
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+            return resp;
+        }
+    }
+    next.run(req).await
+}
+
+fn source_key(headers: &HeaderMap) -> String {
+    if let Some(last) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+    {
+        let value = last.trim();
+        if let Ok(ip) = value.parse::<std::net::IpAddr>() {
+            return std::net::IpAddr::to_string(&ip);
+        }
+        if !value.is_empty() {
+            return value.to_string();
+        }
+    }
+    if let Some(value) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return value.to_string();
+    }
+    "unknown".to_string()
 }
 
 /// Bearer-token check for `/mcp`. Every request, including initialize and
@@ -758,6 +860,20 @@ mod tests {
         assert_eq!(resources, vec!["https://mcp.example.com/mcp".to_string()]);
         let (_, default_scope, _) = approved_request("/authorize?client_id=client-1").unwrap();
         assert_eq!(default_scope.to_string(), "read write");
+    }
+
+    #[test]
+    fn source_key_uses_last_forwarded_address() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.4, 203.0.113.9"),
+        );
+        assert_eq!(source_key(&headers), "203.0.113.9");
+        assert_eq!(source_key(&HeaderMap::new()), "unknown");
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.10"));
+        headers.remove("x-forwarded-for");
+        assert_eq!(source_key(&headers), "203.0.113.10");
     }
 
     #[test]
