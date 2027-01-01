@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { backend, errorText } from "../api";
 import type {
   OutlineNode,
   OutlinePruneReport,
+  OutlineMutationOutcome,
   OutlineStatus,
   OutlineTree,
   OutlineTreeNode,
@@ -11,7 +12,7 @@ import { OutlineTimeline } from "./OutlineTimeline";
 import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
-import { confirmDialog } from "./PromptDialog";
+import { confirmDialog, isPromptDialogOpen } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
 import { resolveSharedLink } from "../lib/outlineLinks";
 import { outlineEditBottomPadding, outlineEditScrollDelta, type OutlineEditGeometry } from "../lib/outlineEditScroll";
@@ -23,6 +24,14 @@ import {
   type DropTreeIndex,
 } from "../lib/outlineDrop";
 import { changedDotRows, TITLE_DOT } from "../lib/outlineItemDots";
+import {
+  isTypingTarget,
+  isUndoShortcut,
+  planUndoMove,
+  spotOf,
+  type OutlineMoveRecord,
+  type OutlineSpot,
+} from "../lib/outlineUndo";
 
 interface Props {
   vaultId?: string;
@@ -34,7 +43,7 @@ interface Props {
   onOutlineChanged?: () => void;
   onRootTitleChange?: (title: string) => void;
   onOpenArchivedPage?: (pageId: string, vaultId?: string) => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: ReactNode) => void;
   /** Called after this outline was deleted, so the tab can be closed. */
   onOutlineDeleted?: () => void;
   /** Open a wiki page or outline that an item links to. */
@@ -56,6 +65,11 @@ export type LinkedTarget =
 
 /** Node to highlight after opening another outline from a node link. */
 let pendingNodeHighlight: string | null = null;
+
+/** How many recent outline moves can be undone. */
+const MOVE_UNDO_LIMIT = 20;
+
+const IS_MAC_LIKE = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
 const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
 
@@ -320,6 +334,24 @@ export function OutlineView(p: Props) {
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropHint, setDropHint] = useState<DropHint | null>(null);
+  /** Recent saved moves, newest last, so an accidental move can be put back. */
+  const moveUndoRef = useRef<OutlineMoveRecord[]>([]);
+  /** Undo a move (the newest when none is given); replaced every render so it sees the current tree. */
+  const undoMoveRef = useRef<(rec?: OutlineMoveRecord) => Promise<void>>(async () => {});
+
+  // Cmd+Z (Mac) / Ctrl+Z undoes the last outline move, but only outside text
+  // fields: while typing, the keys stay the normal text undo.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.repeat || !isUndoShortcut(e, IS_MAC_LIKE)) return;
+      if (isPromptDialogOpen() || isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+      if (moveUndoRef.current.length === 0) return;
+      e.preventDefault();
+      void undoMoveRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const dragRef = useRef<{
     id: string;
     pointerId: number;
@@ -849,13 +881,83 @@ export function OutlineView(p: Props) {
     }
   };
 
+  // ---------------------------------------------------------------- move undo
+
+  /** Remember a saved move and offer Undo in a toast (the only way on a phone). */
+  const noteMove = (node: OutlineNode, from: OutlineSpot | null, out: OutlineMutationOutcome) => {
+    if (!from || out.outcome !== "saved" || !out.node.parent_id) return;
+    const rec: OutlineMoveRecord = {
+      nodeId: node.id,
+      from,
+      movedParentId: out.node.parent_id,
+      movedOrderKey: out.node.order_key,
+    };
+    moveUndoRef.current = [...moveUndoRef.current, rec].slice(-MOVE_UNDO_LIMIT);
+    const text = node.text.trim();
+    const label = text.length > 40 ? text.slice(0, 40) + "…" : text || "item";
+    p.onToast?.(
+      <span>
+        Moved “{label}”.{" "}
+        <button
+          className="toast-undo"
+          title={p.phone ? "Put it back" : IS_MAC_LIKE ? "Put it back (⌘Z)" : "Put it back (Ctrl+Z)"}
+          onClick={() => void undoMoveRef.current(rec)}
+        >
+          Undo
+        </button>
+      </span>
+    );
+  };
+
+  undoMoveRef.current = async (wanted?: OutlineMoveRecord) => {
+    const stack = moveUndoRef.current;
+    const rec = wanted ?? stack[stack.length - 1];
+    if (!rec || !stack.includes(rec)) {
+      if (wanted) p.onToast?.("That move was already undone.");
+      return;
+    }
+    moveUndoRef.current = stack.filter((r) => r !== rec);
+    const cur = flat.byId.get(rec.nodeId)?.node;
+    const plan = planUndoMove(flat, rec, cur);
+    if (!plan.ok) {
+      p.onToast?.(plan.reason);
+      return;
+    }
+    try {
+      // A new move, checked against the item's current revision: a change made
+      // elsewhere in the meantime is kept, not overwritten.
+      const out = await backend.moveOutlineNode({
+        vaultId: p.vaultId,
+        id: rec.nodeId,
+        newParentId: plan.req.newParentId,
+        beforeId: plan.req.beforeId,
+        afterId: plan.req.afterId,
+        expectRev: cur?.head_rev,
+      });
+      if (out.outcome === "conflict") {
+        p.onToast?.("Could not undo the move: the item was changed elsewhere — see Timeline");
+      } else {
+        p.onToast?.("Move undone");
+        if (collapsed[plan.req.newParentId]) {
+          persistCollapsed({ ...collapsed, [plan.req.newParentId]: false });
+        }
+      }
+      await reloadKeepingPlace();
+      p.onOutlineChanged?.();
+      if (out.outcome !== "conflict") flashNode(rec.nodeId);
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+
   const handleIndent = async (node: OutlineNode) => {
     const sibs = flat.siblingsOf.get(node.id) ?? [];
     const idx = sibs.findIndex((s) => s.node.id === node.id);
     if (idx <= 0) return;
     const prevSibling = sibs[idx - 1].node;
+    const from = spotOf(flat, node.id);
     try {
-      await backend.moveOutlineNode({
+      const out = await backend.moveOutlineNode({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: prevSibling.id,
@@ -866,6 +968,7 @@ export function OutlineView(p: Props) {
       }
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
       setErr(errorText(e));
     }
@@ -875,8 +978,9 @@ export function OutlineView(p: Props) {
     const idx = dropIndex();
     const req = idx ? outdentMove(idx, node.id) : null;
     if (!req) return;
+    const from = spotOf(flat, node.id);
     try {
-      await backend.moveOutlineNode({
+      const out = await backend.moveOutlineNode({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: req.newParentId,
@@ -885,6 +989,7 @@ export function OutlineView(p: Props) {
       });
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
       setErr(errorText(e));
     }
@@ -899,8 +1004,9 @@ export function OutlineView(p: Props) {
     if (targetIdx < 0 || targetIdx >= sibs.length) return;
     const beforeId = dir === -1 ? sibs[targetIdx].node.id : null;
     const afterId = dir === 1 ? sibs[targetIdx].node.id : null;
+    const from = spotOf(flat, node.id);
     try {
-      await backend.moveOutlineNode({
+      const out = await backend.moveOutlineNode({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: parentId,
@@ -910,6 +1016,7 @@ export function OutlineView(p: Props) {
       });
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
       setErr(errorText(e));
     }
@@ -1217,6 +1324,7 @@ export function OutlineView(p: Props) {
   const applyMove = async (id: string, req: { newParentId: string; beforeId: string | null; afterId: string | null }) => {
     const node = flat.byId.get(id)?.node;
     if (!node) return;
+    const from = spotOf(flat, id);
     try {
       const out = await backend.moveOutlineNode({
         vaultId: p.vaultId,
@@ -1234,6 +1342,7 @@ export function OutlineView(p: Props) {
       }
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
+      noteMove(node, from, out);
     } catch (e) {
       setErr(errorText(e));
     }
