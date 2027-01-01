@@ -1797,19 +1797,19 @@ html.phone-layout .outline-row-main .outline-link-chip {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 16px;
-  width: 16px;
-  min-width: 16px;
+  flex: 0 0 24px;
+  width: 24px;
+  min-width: 24px;
   margin: 0;
   padding: 0;
   border: 0;
 }
 html.phone-layout .outline-row > .outline-caret {
-  flex: 0 0 28px;
-  width: 28px;
-  min-width: 28px;
+  flex: 0 0 32px;
+  width: 32px;
+  min-width: 32px;
   height: 32px;
-  min-height: 28px;
+  min-height: 32px;
 }
 .outline-row > .status-mark {
   flex: 0 0 20px;
@@ -1849,4 +1849,96 @@ html.phone-layout .outline-row > .status-mark {
 }
 .outline-row > .outline-row-actions {
   right: 22px;
+}
+
+/* Status chooser and key reuse the existing dropdown menu. */
+.outline-status-popup {
+  box-sizing: border-box;
+  min-width: 180px;
+  max-width: min(360px, calc(100vw - 12px));
+}
+html.phone-layout .outline-status-popup {
+  max-width: calc(100% - var(--safe-area-left) - var(--safe-area-right) - 12px);
+}
+.ctx-menu .outline-status-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  font-size: 14px;
+}
+.ctx-menu .outline-status-entry .status-mark {
+  cursor: inherit;
+  pointer-events: none;
+}
+.ctx-item.outline-status-entry:focus-visible,
+.ctx-item.outline-status-entry:hover:not(:disabled) {
+  background: var(--accent);
+  color: #fff;
+  outline: none;
+}
+.ctx-item.outline-status-entry:focus-visible .status-mark,
+.ctx-item.outline-status-entry:hover:not(:disabled) .status-mark {
+  color: #fff;
+}
+.outline-status-current {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 11px;
+}
+html.phone-layout .ctx-menu button.outline-status-entry {
+  min-height: 40px;
+  font-size: 16px;
+}
+.outline-status-key-btn { font-size: 13px; }
+html.phone-layout .outline-status-key-btn { font-size: 17px; }
+.outline-status-key-title {
+  padding: 3px 8px 5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.outline-status-key-list {
+  display: grid;
+  grid-template-columns: 20px auto 1fr;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 0 8px 4px;
+  font-size: 13px;
+  color: var(--text);
+}
+html.phone-layout .outline-status-key-list { grid-template-columns: 28px auto 1fr; }
+.ctx-menu .outline-status-key-list .outline-status-entry { display: contents; }
+.outline-status-key-list dt { font-weight: 600; }
+.outline-status-key-list dd { margin: 0; }
+.outline-status-key-list dd:last-child { color: var(--muted); }
+
+/* Larger visible arrows, with a taller hit area that does not change row height. */
+.outline-row > .outline-caret {
+  font-size: 20px;
+  line-height: 1;
+}
+.outline-row > .outline-caret:not(.leaf) {
+  opacity: 1;
+  touch-action: manipulation;
+}
+.outline-row > .outline-caret:not(.leaf)::after {
+  content: "";
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  left: -2px;
+  right: -2px;
+}
+html.phone-layout .outline-row > .outline-caret { font-size: 24px; }
+html.phone-layout .outline-row > .outline-caret:not(.leaf)::after {
+  top: -6px;
+  bottom: -6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .outline-status-key-title,
+  .outline-status-key-list { color: #eceff4; }
+  .outline-status-key-list dd:last-child { color: #b0b8c5; }
 }

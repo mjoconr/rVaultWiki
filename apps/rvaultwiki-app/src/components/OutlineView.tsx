@@ -12,6 +12,7 @@ import { OutlineTimeline } from "./OutlineTimeline";
 import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { OutlineStatusPopup, STATUS_MARKS } from "./OutlineStatusPopup";
 import { confirmDialog, isPromptDialogOpen } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
 import { resolveSharedLink } from "../lib/outlineLinks";
@@ -72,15 +73,6 @@ const MOVE_UNDO_LIMIT = 20;
 const IS_MAC_LIKE = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
 
 const STATUSES: OutlineStatus[] = ["open", "decided", "done", "blocked", "info"];
-
-/** Small status symbols. Each status has its own shape, so colour is never the only cue. */
-const STATUS_MARKS: Record<OutlineStatus, string> = {
-  open: "○",
-  done: "✓",
-  blocked: "!",
-  decided: "◆",
-  info: "•",
-};
 
 const LONG_PRESS_MS = 500;
 /** Hold synced outline refreshes while an edit is focused and typing is recent. */
@@ -416,6 +408,11 @@ export function OutlineView(p: Props) {
   const [editText, setEditText] = useState("");
   const [itemMenu, setItemMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const [toolbarMenu, setToolbarMenu] = useState<{ x: number; y: number } | null>(null);
+  const [statusPopup, setStatusPopup] = useState<
+    | { kind: "menu"; node: OutlineNode; anchor: HTMLElement }
+    | { kind: "key"; anchor: HTMLElement }
+    | null
+  >(null);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const [filterText, setFilterText] = useState("");
   const [hideDone, setHideDone] = useState(false);
@@ -644,6 +641,7 @@ export function OutlineView(p: Props) {
     setEditingId(null);
     setItemMenu(null);
     setToolbarMenu(null);
+    setStatusPopup(null);
     setDetailsId(null);
     load();
   }, [load]);
@@ -1152,12 +1150,6 @@ export function OutlineView(p: Props) {
     }
   };
 
-  const cycleStatus = (node: OutlineNode) => {
-    const idx = STATUSES.indexOf(node.status);
-    const next = STATUSES[(idx + 1) % STATUSES.length];
-    handleStatus(node, next);
-  };
-
   const handleDelete = async (node: OutlineNode) => {
     setItemMenu(null);
     try {
@@ -1306,6 +1298,7 @@ export function OutlineView(p: Props) {
   };
 
   const openItemMenu = (id: string, x: number, y: number) => {
+    setStatusPopup(null);
     setToolbarMenu(null);
     setItemMenu({ id, x, y });
   };
@@ -1698,9 +1691,24 @@ export function OutlineView(p: Props) {
             <button
               type="button"
               className={`status-mark status-${node.status}`}
-              onClick={() => cycleStatus(node)}
-              title={`Status: ${node.status}. Click to change.`}
+              onClick={(e) => {
+                const anchor = e.currentTarget;
+                setItemMenu(null);
+                setToolbarMenu(null);
+                setStatusPopup(statusPopup?.kind === "menu" && statusPopup.anchor === anchor
+                  ? null
+                  : { kind: "menu", node, anchor });
+              }}
+              onPointerDown={(e) => {
+                if (e.pointerType === "touch" || e.pointerType === "pen") {
+                  e.stopPropagation();
+                  cancelLongPress();
+                }
+              }}
+              title={`Status: ${node.status}. Choose to change.`}
               aria-label={`Status: ${node.status}`}
+              aria-haspopup="menu"
+              aria-expanded={statusPopup?.kind === "menu" && statusPopup.node.id === node.id}
             >
               <span aria-hidden="true">{STATUS_MARKS[node.status]}</span>
             </button>
@@ -2012,6 +2020,22 @@ export function OutlineView(p: Props) {
             </button>
             <button
               type="button"
+              className={`outline-icon-btn outline-status-key-btn ${statusPopup?.kind === "key" ? "active" : ""}`}
+              aria-label="Status key"
+              aria-haspopup="dialog"
+              aria-expanded={statusPopup?.kind === "key"}
+              title="What the status icons mean"
+              onClick={(e) => {
+                const anchor = e.currentTarget;
+                setItemMenu(null);
+                setToolbarMenu(null);
+                setStatusPopup(statusPopup?.kind === "key" ? null : { kind: "key", anchor });
+              }}
+            >
+              <span aria-hidden="true">{p.phone ? "?" : "Key"}</span>
+            </button>
+            <button
+              type="button"
               className={`outline-icon-btn outline-overflow-btn ${toolbarMenu || drawer?.kind === "timeline" || hideDone || filterText ? "active" : ""}`}
               aria-label="More outline actions"
               aria-haspopup="menu"
@@ -2022,6 +2046,7 @@ export function OutlineView(p: Props) {
                   return;
                 }
                 setItemMenu(null);
+                setStatusPopup(null);
                 const r = e.currentTarget.getBoundingClientRect();
                 setToolbarMenu({ x: r.right, y: r.bottom });
               }}
@@ -2085,6 +2110,19 @@ export function OutlineView(p: Props) {
           </form>
         )}
       </div>
+
+      {statusPopup && statusPopup.anchor.isConnected &&
+        (statusPopup.kind === "key" || flat.byId.has(statusPopup.node.id)) && (
+        <OutlineStatusPopup
+          key={statusPopup.kind === "menu" ? statusPopup.node.id : "key"}
+          anchor={statusPopup.anchor}
+          phone={p.phone}
+          kind={statusPopup.kind}
+          current={statusPopup.kind === "menu" ? statusPopup.node.status : undefined}
+          onSelect={statusPopup.kind === "menu" ? (status) => void handleStatus(statusPopup.node, status) : undefined}
+          onClose={() => setStatusPopup(null)}
+        />
+      )}
 
       {itemMenu && menuNode && (
         <ContextMenu
