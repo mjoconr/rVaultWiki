@@ -53,6 +53,7 @@ import { logDumpSnippet, relabelSecretRefs, tableSnippet } from "./lib/markdown"
 import { resolveOutlineLinks, resolveSharedLink } from "./lib/outlineLinks";
 import { markOutlineSeen, outlineChangedSinceSeen, readOutlineSeen, seenPointFor } from "./lib/outlineSeen";
 import { syncIncompleteText, unreadableText } from "./lib/syncText";
+import { mountsWithoutPage, performDeletePage, withoutDeletedPageTab, type DeleteTarget } from "./lib/deletePage";
 
 interface Draft {
   id: string;
@@ -254,6 +255,7 @@ export default function App() {
   const [restoreCheck, setRestoreCheck] = useState(0);
   const restoreReadyRef = useRef(false);
   const loadPageRef = useRef<((id: string, vaultId?: string) => Promise<void>) | null>(null);
+  const openMountedPageRef = useRef<((id: string, vaultId: string) => Promise<void>) | null>(null);
   const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
   const [recent, setRecent] = useState<PageRef[]>([]);
@@ -370,6 +372,8 @@ export default function App() {
   const draftRef = useRef<Draft | null>(null);
   draftRef.current = draft;
   const saving = useRef<Promise<boolean> | null>(null);
+  const deletingPage = useRef<DeleteTarget | null>(null);
+  const deletedPages = useRef<Set<string>>(new Set());
   const syncing = useRef(false);
   const quietWrites = useRef(false);
   const syncDebounce = useRef<number>(0);
@@ -476,7 +480,11 @@ export default function App() {
   // ---------------------------------------------------------------- data loading
 
   const refreshPages = useCallback(async () => {
-    const [p, r] = await Promise.all([backend.listPages(), backend.recentPages(20)]);
+    const [loadedPages, loadedRecent] = await Promise.all([backend.listPages(), backend.recentPages(20)]);
+    // Ignore a list requested before a completed delete and returned after it.
+    const alive = (x: PageRef) => !deletedPages.current.has(`primary:${x.id}`);
+    const p = loadedPages.filter(alive);
+    const r = loadedRecent.filter(alive);
     setPages(p);
     setRecent(r);
     p.forEach((x) => (titleCache.current[x.id] = x.display_name));
@@ -495,11 +503,17 @@ export default function App() {
   const refreshMountsAndOutlines = useCallback(async () => {
     const generation = outlineGeneration.current;
     try {
-      const [mounts, outs] = await Promise.all([
+      const [loadedMounts, outs] = await Promise.all([
         backend.listMountedVaults(),
         backend.listOutlines(),
       ]);
       if (generation !== outlineGeneration.current) return;
+      let mounts = loadedMounts;
+      for (const key of deletedPages.current) {
+        const split = key.lastIndexOf(":");
+        const vid = key.slice(0, split);
+        if (vid !== "primary") mounts = mountsWithoutPage(mounts, { id: key.slice(split + 1), vaultId: vid });
+      }
       outlineStateRef.current = { primary: outs, mounts };
       setMountedVaults(mounts);
       setPrimaryOutlines(outs);
@@ -555,6 +569,11 @@ export default function App() {
   const flush = useCallback(async (): Promise<boolean> => {
     while (saving.current) await saving.current;
     const d = draftRef.current;
+    const deleting = deletingPage.current;
+    if (d && deleting && d.id === deleting.id && (d.vaultId || undefined) === (deleting.vaultId || undefined)) {
+      // Deleting this page: don't save it at the same time. Keep the draft if it has changes.
+      return !isDirty(d);
+    }
     if (!d || !isDirty(d)) return true;
     const snapshot = { title: d.title, body: d.body, aliases: d.aliases, categories: d.categories };
     const job = (async (): Promise<boolean> => {
@@ -580,7 +599,16 @@ export default function App() {
         draftRef.current = next(draftRef.current);
         setDraft(next);
         setBundle((cur) => (cur && cur.page.id === b.page.id ? b : cur));
-        if (snapshot.title !== d.saved.title || snapshot.aliases !== d.saved.aliases) void refreshPages();
+        if (d.vaultId && snapshot.title !== d.saved.title) {
+          const newTitle = b.page.display_name;
+          setExtraTabs((prev) =>
+            prev.map((t) => (t.kind === "page" && t.vaultId === d.vaultId && t.id === d.id ? { ...t, title: newTitle } : t)),
+          );
+        }
+        if (snapshot.title !== d.saved.title || snapshot.aliases !== d.saved.aliases) {
+          void refreshPages();
+          if (d.vaultId) void refreshMountsAndOutlines();
+        }
         titleCache.current[d.id] = b.page.display_name;
         return true;
       } catch (e) {
@@ -596,7 +624,7 @@ export default function App() {
       saving.current = null;
     }
     // `keepConflictCopy` (below) only uses refs, state setters and stable callbacks.
-  }, [refreshPages, toast]);
+  }, [refreshPages, refreshMountsAndOutlines, toast]);
 
   /**
    * The page changed elsewhere (sync / live sync) or was deleted while the
@@ -621,19 +649,27 @@ export default function App() {
           aliases: splitList(cur.aliases),
           categories: splitList(cur.categories),
           expected_rev: copy.rev,
-        });
+        }, d.vaultId);
       } catch (e) {
         toast(`Couldn't save your latest typing into “${copy.display_name}”: ${errorText(e)}`);
       }
     }
     const originalGone = b.page.id !== d.id;
     if (draftRef.current?.id === d.id) {
-      draftRef.current = draftFrom(b);
+      draftRef.current = draftFrom(b, d.vaultId);
       setBundle(b);
-      setDraft(draftFrom(b));
+      setDraft(draftFrom(b, d.vaultId));
       setScan(scanFrom(b));
       titleCache.current[b.page.id] = b.page.display_name;
-      if (originalGone) {
+      if (originalGone && d.vaultId) {
+        const vid = d.vaultId;
+        const oldKey = `page:${vid}:${d.id}`;
+        const newKey = `page:${vid}:${b.page.id}`;
+        setExtraTabs((prev) =>
+          prev.map((t) => (t.key === oldKey ? { ...t, key: newKey, id: b.page.id, title: b.page.display_name } : t)),
+        );
+        setActiveExtraKey((key) => (key === oldKey ? newKey : key));
+      } else if (originalGone) {
         setUi((u) => {
           const tabs = u.open_tab_page_ids.map((t) => (t === d.id ? b.page.id : t));
           return { ...u, open_tab_page_ids: tabs.filter((t, i) => tabs.indexOf(t) === i), active_tab_page_id: b.page.id };
@@ -641,6 +677,7 @@ export default function App() {
       }
     }
     void refreshPages();
+    if (d.vaultId) void refreshMountsAndOutlines();
     if (originalGone) {
       toast(`This page was deleted on another device while you were editing it. Your text was kept as “${copy.display_name}”.`);
     } else {
@@ -652,7 +689,8 @@ export default function App() {
             onClick={(e) => {
               e.stopPropagation();
               setToastMsg(null);
-              void openPageRef.current(copy.id, { newTab: true });
+              if (d.vaultId) void openMountedPageRef.current?.(copy.id, d.vaultId);
+              else void openPageRef.current(copy.id, { newTab: true });
             }}
           >
             Open your version
@@ -739,6 +777,7 @@ export default function App() {
     },
     [flush, loadPage, mountedVaults, toast],
   );
+  openMountedPageRef.current = openMountedPage;
 
   const createNewOutline = useCallback(
     async (vaultId?: string) => {
@@ -938,6 +977,7 @@ export default function App() {
   /** Forget everything of the open vault (pages, tabs, drafts, sync status) without showing the lock screen. */
   const resetVaultState = useCallback(() => {
     outlineGeneration.current++;
+    deletedPages.current.clear();
     outlineStateRef.current = { primary: [], mounts: [] };
     setBundle(null);
     setDraft(null);
@@ -991,7 +1031,7 @@ export default function App() {
         aliases: splitList(d.aliases),
         categories: splitList(d.categories),
         expected_rev: d.rev,
-      });
+      }, d.vaultId);
       return true;
     } catch {
       return false;
@@ -1450,7 +1490,7 @@ export default function App() {
           void refreshMountsAndOutlines();
           await refreshPages();
           const d = draftRef.current;
-          if (d && !isDirty(d)) await loadPage(d.id);
+          if (d && !isDirty(d)) await loadPage(d.id, d.vaultId);
           setSyncTitle(`Updated live ${new Date().toLocaleTimeString()}`);
         } catch {
           toast("This page was changed on another device.");
@@ -1630,47 +1670,164 @@ export default function App() {
   const setHome = useCallback(async () => {
     if (!draft) return;
     try {
-      setVault(await backend.setDefaultPage(draft.id));
-      toast(`“${draft.title}” is now the Home page.`);
+      if (draft.vaultId) {
+        const v = await backend.setDefaultPage(draft.id, draft.vaultId);
+        const mountedId = draft.vaultId;
+        const update = (mounts: MountedVaultView[]) =>
+          mounts.map((m) => (m.shared_vault_id === mountedId ? { ...m, default_page_id: v.default_page_id } : m));
+        outlineStateRef.current = { ...outlineStateRef.current, mounts: update(outlineStateRef.current.mounts) };
+        setMountedVaults(update);
+        await refreshMountsAndOutlines();
+        const name = mountedVaults.find((m) => m.shared_vault_id === mountedId)?.display_name;
+        toast(name ? `“${draft.title}” is now the Home page of “${name}”.` : `“${draft.title}” is now the Home page of this shared vault.`);
+      } else {
+        setVault(await backend.setDefaultPage(draft.id));
+        toast(`“${draft.title}” is now the Home page.`);
+      }
     } catch (e) {
       toast(errorText(e));
     }
-  }, [draft, toast]);
+  }, [draft, mountedVaults, refreshMountsAndOutlines, toast]);
 
   const deletePage = useCallback(async () => {
-    if (!draft) return;
+    if (!draft || deletingPage.current) return;
     if (!(await confirmDialog({
       title: "Delete page",
       message: `Delete the page “${draft.title}” with its secrets and attachments? This syncs to your other computers.`,
       okLabel: "Delete",
       destructive: true,
     }))) return;
+    if (deletingPage.current) return;
+    const target = { id: draft.id, vaultId: draft.vaultId, title: draft.title };
+    const id = target.id;
+    const mountedId = target.vaultId;
+    const generation = outlineGeneration.current;
+    deletingPage.current = target;
     try {
-      const id = draft.id;
-      setDraft(null);
-      const v = await backend.deletePage(id);
-      setVault(v);
-      await refreshPages();
-      const rest = ui.open_tab_page_ids.filter((t) => t !== id);
-      const next = rest[0] ?? v.default_page_id;
-      setHistory((h) => ({ back: h.back.filter((x) => x !== id), fwd: h.fwd.filter((x) => x !== id) }));
-      if (next) {
-        await loadPage(next);
-        setUi((u) => ({ ...u, open_tab_page_ids: rest.includes(next) ? rest : [...rest, next], active_tab_page_id: next }));
-      }
-    } catch (e) {
-      toast(errorText(e));
+      // Let a save already in progress finish before deleting the page.
+      while (saving.current) await saving.current;
+      await performDeletePage(target, {
+        deletePage: (pageId, vaultId) => backend.deletePage(pageId, vaultId),
+        removeLocally: (_target, v) => {
+          if (generation !== outlineGeneration.current) return;
+          setToastMsg(null);
+          deletedPages.current.add(`${mountedId ?? "primary"}:${id}`);
+          if (mountedId) {
+            outlineStateRef.current = {
+              ...outlineStateRef.current,
+              mounts: mountsWithoutPage(outlineStateRef.current.mounts, target),
+            };
+            setMountedVaults((prev) => mountsWithoutPage(prev, target));
+          } else {
+            setVault(v);
+            setPages((prev) => prev.filter((p) => p.id !== id));
+            setRecent((prev) => prev.filter((p) => p.id !== id));
+          }
+          setExtraTabs((prev) => withoutDeletedPageTab(prev, target));
+          const deletedKey = `page:${mountedId ?? "primary"}:${id}`;
+          if (pendingActiveExtraKeyRef.current === deletedKey) pendingActiveExtraKeyRef.current = null;
+          setActiveExtraKey((cur) => (cur === deletedKey ? null : cur));
+          setUi((u) => {
+            const primaryRest = mountedId ? u.open_tab_page_ids : u.open_tab_page_ids.filter((t) => t !== id);
+            return {
+              ...u,
+              open_tab_page_ids: primaryRest,
+              active_tab_page_id:
+                !mountedId && u.active_tab_page_id === id
+                  ? (primaryRest[0] ?? v.default_page_id ?? null)
+                  : u.active_tab_page_id,
+              ...(u.open_extra_tabs
+                ? {
+                    open_extra_tabs: u.open_extra_tabs.filter(
+                      (t) => !(t.kind === "page" && t.id === id && (t.vault_id || undefined) === (mountedId || undefined)),
+                    ),
+                  }
+                : {}),
+              active_extra_tab_key: u.active_extra_tab_key === deletedKey ? null : u.active_extra_tab_key,
+            };
+          });
+          if (!mountedId) {
+            setHistory((h) => ({ back: h.back.filter((x) => x !== id), fwd: h.fwd.filter((x) => x !== id) }));
+          }
+          const cur = draftRef.current;
+          if (!cur || (cur.id === id && (cur.vaultId || undefined) === (mountedId || undefined))) {
+            draftRef.current = null;
+            setDraft(null);
+            setBundle(null);
+            setScan(null);
+            setDrawer(false);
+          }
+        },
+        refresh: async () => {
+          if (generation !== outlineGeneration.current) return;
+          const results = await Promise.allSettled([refreshPages(), refreshMountsAndOutlines()]);
+          if (results.some((r) => r.status === "rejected")) throw new Error("refresh failed");
+        },
+        openNext: async (_target, v) => {
+          if (generation !== outlineGeneration.current || draftRef.current) return;
+          const primaryTabs = mountedId ? ui.open_tab_page_ids : ui.open_tab_page_ids.filter((t) => t !== id);
+          const isGone = (pageId: string) => deletedPages.current.has(`primary:${pageId}`);
+          const clear = () => {
+            draftRef.current = null;
+            setDraft(null);
+            setBundle(null);
+            setScan(null);
+          };
+          try {
+            if (mountedId) {
+              const sharedTabs = withoutDeletedPageTab(extraTabs, target).filter(
+                (t) =>
+                  t.kind === "page" &&
+                  t.vaultId &&
+                  !deletedPages.current.has(`${t.vaultId}:${t.id}`) &&
+                  outlineStateRef.current.mounts.some(
+                    (m) => m.shared_vault_id === t.vaultId && m.open && m.pages.some((p) => p.id === t.id),
+                  ),
+              );
+              const shared = sharedTabs.find((t) => t.vaultId === mountedId) ?? sharedTabs[0];
+              if (shared?.vaultId) {
+                await loadPage(shared.id, shared.vaultId);
+                pendingActiveExtraKeyRef.current = null;
+                setActiveExtraKey(shared.key);
+                return;
+              }
+            }
+            const candidates = mountedId
+              ? [ui.active_tab_page_id, ...primaryTabs, vault?.default_page_id]
+              : [...primaryTabs, v.default_page_id];
+            const next = candidates.find((c): c is string => !!c && !isGone(c));
+            if (!next) {
+              clear();
+              if (!mountedId) setUi((u) => ({ ...u, open_tab_page_ids: [], active_tab_page_id: null }));
+              return;
+            }
+            await loadPage(next);
+            pendingActiveExtraKeyRef.current = null;
+            setActiveExtraKey(null);
+            setUi((u) => {
+              const rest = mountedId ? u.open_tab_page_ids : u.open_tab_page_ids.filter((t) => t !== id);
+              return { ...u, open_tab_page_ids: rest.includes(next) ? rest : [...rest, next], active_tab_page_id: next };
+            });
+          } catch (e) {
+            clear();
+            throw e;
+          }
+        },
+        error: toast,
+      });
+    } finally {
+      deletingPage.current = null;
     }
-  }, [draft, ui, refreshPages, loadPage, toast]);
+  }, [draft, ui, vault, extraTabs, refreshPages, refreshMountsAndOutlines, loadPage, toast]);
 
   const extractAll = useCallback(async () => {
     if (!draft) return;
     setBusy(true);
     try {
       if (!(await flush())) return;
-      const b = await backend.extractAllSecrets(draft.id);
+      const b = await backend.extractAllSecrets(draft.id, draft.vaultId);
       setBundle(b);
-      setDraft(draftFrom(b));
+      setDraft(draftFrom(b, draft.vaultId));
       setScan(scanFrom(b));
       toast(`Moved to Secrets. The page now shows placeholders instead of the values.`);
       void refreshPages();
@@ -1688,14 +1845,14 @@ export default function App() {
       setBusy(true);
       try {
         if (!(await flush())) throw new Error("Save the page first — it couldn't be saved.");
-        const fresh = await backend.getPage(draft.id);
+        const fresh = await backend.getPage(draft.id, draft.vaultId);
         const match =
           fresh.candidates.find((x) => x.fingerprint === c.fingerprint && x.start_utf16 === c.start_utf16) ??
           fresh.candidates.find((x) => x.fingerprint === c.fingerprint);
         if (!match) throw new Error("That secret is no longer in the page.");
-        const b = await backend.extractSecret(draft.id, match, meta?.label, meta);
+        const b = await backend.extractSecret(draft.id, match, meta?.label, meta, draft.vaultId);
         setBundle(b);
-        setDraft(draftFrom(b));
+        setDraft(draftFrom(b, draft.vaultId));
         setScan(scanFrom(b));
         void refreshPages();
       } catch (e) {
@@ -1951,13 +2108,16 @@ export default function App() {
     if (!draft) return;
     await flush();
     try {
-      const b = await backend.getPage(draft.id);
+      const b = await backend.getPage(draft.id, draft.vaultId);
+      const current = draftRef.current;
+      if (!current || current.id !== draft.id || current.vaultId !== draft.vaultId) return;
       setBundle(b);
       void refreshPages();
+      if (draft.vaultId) void refreshMountsAndOutlines();
     } catch (e) {
       toast(errorText(e));
     }
-  }, [draft, flush, refreshPages, toast]);
+  }, [draft, flush, refreshPages, refreshMountsAndOutlines, toast]);
 
   const insert = useCallback(
     (text: string) => {
@@ -2026,7 +2186,7 @@ export default function App() {
     }
     if (!label) label = headingAbove(body, start) ?? d.title.trim();
     if (!username) username = userBefore(body, start);
-    setQuickSecret({ pageId: d.id, start, end, expected: body.slice(start, end), value, label: label || "Secret", username, source });
+    setQuickSecret({ pageId: d.id, vaultId: d.vaultId, start, end, expected: body.slice(start, end), value, label: label || "Secret", username, source });
   }, [toast]);
 
   const quickSecretSaved = useCallback(
@@ -2098,7 +2258,7 @@ export default function App() {
             data = pic.blob;
             if (pic.shrunk) notes.push("Shrunk “" + name + "” from " + formatSize(pic.originalSize) + " to " + formatSize(data.size) + ".");
           }
-          const a = await backend.addAttachmentBytes(page.id, filename, await fileToBase64(data));
+          const a = await backend.addAttachmentBytes(page.id, filename, await fileToBase64(data), page.vaultId);
           insert(a.mime_type.startsWith("image/") ? "![" + a.filename + "](attachment:" + a.id + ")" : "[" + a.filename + "](attachment:" + a.id + ")");
         } catch (e) {
           toast(errorText(e));
@@ -3003,7 +3163,7 @@ export default function App() {
                     )}
                   </div>
                   <div className="row">
-                    {draft.id === vault.default_page_id ? (
+                    {draft.id === (draft.vaultId ? mountedVaults.find((m) => m.shared_vault_id === draft.vaultId)?.default_page_id : vault.default_page_id) ? (
                       <button disabled title="This is the Home page">
                         Home Page
                       </button>
@@ -3015,8 +3175,8 @@ export default function App() {
                     <button
                       className="danger"
                       onClick={() => void deletePage()}
-                      disabled={pages.length <= 1}
-                      title={pages.length <= 1 ? "A vault needs at least one page" : "Delete this page"}
+                      disabled={(draft.vaultId ? (mountedVaults.find((m) => m.shared_vault_id === draft!.vaultId)?.pages.length ?? 0) : pages.length) <= 1}
+                      title={(draft.vaultId ? (mountedVaults.find((m) => m.shared_vault_id === draft!.vaultId)?.pages.length ?? 0) : pages.length) <= 1 ? "A vault needs at least one page" : "Delete this page"}
                     >
                       Delete Page
                     </button>
@@ -3110,6 +3270,7 @@ export default function App() {
         {draft && bundle && (
           <SecretsDrawer
             pageId={draft.id}
+            vaultId={draft.vaultId}
             open={drawer}
             newDraft={secretDrafts[draft.id]}
             onNewDraftChange={(d) =>
@@ -3163,6 +3324,9 @@ export default function App() {
           vault={vault}
           ui={ui}
           activePageId={draft?.id ?? null}
+          activeMountedVaultId={draft?.vaultId}
+          activeMountedHome={!!draft?.vaultId && mountedVaults.find((m) => m.shared_vault_id === draft.vaultId)?.default_page_id === draft.id}
+          onMountedVaultsChanged={() => void refreshMountsAndOutlines()}
           lastSync={lastSync}
           onUi={updateUi}
           onVault={(v) => {
