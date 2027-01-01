@@ -49,6 +49,17 @@ interface EditSession {
 
 class MoveStopped extends Error {}
 
+/** Alt+Shift+Up / Alt+Shift+Down moves the item being edited. */
+function isMoveShortcut(e: {
+  key: string;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+}): boolean {
+  return (e.key === "ArrowUp" || e.key === "ArrowDown") && !!e.altKey && !!e.shiftKey && !e.metaKey && !e.ctrlKey;
+}
+
 interface Props {
   vaultId?: string;
   outlineId: string;
@@ -679,7 +690,11 @@ export function OutlineView(p: Props) {
     await load();
   };
 
+  const latestLoad = useRef<{ done: Promise<void> } | null>(null);
   const load = useCallback(async () => {
+    let finish!: () => void;
+    const request = { done: new Promise<void>((resolve) => { finish = resolve; }) };
+    latestLoad.current = request;
     setErr(null);
     try {
       const [t, secrets, withDeleted] = await Promise.all([
@@ -687,13 +702,23 @@ export function OutlineView(p: Props) {
         backend.listSealedSecrets(p.vaultId),
         backend.getOutlineTree(p.outlineId, p.vaultId, true).catch(() => null),
       ]);
-      setTree(t);
-      setFullTree(withDeleted);
-      setPendingSecretsCount(secrets.filter((s) => s.outline_id === p.outlineId).length);
+      // An older response must not replace a newer outline, for example by
+      // removing an item that was just added and taking focus from its editor.
+      if (latestLoad.current === request) {
+        setTree(t);
+        setFullTree(withDeleted);
+        setPendingSecretsCount(secrets.filter((s) => s.outline_id === p.outlineId).length);
+      }
     } catch (e) {
-      setErr(errorText(e));
+      if (latestLoad.current === request) setErr(errorText(e));
     } finally {
-      setLoading(false);
+      if (latestLoad.current === request) setLoading(false);
+      finish();
+    }
+    while (latestLoad.current && latestLoad.current !== request) {
+      const newer: { done: Promise<void> } = latestLoad.current;
+      await newer.done;
+      if (latestLoad.current === newer) break;
     }
   }, [p.outlineId, p.vaultId]);
 
@@ -2002,8 +2027,42 @@ export function OutlineView(p: Props) {
     };
   });
 
+  // If a redraw leaves the open editor without focus, Enter and Escape should
+  // still finish that edit. Keys aimed at another control keep their own meaning.
+  const unfocusedEditKey = useRef<(e: KeyboardEvent) => void>(() => {});
+  unfocusedEditKey.current = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || e.repeat || e.isComposing) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key !== "Enter" && e.key !== "Escape") return;
+    const session = editSession.current;
+    if (!session) return;
+    const t = e.target;
+    const unfocused = !t || t === document.body || t === document.documentElement;
+    if (!unfocused) return;
+    if (itemMenu || toolbarMenu || statusPopup || drawer || pruneModal || isPromptDialogOpen()) return;
+    if (document.querySelector?.('[aria-modal="true"]')) return;
+    const node = flat.byId.get(session.id)?.node;
+    if (!node) return;
+    e.preventDefault();
+    if (e.key === "Enter") {
+      void commitEdit(node, !e.shiftKey);
+    } else {
+      editSession.current = null;
+      setEditingId(null);
+      if (draftNewIds.current.has(node.id) && !session.text.trim()) {
+        void discardDraft(node.id);
+      }
+    }
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => unfocusedEditKey.current(e);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const beginPointer = (e: React.PointerEvent, id: string) => {
-    if (editingId) return;
+    // The item being edited can be dragged straight away; its text is saved before the move.
+    if (editingId && editingId !== id) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest("input, textarea, .sealed-chip, .outline-inline-link, .outline-link-chip, .outline-caret, .status-mark, .outline-row-actions")) return;
@@ -2117,8 +2176,12 @@ export function OutlineView(p: Props) {
             title="Drag to move"
             aria-label="Drag to move"
             tabIndex={-1}
+            onMouseDown={(e) => {
+              if (editingId === node.id) e.preventDefault();
+            }}
             onPointerDown={(e) => {
               e.stopPropagation();
+              if (editingId === node.id && e.pointerType === "mouse") e.preventDefault();
               beginPointer(e, node.id);
               const d = dragRef.current;
               if (d && d.id === node.id) d.armed = true;
@@ -2195,6 +2258,29 @@ export function OutlineView(p: Props) {
                       if (draftNewIds.current.has(node.id) && !editText.trim()) {
                         void discardDraft(node.id);
                       }
+                    } else if (isMoveShortcut(e)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const ta = e.currentTarget;
+                      const session = editSession.current;
+                      const start = ta.selectionStart;
+                      const end = ta.selectionEnd;
+                      void handleMoveVertical(node, e.key === "ArrowUp" ? -1 : 1).then(() => {
+                        window.setTimeout(() => {
+                          const current = editInputRef.current;
+                          if (!current || !session || editSession.current !== session) return;
+                          if (document.activeElement === current || document.activeElement === document.body || !document.activeElement) {
+                            current.focus({ preventScroll: true });
+                            if (current.value === ta.value) {
+                              try {
+                                current.setSelectionRange(start, end);
+                              } catch {
+                                // ignore
+                              }
+                            }
+                          }
+                        }, 0);
+                      });
                     } else if (e.key === "Tab") {
                       e.preventDefault();
                       e.stopPropagation();
@@ -2353,8 +2439,8 @@ export function OutlineView(p: Props) {
         { label: "Add sibling", onClick: () => handleAddSibling(menuNode.node) },
         { label: "Indent", onClick: () => handleIndent(menuNode.node), separator: true },
         { label: "Outdent", onClick: () => handleOutdent(menuNode.node) },
-        { label: "Move up", onClick: () => handleMoveVertical(menuNode.node, -1) },
-        { label: "Move down", onClick: () => handleMoveVertical(menuNode.node, 1) },
+        { label: "Move up", hint: IS_MAC_LIKE ? "⌥⇧↑" : "Alt+Shift+↑", onClick: () => handleMoveVertical(menuNode.node, -1) },
+        { label: "Move down", hint: IS_MAC_LIKE ? "⌥⇧↓" : "Alt+Shift+↓", onClick: () => handleMoveVertical(menuNode.node, 1) },
         {
           label: "Zoom in",
           separator: true,

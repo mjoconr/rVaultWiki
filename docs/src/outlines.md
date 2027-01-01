@@ -52,6 +52,7 @@ Your outline shows one line per item, with its status mark.
 
 - **Enter** saves the item and adds a new sibling below it.
 - **Tab** indents the item; **Shift+Tab** outdents it.
+- While editing, **Option+Shift+Up** and **Option+Shift+Down** (Mac), or **Alt+Shift+Up** and **Alt+Shift+Down**, move the item up or down. You can also drag the item you are editing by its drag handle.
 - **Escape** cancels the edit.
 - Hover over an item to use **↑**, **↓** and **＋** (add child).
 - The item **⋯** menu also has **Edit**, **Details**, **Add child**, **Add sibling**, **Indent**, **Outdent**, **Move up**, **Move down**, **Zoom in**, **History**, **Archive branch** and **Delete**.

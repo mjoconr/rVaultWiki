@@ -456,6 +456,19 @@ async function fixture(options: { collapsed?: Record<string, boolean> } = {}) {
       dirty = true;
       await flush();
     },
+    async refresh() {
+      props = { ...props, refreshTick: props.refreshTick + 1 };
+      dirty = true;
+      await flush();
+    },
+    async windowKey(key: string, extra: Any = {}) {
+      const e = {
+        key, target: document.activeElement ?? document.body, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...extra,
+      };
+      for (const fn of [...(listeners.get("keydown") ?? [])]) fn(e);
+      await flush();
+    },
     editor() { return all.find((el) => el.type === "textarea"); },
     error() { return all.find((el) => matches(el, ".error"))?.children.join(""); },
     close() {
