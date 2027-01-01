@@ -60,7 +60,8 @@ export function displayedDropToMove(
   const group = (items: OutlineTreeNode[]) => items.filter((c) => isBlocked(c) === isBlocked(moved));
   const next = group(displayed.slice(gap))[0];
   if (next) return { newParentId: req.newParentId, beforeId: next.node.id, afterId: null };
-  const previous = group(displayed.slice(0, gap)).at(-1);
+  const before = group(displayed.slice(0, gap));
+  const previous = before[before.length - 1];
   if (previous) return { newParentId: req.newParentId, beforeId: null, afterId: previous.node.id };
   return req;
 }
