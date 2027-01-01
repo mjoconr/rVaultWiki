@@ -223,6 +223,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use rmcp::handler::server::tool::Extension;
     use rmcp::handler::server::wrapper::Parameters;
     use rvaultwiki_core::crypto::KdfParams;
     use rvaultwiki_core::Vault;
@@ -232,6 +233,18 @@ mod tests {
     use crate::audit::AuditLog;
     use crate::config::Config;
     use crate::mcp::McpHandler;
+    use crate::oauth::McpClientIdentity;
+
+    fn client() -> Extension<axum::http::request::Parts> {
+        let (mut parts, _) = axum::http::Request::builder()
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+            .extensions
+            .insert(McpClientIdentity("test-client".to_string()));
+        Extension(parts)
+    }
 
     fn setup(dir: &Path) -> McpHandler {
         let vault_path = dir.join("test.vault");
@@ -344,7 +357,7 @@ mod tests {
         r.insert = Some(true);
         r.alt = Some("Box 1".to_string());
         r.expect_rev = Some(rev.clone());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], true, "{out}");
         let d = &out["data"];
         assert_eq!(d["shrunk"], true, "{d}");
@@ -372,7 +385,7 @@ mod tests {
         let mut r = req("Parts - Box 1");
         r.path = Some(photo.to_str().unwrap().to_string());
         r.insert = Some(true);
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], false, "{out}");
         assert_eq!(
             read_page(&handler, "Parts - Box 1").await["attachments"]
@@ -392,7 +405,7 @@ mod tests {
         let mut r = req("Parts - Box 1");
         r.data_base64 = Some(encoded);
         r.filename = Some("photo.bmp".to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], true, "{out}");
         let d = &out["data"];
         assert_eq!(d["shrunk"], true, "{d}");
@@ -418,7 +431,7 @@ mod tests {
         let mut r = req(&page_id);
         r.data_base64 = Some(base64::engine::general_purpose::STANDARD.encode(b"hello notes"));
         r.filename = Some("notes.txt".to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], true, "{out}");
         assert!(out["data"]["reference"]
             .as_str()
@@ -428,7 +441,7 @@ mod tests {
         // base64 without a filename is refused
         let mut r = req("Parts - Box 1");
         r.data_base64 = Some("aGVsbG8=".to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], false, "{out}");
     }
 
@@ -440,7 +453,7 @@ mod tests {
         std::fs::write(&video, vec![0u8; 20 * 1024 * 1024 + 1]).unwrap();
         let mut r = req("Parts - Box 1");
         r.path = Some(video.to_str().unwrap().to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], false, "{out}");
         let err = out["error"].as_str().unwrap();
         assert!(
@@ -452,7 +465,7 @@ mod tests {
         r.data_base64 =
             Some(base64::engine::general_purpose::STANDARD.encode(vec![7u8; 20 * 1024 * 1024 + 1]));
         r.filename = Some("big.pdf".to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], false, "{out}");
         assert!(out["error"].as_str().unwrap().contains("20 MB"), "{out}");
 
@@ -469,7 +482,7 @@ mod tests {
         let mut r = req("No Such Page");
         r.data_base64 = Some(base64::engine::general_purpose::STANDARD.encode(b"hello"));
         r.filename = Some("notes.txt".to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], false, "{out}");
         assert!(
             out["error"].as_str().unwrap().contains("page not found"),
@@ -479,7 +492,7 @@ mod tests {
         // the server's own key file can't be attached
         let mut r = req("Parts - Box 1");
         r.path = Some(dir.path().join("test.key").to_str().unwrap().to_string());
-        let out = parse(&handler.page_attach(Parameters(r)).await);
+        let out = parse(&handler.page_attach(client(), Parameters(r)).await);
         assert_eq!(out["ok"], false, "{out}");
         assert!(read_page(&handler, "Parts - Box 1").await["attachments"]
             .as_array()
