@@ -324,6 +324,19 @@ enum Command {
         no_sync: bool,
     },
 
+    /// List outlines that are being edited right now (active editing markers).
+    #[command(
+        after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key editing --json\n  rvaultwiki-cli --vault team.vault --key-file team.key editing --outline node_123 --no-sync --json"
+    )]
+    Editing {
+        /// Only markers for this root outline ID.
+        #[arg(long)]
+        outline: Option<String>,
+        /// Skip pulling from the sync server before reading the markers.
+        #[arg(long)]
+        no_sync: bool,
+    },
+
     /// Lazily load and filter outline revision history (newest first).
     #[command(
         after_help = "Examples:\n  rvaultwiki-cli --vault team.vault --key-file team.key timeline --limit 20\n  rvaultwiki-cli --vault team.vault --key-file team.key timeline --node node_123 --conflicts-only --json"
@@ -515,6 +528,36 @@ impl CliError {
             hint: Some(hint.into()),
             exit_code: 1,
             conflict_data: None,
+        }
+    }
+}
+
+/// JSON body of the `editing` command.
+#[derive(Serialize)]
+struct EditingList {
+    /// Time (Unix ms) the markers were checked against.
+    now: i64,
+    /// Active markers: not cleared and with `editing_until` after `now`.
+    editing: Vec<EditingEntry>,
+}
+
+#[derive(Serialize)]
+struct EditingEntry {
+    outline_id: String,
+    device_id: String,
+    author: String,
+    editing_until: i64,
+    updated_at: i64,
+}
+
+impl From<&rvaultwiki_core::OutlineEditingMarker> for EditingEntry {
+    fn from(m: &rvaultwiki_core::OutlineEditingMarker) -> Self {
+        Self {
+            outline_id: m.outline_id.clone(),
+            device_id: m.device_id.clone(),
+            author: m.author.clone(),
+            editing_until: m.editing_until,
+            updated_at: m.updated_at,
         }
     }
 }
@@ -1872,6 +1915,49 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let mut lines: Vec<String> = res.changes.iter().map(format_rev_line).collect();
             lines.push(format!("cursor: {}", res.cursor));
             emit_ok(json, &res, &[], &lines.join("\n"));
+            Ok(())
+        }
+
+        Command::Editing { outline, no_sync } => {
+            let mut target = open_target_vault(&vargs, &vault_path).await?;
+            if !no_sync {
+                if let Some(cfg) = target
+                    .vault
+                    .sync_config()
+                    .map_err(|e| CliError::msg(e.to_string()))?
+                {
+                    let client =
+                        SyncClient::from_config(&cfg).map_err(|e| CliError::msg(e.to_string()))?;
+                    let (t_after, _) = sync_with_revocation(target, &client).await?;
+                    target = t_after;
+                }
+            }
+            let now = rvaultwiki_core::now_ms();
+            let editing = target
+                .vault
+                .active_outline_editing(outline.as_deref(), now)
+                .map_err(|e| CliError::msg(e.to_string()))?;
+            let data = EditingList {
+                now,
+                editing: editing.iter().map(EditingEntry::from).collect(),
+            };
+            let mut lines: Vec<String> = data
+                .editing
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{}  {} ({})  editing until {}",
+                        m.outline_id,
+                        m.author,
+                        m.device_id,
+                        format_utc(m.editing_until)
+                    )
+                })
+                .collect();
+            if lines.is_empty() {
+                lines.push("no outline is being edited".to_string());
+            }
+            emit_ok(json, &data, &[], &lines.join("\n"));
             Ok(())
         }
 
