@@ -167,6 +167,8 @@ pub struct MountedVaultView {
     pub sync_role: Option<String>,
     pub sealed_key_id: Option<String>,
     pub pending_sealed_secrets: usize,
+    /// Home page of this mounted vault.
+    pub default_page_id: Option<String>,
     pub pages: Vec<PageRef>,
     pub outlines: Vec<OutlineSummary>,
 }
@@ -223,6 +225,11 @@ impl MountedVaultView {
             sync_role,
             sealed_key_id,
             pending_sealed_secrets,
+            default_page_id: st
+                .vault
+                .as_ref()
+                .and_then(|v| v.default_page_id())
+                .map(|id| id.to_string()),
             pages,
             outlines,
         }

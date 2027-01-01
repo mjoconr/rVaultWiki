@@ -45,6 +45,8 @@ const REVEAL_MS = 30_000;
 
 interface Props {
   pageId: string;
+  /** Mounted vault that owns the page; undefined for the primary vault. */
+  vaultId?: string;
   /** The drawer stays mounted while closed so half-filled forms survive; hidden when false. */
   open: boolean;
   /** This page's "Add Secret" draft (kept by the app), if any. */
@@ -241,7 +243,7 @@ export function SecretsDrawer(props: Props) {
       return;
     }
     try {
-      const v = await withSecretAuth(s.id, "show", () => backend.revealSecret(s.id));
+      const v = await withSecretAuth(s.id, "show", () => backend.revealSecret(s.id, props.vaultId));
       if (v === null) return;
       setRevealed((r) => ({ ...r, [s.id]: v }));
       window.setTimeout(() => setRevealed(({ [s.id]: _gone, ...rest }) => rest), REVEAL_MS);
@@ -252,7 +254,7 @@ export function SecretsDrawer(props: Props) {
 
   const copy = async (s: SecretView) => {
     try {
-      const done = await withSecretAuth(s.id, "copy", () => backend.copySecret(s.id, 30));
+      const done = await withSecretAuth(s.id, "copy", () => backend.copySecret(s.id, 30, props.vaultId));
       if (done === null) return;
       props.toast(`Copied “${s.label}” — the clipboard clears in 30 s.`);
     } catch (e) {
@@ -261,6 +263,7 @@ export function SecretsDrawer(props: Props) {
   };
 
   const remove = async (s: SecretView) => {
+    const vaultId = props.vaultId;
     if (!(await confirmDialog({
       title: "Delete secret",
       message: `Delete the secret “${s.label}”? The placeholder in the page will stay until you remove it.`,
@@ -268,7 +271,7 @@ export function SecretsDrawer(props: Props) {
       destructive: true,
     }))) return;
     try {
-      await backend.deleteSecret(s.id);
+      await backend.deleteSecret(s.id, vaultId);
       props.onChanged();
     } catch (e) {
       props.toast(errorText(e));
@@ -287,6 +290,7 @@ export function SecretsDrawer(props: Props) {
   };
 
   const removeAttachment = async (a: AttachmentInfo) => {
+    const vaultId = props.vaultId;
     if (!(await confirmDialog({
       title: "Delete attachment",
       message: `Delete the attachment “${a.filename}”?`,
@@ -294,7 +298,7 @@ export function SecretsDrawer(props: Props) {
       destructive: true,
     }))) return;
     try {
-      await backend.deleteAttachment(a.id);
+      await backend.deleteAttachment(a.id, vaultId);
       props.onChanged();
     } catch (e) {
       props.toast(errorText(e));
@@ -347,6 +351,7 @@ export function SecretsDrawer(props: Props) {
           target={moving}
           busy={props.busy}
           pageId={props.pageId}
+          vaultId={props.vaultId}
           onCancel={() => setMoving(null)}
           onDismiss={(c) => {
             setMoving(null);
@@ -366,6 +371,7 @@ export function SecretsDrawer(props: Props) {
           <SecretEditor
             key={editing ? editing.id : "new"}
             pageId={props.pageId}
+            vaultId={props.vaultId}
             secret={editing}
             draft={addDraft}
             onDraft={props.onNewDraftChange}
@@ -510,6 +516,7 @@ export function SecretsDrawer(props: Props) {
  */
 function SecretEditor(props: {
   pageId: string;
+  vaultId?: string;
   secret: SecretView | null;
   draft: NewSecretDraft;
   onDraft: (d: NewSecretDraft | null) => void;
@@ -543,7 +550,7 @@ function SecretEditor(props: {
   const loadCurrent = async () => {
     if (!s) return;
     try {
-      const v = await withSecretAuth(s.id, "edit", () => backend.revealSecret(s.id));
+      const v = await withSecretAuth(s.id, "edit", () => backend.revealSecret(s.id, props.vaultId));
       if (v === null) return;
       setValue(v);
       setChangeValue(true);
@@ -558,11 +565,11 @@ function SecretEditor(props: {
     setBusy(true);
     try {
       if (s) {
-        const updated = await backend.updateSecret(s.id, label.trim(), kind, changeValue ? value : null, notes, username, url);
+        const updated = await backend.updateSecret(s.id, label.trim(), kind, changeValue ? value : null, notes, username, url, props.vaultId);
         // A new label also has to reach the `[[secret:…|label]]` references in the page.
         props.onSaved(undefined, updated.label !== s.label ? { id: s.id, label: updated.label } : undefined);
       } else {
-        const created = await backend.addSecret(props.pageId, label, kind, value, notes, username, url);
+        const created = await backend.addSecret(props.pageId, label, kind, value, notes, username, url, props.vaultId);
         // Always link it from the page, so a secret can't be left without a reference.
         props.onSaved(`[[secret:${created.id}|${created.label}]]`);
       }
@@ -668,6 +675,7 @@ function MoveForm(props: {
   target: MoveTarget;
   busy: boolean;
   pageId: string;
+  vaultId?: string;
   onCancel: () => void;
   onDismiss: (c: SecretCandidate) => void;
   onDone: () => void;
@@ -708,7 +716,7 @@ function MoveForm(props: {
           value: value !== init.value ? value : undefined,
         });
       } else {
-        const created = await backend.addSecret(props.pageId, label, init.kind, value, notes, username, url);
+        const created = await backend.addSecret(props.pageId, label, init.kind, value, notes, username, url, props.vaultId);
         const placeholder = `[[secret:${created.id}|${created.label}]]`;
         const { sel, suggestion } = t;
         if (mode === "value") {

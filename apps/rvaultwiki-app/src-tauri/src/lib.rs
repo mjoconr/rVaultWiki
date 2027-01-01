@@ -1153,6 +1153,12 @@ async fn save_page(
     })
 }
 
+fn delete_page_in(v: &mut Vault, id: Uuid) -> CmdResult<VaultInfo> {
+    v.delete_page(id).map_err(friendly)?;
+    v.ensure_default_page().map_err(friendly)?;
+    Ok(info(v))
+}
+
 #[tauri::command]
 async fn delete_page(
     state: State<'_, AppState>,
@@ -1160,17 +1166,17 @@ async fn delete_page(
     vault_id: Option<String>,
 ) -> CmdResult<VaultInfo> {
     let id = parse_id(&id)?;
-    with_target_vault!(state, vault_id, v => {
-        v.delete_page(id).map_err(friendly)?;
-        v.ensure_default_page().map_err(friendly)?;
-        Ok(info(v))
-    })
+    with_target_vault!(state, vault_id, v => delete_page_in(v, id))
 }
 
 #[tauri::command]
-async fn set_default_page(state: State<'_, AppState>, id: String) -> CmdResult<VaultInfo> {
+async fn set_default_page(
+    state: State<'_, AppState>,
+    id: String,
+    vault_id: Option<String>,
+) -> CmdResult<VaultInfo> {
     let id = parse_id(&id)?;
-    with_vault!(state, v => {
+    with_target_vault!(state, vault_id, v => {
         v.set_default_page(Some(id)).map_err(friendly)?;
         Ok(info(v))
     })
@@ -1366,10 +1372,11 @@ async fn add_secret(
     notes: Option<String>,
     username: Option<String>,
     url: Option<String>,
+    vault_id: Option<String>,
 ) -> CmdResult<SecretView> {
     let id = parse_id(&page_id)?;
     let value = Zeroizing::new(value);
-    with_vault!(state, v => v
+    with_target_vault!(state, vault_id, v => v
         .add_secret_full(
             id,
             &label,
@@ -1395,10 +1402,11 @@ async fn update_secret(
     notes: Option<String>,
     username: Option<String>,
     url: Option<String>,
+    vault_id: Option<String>,
 ) -> CmdResult<SecretView> {
     let id = parse_id(&id)?;
     let value = value.map(Zeroizing::new);
-    with_vault!(state, v => {
+    with_target_vault!(state, vault_id, v => {
         let mut s = v.secret(id).cloned().ok_or("Secret not found")?;
         s.label = label;
         s.kind = kind;
@@ -1424,9 +1432,13 @@ async fn list_unlinked_secrets(
 }
 
 #[tauri::command]
-async fn delete_secret(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+async fn delete_secret(
+    state: State<'_, AppState>,
+    id: String,
+    vault_id: Option<String>,
+) -> CmdResult<()> {
     let id = parse_id(&id)?;
-    with_vault!(state, v => v.delete_secret(id).map_err(friendly))
+    with_target_vault!(state, vault_id, v => v.delete_secret(id).map_err(friendly))
 }
 
 /// One-click "Move to Secrets" for one detected candidate.
@@ -1437,9 +1449,10 @@ async fn extract_secret(
     candidate: SecretCandidate,
     label: Option<String>,
     meta: Option<secrets::SecretMeta>,
+    vault_id: Option<String>,
 ) -> CmdResult<PageBundle> {
     let id = parse_id(&page_id)?;
-    with_vault!(state, v => {
+    with_target_vault!(state, vault_id, v => {
         let label = label.unwrap_or_else(|| candidate.suggested_label.clone());
         let meta = meta.unwrap_or_default();
         v.extract_secret_with(id, &candidate, &meta, &label).map_err(friendly)?;
@@ -1449,9 +1462,13 @@ async fn extract_secret(
 
 /// "Move all to Secrets".
 #[tauri::command]
-async fn extract_all_secrets(state: State<'_, AppState>, page_id: String) -> CmdResult<PageBundle> {
+async fn extract_all_secrets(
+    state: State<'_, AppState>,
+    page_id: String,
+    vault_id: Option<String>,
+) -> CmdResult<PageBundle> {
     let id = parse_id(&page_id)?;
-    with_vault!(state, v => {
+    with_target_vault!(state, vault_id, v => {
         v.extract_all_secrets(id).map_err(friendly)?;
         bundle(v, id)
     })
@@ -1565,6 +1582,7 @@ async fn add_attachment_file(
     state: State<'_, AppState>,
     page_id: String,
     source_path: String,
+    vault_id: Option<String>,
 ) -> CmdResult<AttachmentInfo> {
     let id = parse_id(&page_id)?;
     let src = PathBuf::from(source_path);
@@ -1578,7 +1596,7 @@ async fn add_attachment_file(
         return Err("That file is larger than 20 MB.".into());
     }
     let data = std::fs::read(&src).map_err(|e| e.to_string())?;
-    with_vault!(state, v => v.add_attachment(id, &name, mime_for(&name), data).map_err(friendly))
+    with_target_vault!(state, vault_id, v => v.add_attachment(id, &name, mime_for(&name), data).map_err(friendly))
 }
 
 /// Largest picture read in to be shrunk before it is stored (bytes).
@@ -1653,12 +1671,13 @@ async fn add_attachment_bytes(
     page_id: String,
     filename: String,
     data_b64: String,
+    vault_id: Option<String>,
 ) -> CmdResult<AttachmentInfo> {
     let id = parse_id(&page_id)?;
     let data = base64::engine::general_purpose::STANDARD
         .decode(data_b64.trim())
         .map_err(|_| "Invalid attachment data".to_string())?;
-    with_vault!(state, v => v.add_attachment(id, &filename, mime_for(&filename), data).map_err(friendly))
+    with_target_vault!(state, vault_id, v => v.add_attachment(id, &filename, mime_for(&filename), data).map_err(friendly))
 }
 
 /// "Save As…" an attachment (the user picks the destination; refuses overwrite).
@@ -1689,9 +1708,13 @@ async fn export_attachment(
 }
 
 #[tauri::command]
-async fn delete_attachment(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+async fn delete_attachment(
+    state: State<'_, AppState>,
+    id: String,
+    vault_id: Option<String>,
+) -> CmdResult<()> {
     let id = parse_id(&id)?;
-    with_vault!(state, v => v.delete_attachment(id).map_err(friendly))
+    with_target_vault!(state, vault_id, v => v.delete_attachment(id).map_err(friendly))
 }
 
 // ------------------------------------------------------------------ UI state
@@ -3143,6 +3166,332 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn mounted_page_fixture(dir: &Path) -> (AppState, String, String) {
+        let kdf = rvaultwiki_core::crypto::KdfParams::insecure_for_tests();
+        let state = AppState::default();
+        let mut primary = Vault::create_with_kdf(
+            dir.join("primary.vault"),
+            "Primary",
+            "pw-primary",
+            kdf.clone(),
+        )
+        .unwrap();
+        let home = primary.create_page("Primary home", "").unwrap();
+        primary.create_page("Shared notes", "primary copy").unwrap();
+        primary.set_default_page(Some(home.id)).unwrap();
+        *state.vault.lock().await = Some(primary);
+
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let mut mounted = Vault::create_with_kdf(
+                dir.join(format!("{name}.vault")),
+                name,
+                "pw-mounted",
+                kdf.clone(),
+            )
+            .unwrap();
+            let home = mounted.create_page("Shared home", "").unwrap();
+            mounted.create_page("Shared notes", name).unwrap();
+            mounted.set_default_page(Some(home.id)).unwrap();
+            let vid = mounted.vault_id().to_string();
+            state.mounted_vaults.lock().await.insert(
+                vid.clone(),
+                mounts::MountedVaultState {
+                    mount: rvaultwiki_core::model::VaultMount {
+                        id: Uuid::new_v4().to_string(),
+                        shared_vault_id: vid.clone(),
+                        display_name: name.to_string(),
+                        link_prefix: name.to_string(),
+                        data_key_b64: String::new(),
+                        sync_server_url: None,
+                        sync_token: None,
+                        created_at: 0,
+                        modified_at: 0,
+                        device_id: String::new(),
+                    },
+                    vault: Some(mounted),
+                    error: None,
+                    sync_error: None,
+                    live: std::sync::Arc::new(live_sync::LiveSync::default()),
+                },
+            );
+            ids.push(vid);
+        }
+        (state, ids[0].clone(), ids[1].clone())
+    }
+
+    async fn delete_in_target(
+        state: &AppState,
+        id: Uuid,
+        vault_id: Option<String>,
+    ) -> CmdResult<VaultInfo> {
+        with_target_vault!(state, vault_id, v => delete_page_in(v, id))
+    }
+
+    #[test]
+    fn deleting_a_mounted_page_removes_it_only_from_its_own_vault() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, first, second) = mounted_page_fixture(dir.path()).await;
+            let target = Some(first.clone());
+            let (page, home, secret, attachment) = {
+                let mut map = state.mounted_vaults.lock().await;
+                let v = map.get_mut(&first).unwrap().vault.as_mut().unwrap();
+                let page = v.page_by_name("Shared notes").unwrap().id;
+                let secret = v
+                    .add_secret(page, "Demo login", SecretKind::Password, "demo-value", "")
+                    .unwrap()
+                    .id;
+                let attachment = v
+                    .add_attachment(page, "notes.txt", "text/plain", b"demo".to_vec())
+                    .unwrap()
+                    .id;
+                v.set_default_page(Some(page)).unwrap();
+                let home = v.page_by_name("Shared home").unwrap().id;
+                let mut ui = v.ui_state().unwrap();
+                ui.open_tab_page_ids = vec![page, home];
+                ui.active_tab_page_id = Some(page);
+                v.set_ui_state(&ui).unwrap();
+                (page, home, secret, attachment)
+            };
+
+            let deleted = delete_in_target(&state, page, target).await.unwrap();
+            assert_eq!(deleted.vault_id, first);
+            assert_eq!(deleted.default_page_id, Some(home));
+            {
+                let map = state.mounted_vaults.lock().await;
+                let st = map.get(&first).unwrap();
+                let v = st.vault.as_ref().unwrap();
+                assert!(v.page(page).is_none());
+                assert!(v.secret(secret).is_none());
+                assert!(v.attachment(attachment).is_none());
+                let ui = v.ui_state().unwrap();
+                assert_eq!(ui.open_tab_page_ids, vec![home]);
+                assert_eq!(ui.active_tab_page_id, Some(home));
+                let view = mounts::MountedVaultView::from_state(st);
+                assert!(!view.pages.iter().any(|p| p.id == page));
+                assert_eq!(view.default_page_id, Some(home.to_string()));
+                assert!(map
+                    .get(&second)
+                    .unwrap()
+                    .vault
+                    .as_ref()
+                    .unwrap()
+                    .page_by_name("Shared notes")
+                    .is_some());
+            }
+            {
+                let guard = state.vault.lock().await;
+                let primary = guard.as_ref().unwrap();
+                assert_eq!(
+                    primary.page_by_name("Shared notes").unwrap().body_md,
+                    "primary copy"
+                );
+                assert!(primary.page_by_name("Primary home").is_some());
+            }
+
+            state.mounted_vaults.lock().await.clear();
+            let reopened = Vault::open(dir.path().join("first.vault"), "pw-mounted").unwrap();
+            assert!(reopened.page(page).is_none());
+            assert!(reopened.page(home).is_some());
+        });
+    }
+
+    #[test]
+    fn deleting_primary_pages_and_failed_mounted_deletes_leave_other_vaults_alone() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, first, second) = mounted_page_fixture(dir.path()).await;
+            let mounted_page = state.mounted_vaults.lock().await[&first]
+                .vault
+                .as_ref()
+                .unwrap()
+                .page_by_name("Shared notes")
+                .unwrap()
+                .id;
+            let primary_page = state
+                .vault
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .page_by_name("Shared notes")
+                .unwrap()
+                .id;
+
+            // A mounted page sent to the primary vault, or to another mount, is not found.
+            assert!(delete_in_target(&state, mounted_page, None).await.is_err());
+            assert!(delete_in_target(&state, mounted_page, Some(second.clone()))
+                .await
+                .is_err());
+            assert!(
+                delete_in_target(&state, mounted_page, Some("missing-mount".into()))
+                    .await
+                    .is_err()
+            );
+            assert!(state.mounted_vaults.lock().await[&first]
+                .vault
+                .as_ref()
+                .unwrap()
+                .page(mounted_page)
+                .is_some());
+
+            let closed = {
+                let mut map = state.mounted_vaults.lock().await;
+                map.get_mut(&first).unwrap().vault.take()
+            };
+            let err = delete_in_target(&state, mounted_page, Some(first.clone()))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, "Mounted vault is not open");
+            state
+                .mounted_vaults
+                .lock()
+                .await
+                .get_mut(&first)
+                .unwrap()
+                .vault = closed;
+
+            let primary_id = state
+                .vault
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .vault_id()
+                .to_string();
+            let deleted = delete_in_target(&state, primary_page, Some(primary_id.clone()))
+                .await
+                .unwrap();
+            assert_eq!(deleted.vault_id, primary_id);
+            {
+                let guard = state.vault.lock().await;
+                assert!(guard.as_ref().unwrap().page(primary_page).is_none());
+            }
+            {
+                let map = state.mounted_vaults.lock().await;
+                assert!(map[&first]
+                    .vault
+                    .as_ref()
+                    .unwrap()
+                    .page(mounted_page)
+                    .is_some());
+            }
+
+            let primary_home = state
+                .vault
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .default_page_id()
+                .unwrap();
+            // Keep the primary vault's last page: add another page to delete without a vault id.
+            let extra = state
+                .vault
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .create_page("Extra page", "")
+                .unwrap()
+                .id;
+            delete_in_target(&state, extra, None).await.unwrap();
+            assert_eq!(
+                state.vault.lock().await.as_ref().unwrap().default_page_id(),
+                Some(primary_home)
+            );
+
+            *state.vault.lock().await = None;
+            let err = delete_in_target(&state, mounted_page, Some(first.clone()))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err, "Vault is locked");
+        });
+    }
+
+    async fn mounted_home_and_content(
+        state: &AppState,
+        vault_id: Option<String>,
+        page: Uuid,
+    ) -> CmdResult<(Uuid, Uuid)> {
+        with_target_vault!(state, vault_id, v => {
+            v.set_default_page(Some(page)).map_err(friendly)?;
+            let mut p = v.page(page).unwrap().clone();
+            p.display_name = "Renamed shared notes".into();
+            v.save_page(p).map_err(friendly)?;
+            let attachment = v
+                .add_attachment(page, "extra.txt", "text/plain", b"extra".to_vec())
+                .map_err(friendly)?;
+            let secret = v
+                .add_secret(page, "Demo", SecretKind::Password, "demo-value", "")
+                .map_err(friendly)?;
+            Ok((attachment.id, secret.id))
+        })
+    }
+
+    async fn remove_mounted_content(
+        state: &AppState,
+        vault_id: Option<String>,
+        attachment: Uuid,
+        secret: Uuid,
+    ) -> CmdResult<()> {
+        with_target_vault!(state, vault_id, v => {
+            v.delete_attachment(attachment).map_err(friendly)?;
+            v.delete_secret(secret).map_err(friendly)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn mounted_page_home_rename_attachments_and_secrets_use_the_mounted_vault() {
+        tauri::async_runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, first, _second) = mounted_page_fixture(dir.path()).await;
+            let page = state.mounted_vaults.lock().await[&first]
+                .vault
+                .as_ref()
+                .unwrap()
+                .page_by_name("Shared notes")
+                .unwrap()
+                .id;
+            let primary_home = state.vault.lock().await.as_ref().unwrap().default_page_id();
+
+            let (attachment, secret) = mounted_home_and_content(&state, Some(first.clone()), page)
+                .await
+                .unwrap();
+            {
+                let map = state.mounted_vaults.lock().await;
+                let v = map[&first].vault.as_ref().unwrap();
+                assert_eq!(v.default_page_id(), Some(page));
+                assert_eq!(v.page(page).unwrap().display_name, "Renamed shared notes");
+                assert!(v.attachment(attachment).is_some());
+                assert!(v.secret(secret).is_some());
+                let view = mounts::MountedVaultView::from_state(&map[&first]);
+                assert_eq!(view.default_page_id, Some(page.to_string()));
+            }
+            assert!(remove_mounted_content(&state, None, attachment, secret)
+                .await
+                .is_err());
+            remove_mounted_content(&state, Some(first.clone()), attachment, secret)
+                .await
+                .unwrap();
+            {
+                let map = state.mounted_vaults.lock().await;
+                let v = map[&first].vault.as_ref().unwrap();
+                assert!(v.attachment(attachment).is_none());
+                assert!(v.secret(secret).is_none());
+            }
+            let guard = state.vault.lock().await;
+            let primary = guard.as_ref().unwrap();
+            assert_eq!(primary.default_page_id(), primary_home);
+            assert!(primary.page_by_name("Shared notes").is_some());
+            assert!(primary.page_by_name("Renamed shared notes").is_none());
+        });
+    }
 
     #[test]
     fn calendar_dates_without_chrono() {

@@ -23,6 +23,9 @@ interface Props {
   vault: VaultInfo;
   ui: UiState;
   activePageId: string | null;
+  activeMountedVaultId?: string;
+  activeMountedHome?: boolean;
+  onMountedVaultsChanged?: () => void;
   initialTab?: Tab;
   lastSync: SyncReport | null;
   onUi: (ui: UiState) => void;
@@ -253,8 +256,15 @@ function General(p: Props) {
       </p>
       {p.activePageId && (
         <button
-          onClick={() => void run(async () => p.onVault(await backend.setDefaultPage(p.activePageId!)), "This page is now the home page.")}
-          disabled={p.activePageId === p.vault.default_page_id}
+          onClick={() => void run(async () => {
+            if (p.activeMountedVaultId) {
+              await backend.setDefaultPage(p.activePageId!, p.activeMountedVaultId);
+              p.onMountedVaultsChanged?.();
+            } else {
+              p.onVault(await backend.setDefaultPage(p.activePageId!));
+            }
+          }, "This page is now the home page.")}
+          disabled={p.activeMountedVaultId ? !!p.activeMountedHome : p.activePageId === p.vault.default_page_id}
         >
           ⌂ Make current page the home page
         </button>
