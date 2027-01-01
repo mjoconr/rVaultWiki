@@ -14,6 +14,7 @@ import { OutlineTimeline } from "./OutlineTimeline";
 import { SealedSecretsPanel } from "./SealedSecretsPanel";
 import { Modal } from "./Modal";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
+import { guardOutlineTouchSelection } from "../lib/outlineTouchSelection";
 import { OutlineStatusPopup, STATUS_MARKS } from "./OutlineStatusPopup";
 import { confirmDialog, isPromptDialogOpen } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
@@ -1572,6 +1573,25 @@ export function OutlineView(p: Props) {
     tn.children.length > 0 &&
     tn.node.status === "info";
 
+  const showLoading = loading && !tree;
+  const itemMenuOpenRef = useRef(false);
+  itemMenuOpenRef.current = itemMenu !== null;
+  const touchSelectionGuard = useRef<ReturnType<typeof guardOutlineTouchSelection> | null>(null);
+  useLayoutEffect(() => {
+    const root = mainRef.current;
+    if (!root) return;
+    const guard = guardOutlineTouchSelection(document, root, () => itemMenuOpenRef.current);
+    touchSelectionGuard.current = guard;
+    return () => {
+      guard.dispose();
+      touchSelectionGuard.current = null;
+    };
+  }, [showLoading]);
+
+  useEffect(() => {
+    if (itemMenu) touchSelectionGuard.current?.clearForMenu();
+  }, [itemMenu]);
+
   const cancelLongPress = () => {
     const lp = longPressRef.current;
     if (lp) window.clearTimeout(lp.timer);
@@ -1579,6 +1599,7 @@ export function OutlineView(p: Props) {
   };
 
   const openItemMenu = (id: string, x: number, y: number) => {
+    touchSelectionGuard.current?.clearForMenu();
     setStatusPopup(null);
     setToolbarMenu(null);
     setItemMenu({ id, x, y });
@@ -2055,6 +2076,7 @@ export function OutlineView(p: Props) {
             const y = e.clientY;
             const timer = window.setTimeout(() => {
               if (longPressRef.current) longPressRef.current.fired = true;
+              touchSelectionGuard.current?.clearForMenu();
               suppressClickRef.current = true;
               // Arm dragging: moving now drags the item, lifting without moving opens the menu.
               const d = dragRef.current;
