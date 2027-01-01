@@ -36,6 +36,17 @@ import {
   type OutlineSpot,
 } from "../lib/outlineUndo";
 import { OutlineEditingFlag, outlineIsBeingEdited } from "../lib/outlineEditingFlag";
+import { onlyMovesSince } from "../lib/outlineMoveDraft";
+
+interface EditSession {
+  id: string;
+  text: string;
+  savedText: string;
+  /** The previous save failed; stop the next move so the person can review the text. */
+  needsReview?: boolean;
+}
+
+class MoveStopped extends Error {}
 
 interface Props {
   vaultId?: string;
@@ -486,6 +497,13 @@ export function OutlineView(p: Props) {
   /** head_rev of the row when editing began, so a remote change during the edit is detected. */
   const editBaseRev = useRef<string | null>(null);
   const pendingOutlineEdits = useRef(new Set<Promise<boolean>>());
+  /** Live contents of the open editor, including changes made while a move is saving. */
+  const editSession = useRef<EditSession | null>(null);
+  /** Saves started by finishing an edit, which a following move must wait for. */
+  const finishingEdits = useRef(new Set<Promise<boolean>>());
+  const structuralMoves = useRef<Promise<void> | null>(null);
+  /** Revisions produced by this view's own edits and moves, keyed by item and previous revision. */
+  const localChanges = useRef(new Map<string, OutlineNode>());
   const [highlightId, setHighlightId] = useState<string | null>(null);
   /** A successful local addition to reveal after React has rendered the new row. */
   const [addedItem, setAddedItem] = useState<{
@@ -681,6 +699,7 @@ export function OutlineView(p: Props) {
   useEffect(() => {
     setLoading(true);
     setZoomNodeId(null);
+    editSession.current = null;
     setEditingId(null);
     setItemMenu(null);
     setToolbarMenu(null);
@@ -857,6 +876,7 @@ export function OutlineView(p: Props) {
   // Keep the field visible as typed text wraps onto more lines.
   const changeEditText = (el: HTMLTextAreaElement, value: string) => {
     const before = editGeometry();
+    if (editSession.current) editSession.current.text = value;
     setEditText(value);
     autosizeEdit(el);
     if (before && Math.abs(outlineEditScrollDelta(before)) <= 0.5) revealEditedRow();
@@ -933,13 +953,61 @@ export function OutlineView(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tree]);
 
+  const rememberLocalChange = (id: string, from: string | null | undefined, out: OutlineMutationOutcome) => {
+    if (from && out.outcome === "saved") localChanges.current.set(id + ":" + from, out.node);
+  };
+
+  const latestLocal = (id: string, rev: string | null | undefined): OutlineNode | null => {
+    if (!rev) return null;
+    let next = localChanges.current.get(id + ":" + rev) ?? null;
+    const seen = new Set<string>([rev]);
+    while (next && !seen.has(next.head_rev)) {
+      seen.add(next.head_rev);
+      const following = localChanges.current.get(id + ":" + next.head_rev);
+      if (!following) break;
+      next = following;
+    }
+    return next;
+  };
+
   const startEdit = (node: OutlineNode) => {
     lastTypedAt.current = Date.now();
     setItemMenu(null);
     setEditingId(node.id);
-    editBaseRev.current = node.head_rev;
-    setEditText(draftNewIds.current.has(node.id) ? "" : node.text);
+    const latest = latestLocal(node.id, node.head_rev) ?? node;
+    editBaseRev.current = latest.head_rev;
+    const text = draftNewIds.current.has(node.id) ? "" : latest.text;
+    editSession.current = { id: node.id, text, savedText: latest.text };
+    setEditText(text);
     setTimeout(() => editInputRef.current?.focus(), 0);
+  };
+
+  /** Save text, allowing it through only when the intervening changes were just moves. */
+  const saveEditedText = async (id: string, text: string, base: string): Promise<OutlineMutationOutcome> => {
+    let out = await backend.editOutlineNode({ vaultId: p.vaultId, id, text, expectRev: base });
+    if (out.outcome === "saved") {
+      rememberLocalChange(id, base, out);
+      return out;
+    }
+    if (out.outcome !== "conflict" || out.current.deleted) return out;
+    const current = out.current;
+    if (current.text === text) return { outcome: "no_op", node: current };
+    try {
+      const page = await backend.getOutlineTimeline({ vaultId: p.vaultId, nodeId: id, limit: 200 });
+      if (onlyMovesSince(page.entries.map((entry) => entry.rev), base, current.head_rev)) {
+        out = await backend.editOutlineNode({
+          vaultId: p.vaultId,
+          id,
+          text,
+          expectRev: current.head_rev,
+        });
+        rememberLocalChange(id, current.head_rev, out);
+        rememberLocalChange(id, base, out);
+      }
+    } catch {
+      // If history cannot be read, keep the conflict and leave the typed text in the editor.
+    }
+    return out;
   };
 
   const discardDraft = async (id: string) => {
@@ -953,18 +1021,78 @@ export function OutlineView(p: Props) {
     p.onOutlineChanged?.();
   };
 
+  const conflictMessage = (current: OutlineNode | null, text: string, restored: boolean, error?: string) => {
+    const reason = error ? "Could not save your text (" + error + ")." : "This item changed elsewhere.";
+    if (restored) {
+      return current
+        ? reason + " Your text is still in the editor. Saved text: “" + current.text +
+          "”. Escape keeps the saved text; saving again replaces it with yours."
+        : reason + " Your text is still in the editor.";
+    }
+    return reason + " Your unsaved text was: “" + text + "”." + (current ? " It is also recorded in Timeline." : "");
+  };
+
   const commitEdit = (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
-    const job = commitEditNow(node, addSiblingAfter);
+    const session = editSession.current;
+    // A blur can arrive after the edit already finished.
+    if (!session || session.id !== node.id) return Promise.resolve(false);
+    const deferred = structuralMoves.current !== null;
+    let job: Promise<boolean>;
+    if (deferred) {
+      job = (async () => {
+        while (structuralMoves.current) await structuralMoves.current;
+        if (editSession.current !== session) return false;
+        // The move could not save the draft. Leave it open for the person to review.
+        if (session.needsReview) return false;
+        const finishing = commitEditNow(node, addSiblingAfter);
+        finishingEdits.current.add(finishing);
+        try {
+          return await finishing;
+        } finally {
+          finishingEdits.current.delete(finishing);
+        }
+      })();
+    } else {
+      job = commitEditNow(node, addSiblingAfter);
+      finishingEdits.current.add(job);
+    }
     pendingOutlineEdits.current.add(job);
-    void job.then(
-      () => pendingOutlineEdits.current.delete(job),
-      () => pendingOutlineEdits.current.delete(job),
-    );
+    const cleanup = () => {
+      pendingOutlineEdits.current.delete(job);
+      finishingEdits.current.delete(job);
+    };
+    void job.then(cleanup, cleanup);
     return job;
   };
+
+  const restoreUnsaved = (
+    session: EditSession,
+    current: OutlineNode | null,
+    base: string | null,
+    error?: string,
+  ) => {
+    const canRestore = editSession.current === null && !current?.deleted;
+    if (canRestore) {
+      editSession.current = {
+        id: session.id,
+        text: session.text,
+        savedText: current?.text ?? session.savedText,
+        needsReview: true,
+      };
+      editBaseRev.current = base;
+      setEditingId(session.id);
+      setEditText(session.text);
+    }
+    setErr(conflictMessage(current, session.text, canRestore, error));
+    p.onToast?.(error ? "Could not save — your text was kept" : "Edit conflicted — your text was kept");
+  };
+
   const commitEditNow = async (node: OutlineNode, addSiblingAfter = false): Promise<boolean> => {
-    const trimmed = editText.trim();
+    const session = editSession.current!;
+    const trimmed = session.text.trim();
+    const base = editBaseRev.current ?? node.head_rev;
     const isDraft = draftNewIds.current.has(node.id);
+    editSession.current = null;
     setEditingId(null);
     if (isDraft && !trimmed) {
       // A new item left empty is discarded instead of keeping placeholder text.
@@ -972,22 +1100,21 @@ export function OutlineView(p: Props) {
       return false;
     }
     if (isDraft) draftNewIds.current.delete(node.id);
-    if (!trimmed || trimmed === node.text) {
+    if (!trimmed || trimmed === session.savedText) {
       if (addSiblingAfter) {
         await handleAddSibling(node);
       }
       return true;
     }
     try {
-      const out = await backend.editOutlineNode({
-        vaultId: p.vaultId,
-        id: node.id,
-        text: trimmed,
-        expectRev: editBaseRev.current ?? node.head_rev,
-      });
+      const out = await saveEditedText(node.id, trimmed, base);
       if (out.outcome === "conflict") {
-        p.onToast?.("Edit conflicted with a remote change — conflict recorded in Timeline");
-      } else if (out.outcome === "saved" && out.warnings.length > 0) {
+        await reloadKeepingPlace();
+        p.onOutlineChanged?.();
+        restoreUnsaved(session, out.current, out.current.deleted ? null : out.current.head_rev);
+        return false;
+      }
+      if (out.outcome === "saved" && out.warnings.length > 0) {
         p.onToast?.(out.warnings[0]);
       }
       await reloadKeepingPlace();
@@ -996,10 +1123,106 @@ export function OutlineView(p: Props) {
         await handleAddSibling(node);
       }
     } catch (e) {
-      setErr(errorText(e));
+      restoreUnsaved(session, null, base, errorText(e));
+      return false;
     }
     return true;
   };
+
+  /** Save any open draft before changing the outline's structure. */
+  const moveKeepingDraft = (
+    params: {
+      vaultId?: string;
+      id: string;
+      newParentId: string;
+      beforeId?: string | null;
+      afterId?: string | null;
+      expectRev?: string | null;
+    },
+    notifyConflict = true,
+  ): Promise<OutlineMutationOutcome> => {
+    const previous = structuralMoves.current;
+    const earlierSaves = Array.from(finishingEdits.current);
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    structuralMoves.current = done;
+
+    const run = async (): Promise<OutlineMutationOutcome> => {
+      try {
+        if (previous) await previous;
+        if (earlierSaves.length) await Promise.all(earlierSaves);
+
+        const session = editSession.current;
+        if (session) {
+          if (session.needsReview) {
+            // The previous save failed. Stop this move and let the person review the text.
+            session.needsReview = false;
+            throw new MoveStopped();
+          }
+          const text = session.text.trim();
+          const base = editBaseRev.current;
+          if (text && base && text !== session.savedText) {
+            let saved: OutlineMutationOutcome;
+            try {
+              saved = await saveEditedText(session.id, text, base);
+            } catch (e) {
+              session.needsReview = true;
+              setErr(conflictMessage(null, session.text, editSession.current === session, errorText(e)));
+              throw new MoveStopped();
+            }
+            if (saved.outcome === "conflict") {
+              await reloadKeepingPlace();
+              p.onOutlineChanged?.();
+              const same = editSession.current === session;
+              if (same) {
+                session.needsReview = true;
+                if (!saved.current.deleted) {
+                  editBaseRev.current = saved.current.head_rev;
+                  session.savedText = saved.current.text;
+                }
+              }
+              setErr(conflictMessage(saved.current, session.text, same));
+              p.onToast?.("Edit conflicted — your text was kept");
+              throw new MoveStopped();
+            }
+            draftNewIds.current.delete(session.id);
+            session.savedText = saved.node.text;
+            if (editSession.current === session) editBaseRev.current = saved.node.head_rev;
+            if (saved.outcome === "saved" && saved.warnings.length > 0) p.onToast?.(saved.warnings[0]);
+            p.onOutlineChanged?.();
+          } else if (text) {
+            draftNewIds.current.delete(session.id);
+          }
+        }
+
+        const editingTarget = editSession.current?.id === params.id;
+        const initialRev = editingTarget ? (editBaseRev.current ?? params.expectRev) : params.expectRev;
+        const before = latestLocal(params.id, initialRev);
+        const expectRev = before?.head_rev ?? initialRev;
+        const out = await backend.moveOutlineNode({ ...params, expectRev });
+        rememberLocalChange(params.id, expectRev, out);
+        if (out.outcome === "saved" && editSession.current?.id === params.id) {
+          const editorRev = editBaseRev.current;
+          const editorLatest = latestLocal(params.id, editorRev);
+          if (editorRev === expectRev || editorLatest?.head_rev === out.node.head_rev) {
+            editBaseRev.current = out.node.head_rev;
+            editSession.current.savedText = out.node.text;
+          }
+        }
+        if (notifyConflict && out.outcome === "conflict") {
+          p.onToast?.("Move conflicted with another change — conflict recorded in Timeline");
+        }
+        return out;
+      } finally {
+        if (structuralMoves.current === done) structuralMoves.current = null;
+        finish();
+      }
+    };
+    return run();
+  };
+
   const handleAddChild = async (parentId: string, initialText = "New item") => {
     try {
       const out = await backend.addOutlineNode({
@@ -1060,7 +1283,7 @@ export function OutlineView(p: Props) {
       movedOrderKey: out.node.order_key,
     };
     moveUndoRef.current = [...moveUndoRef.current, rec].slice(-MOVE_UNDO_LIMIT);
-    const text = node.text.trim();
+    const text = out.node.text.trim();
     const label = text.length > 40 ? text.slice(0, 40) + "…" : text || "item";
     p.onToast?.(
       <span>
@@ -1093,14 +1316,14 @@ export function OutlineView(p: Props) {
     try {
       // A new move, checked against the item's current revision: a change made
       // elsewhere in the meantime is kept, not overwritten.
-      const out = await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: rec.nodeId,
         newParentId: plan.req.newParentId,
         beforeId: plan.req.beforeId,
         afterId: plan.req.afterId,
         expectRev: cur?.head_rev,
-      });
+      }, false);
       if (out.outcome === "conflict") {
         p.onToast?.("Could not undo the move: the item was changed elsewhere — see Timeline");
       } else {
@@ -1113,7 +1336,11 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       if (out.outcome !== "conflict") flashNode(rec.nodeId);
     } catch (e) {
-      setErr(errorText(e));
+      if (e instanceof MoveStopped) {
+        moveUndoRef.current = [...moveUndoRef.current, rec];
+      } else {
+        setErr(errorText(e));
+      }
     }
   };
 
@@ -1124,7 +1351,7 @@ export function OutlineView(p: Props) {
     const prevSibling = sibs[idx - 1].node;
     const from = spotOf(flat, node.id);
     try {
-      const out = await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: prevSibling.id,
@@ -1137,7 +1364,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -1147,7 +1374,7 @@ export function OutlineView(p: Props) {
     if (!req) return;
     const from = spotOf(flat, node.id);
     try {
-      const out = await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: req.newParentId,
@@ -1158,7 +1385,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -1173,7 +1400,7 @@ export function OutlineView(p: Props) {
     const afterId = dir === 1 ? sibs[targetIdx].node.id : null;
     const from = spotOf(flat, node.id);
     try {
-      const out = await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id: node.id,
         newParentId: parentId,
@@ -1185,7 +1412,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -1643,7 +1870,7 @@ export function OutlineView(p: Props) {
     if (!node) return;
     const from = spotOf(flat, id);
     try {
-      const out = await backend.moveOutlineNode({
+      const out = await moveKeepingDraft({
         vaultId: p.vaultId,
         id,
         newParentId: req.newParentId,
@@ -1651,9 +1878,6 @@ export function OutlineView(p: Props) {
         afterId: req.afterId,
         expectRev: node.head_rev,
       });
-      if (out.outcome === "conflict") {
-        p.onToast?.("Move conflicted with a remote change — conflict recorded in Timeline");
-      }
       if (req.newParentId && collapsed[req.newParentId]) {
         persistCollapsed({ ...collapsed, [req.newParentId]: false });
       }
@@ -1661,7 +1885,7 @@ export function OutlineView(p: Props) {
       p.onOutlineChanged?.();
       noteMove(node, from, out);
     } catch (e) {
-      setErr(errorText(e));
+      if (!(e instanceof MoveStopped)) setErr(errorText(e));
     }
   };
 
@@ -1947,6 +2171,7 @@ export function OutlineView(p: Props) {
                       commitEdit(node, !e.shiftKey);
                     } else if (e.key === "Escape") {
                       e.preventDefault();
+                      editSession.current = null;
                       setEditingId(null);
                       if (draftNewIds.current.has(node.id) && !editText.trim()) {
                         void discardDraft(node.id);
@@ -1956,15 +2181,17 @@ export function OutlineView(p: Props) {
                       e.stopPropagation();
                       const outdent = e.shiftKey;
                       const caret = e.currentTarget.selectionStart ?? editText.length;
-                      void commitEdit(node, false).then(async (kept) => {
-                        if (kept === false) return;
-                        if (outdent) await handleOutdent(node);
-                        else await handleIndent(node);
+                      if (draftNewIds.current.has(node.id) && !editText.trim()) {
+                        void commitEdit(node, false);
+                        return;
+                      }
+                      const session = editSession.current;
+                      void (outdent ? handleOutdent(node) : handleIndent(node)).then(() => {
+                        if (!session || editSession.current !== session) return;
                         // Stay in the same field so repeated Tab / Shift+Tab keeps working.
-                        setEditingId(node.id);
                         window.setTimeout(() => {
                           const ta = editInputRef.current;
-                          if (!ta) return;
+                          if (!ta || editSession.current !== session) return;
                           ta.focus({ preventScroll: true });
                           try {
                             ta.setSelectionRange(caret, caret);
