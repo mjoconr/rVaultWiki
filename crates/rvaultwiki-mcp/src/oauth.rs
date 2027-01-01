@@ -15,13 +15,14 @@ use argon2::password_hash::{PasswordHash, PasswordVerifier};
 #[cfg(test)]
 use argon2::password_hash::{PasswordHasher, SaltString};
 use argon2::Argon2;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::{get, post};
 use axum::Router;
+use base64::Engine as _;
 use oauth_as::client::{Client, ClientAuth, ClientId, SecretHash};
 use oauth_as::events::{Event, EventSink};
 use oauth_as::grant::GrantType;
@@ -42,7 +43,25 @@ use crate::store::SqliteStorage;
 
 const LOGIN_FAILURE_LIMIT: u32 = 20;
 const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(900);
+/// Per-source limit for `POST /login` and failed `/token` requests.
 const SENSITIVE_ROUTE_LIMIT: u32 = 10;
+/// Per-client limit for authenticated `client_credentials` token requests.
+const TOKEN_CLIENT_LIMIT: u32 = 30;
+
+/// Authenticated OAuth client label, inserted by `require_bearer` and read by
+/// MCP write tools so the write limit is per client instead of process-wide.
+#[derive(Clone, Debug)]
+pub struct McpClientIdentity(pub String);
+
+/// Client identity inserted by `require_bearer`; rmcp carries it on the HTTP
+/// request parts attached to each MCP tool call.
+pub fn client_identity(parts: &axum::http::request::Parts) -> String {
+    parts
+        .extensions
+        .get::<McpClientIdentity>()
+        .map(|client| client.0.clone())
+        .unwrap_or_else(|| "unknown".to_string())
+}
 
 pub struct HostState {
     sessions: Mutex<HashMap<String, String>>,
@@ -116,6 +135,54 @@ impl OAuthContext {
         }
         entry.1 += 1;
         entry.1 <= limit
+    }
+
+    /// Read-only check for a per-source budget, used by `/token` failure
+    /// throttling so failed attempts count only after the upstream rejects them.
+    fn source_blocked(&self, bucket: &str, source: &str, limit: u32) -> bool {
+        let window = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() / 60)
+            .unwrap_or(0);
+        let Ok(mut limits) = self.source_rate.lock() else {
+            return true;
+        };
+        if limits.len() > 1024 {
+            limits.retain(|_, (w, _)| *w == window);
+        }
+        limits
+            .get(&(bucket.to_string(), source.to_string()))
+            .is_some_and(|(w, count)| *w == window && *count >= limit)
+    }
+
+    /// Record one failed `/token` request against its source address.
+    fn note_source(&self, bucket: &str, source: &str) {
+        let window = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() / 60)
+            .unwrap_or(0);
+        let Ok(mut limits) = self.source_rate.lock() else {
+            return;
+        };
+        if limits.len() > 1024 {
+            limits.retain(|_, (w, _)| *w == window);
+        }
+        let entry = limits
+            .entry((bucket.to_string(), source.to_string()))
+            .or_insert((window, 0));
+        if entry.0 != window {
+            *entry = (window, 0);
+        }
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    fn is_known_token_client(&self, client_id: &str) -> bool {
+        client_id == self.cfg.oauth_client_id
+            || self
+                .cfg
+                .agent_clients
+                .iter()
+                .any(|(name, _)| name == client_id)
     }
 }
 
@@ -603,41 +670,139 @@ pub async fn authorize_login_redirect(
     next.run(req).await
 }
 
-/// Per-source fixed-window limit for the sensitive OAuth routes. The service
-/// listens on loopback behind Caddy, which appends the client address to
+/// Fixed-window limits for the sensitive OAuth routes. The service listens on
+/// loopback behind Caddy, which appends the client address to
 /// `X-Forwarded-For`; the last entry is the address Caddy saw.
+///
+/// `POST /login` and failed `/token` requests stay at 10/minute per source
+/// address. Requests to `/token` that name a registered client are also
+/// counted per client (30/minute), so many agents sharing one egress address
+/// do not consume each other's budget. Only upstream 4xx rejections consume
+/// the per-source failure budget, not successful grants.
 pub async fn limit_sensitive_routes(
     State(ctx): State<Arc<OAuthContext>>,
     req: Request,
     next: Next,
 ) -> AxumResponse {
-    let bucket = match (req.uri().path(), req.method().as_str()) {
-        ("/login", "POST") => Some("login"),
-        ("/token", _) => Some("token"),
-        _ => None,
-    };
-    if let Some(bucket) = bucket {
+    let path = req.uri().path().to_string();
+    if path == "/login" && req.method().as_str() == "POST" {
         let source = source_key(req.headers());
-        if !ctx.allow_source(bucket, &source, SENSITIVE_ROUTE_LIMIT) {
+        if !ctx.allow_source("login", &source, SENSITIVE_ROUTE_LIMIT) {
             ctx.audit
-                .event("rate_limit", serde_json::json!({ "route": bucket }));
-            let mut resp = if bucket == "login" {
-                html(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "<p>Too many requests. Try again later.</p>".into(),
-                )
-            } else {
-                json_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    serde_json::json!({ "error": "rate_limited" }).to_string(),
-                )
-            };
+                .event("rate_limit", serde_json::json!({ "route": "login" }));
+            let mut resp = html(
+                StatusCode::TOO_MANY_REQUESTS,
+                "<p>Too many requests. Try again later.</p>".into(),
+            );
             resp.headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
             return resp;
         }
+        return next.run(req).await;
     }
+
+    if path == "/token" {
+        let source = source_key(req.headers());
+        if ctx.source_blocked("token_fail", &source, SENSITIVE_ROUTE_LIMIT) {
+            ctx.audit
+                .event("rate_limit", serde_json::json!({ "route": "token" }));
+            return token_rate_limited();
+        }
+        let (req, client_id) = match buffer_token_request(req).await {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+        if let Some(id) = client_id
+            .as_deref()
+            .filter(|id| ctx.is_known_token_client(id))
+        {
+            if !ctx.allow_source("token_client", id, TOKEN_CLIENT_LIMIT) {
+                ctx.audit
+                    .event("rate_limit", serde_json::json!({ "route": "token" }));
+                return token_rate_limited();
+            }
+        }
+        let resp = next.run(req).await;
+        if resp.status().is_client_error() && resp.status() != StatusCode::TOO_MANY_REQUESTS {
+            ctx.note_source("token_fail", &source);
+        }
+        return resp;
+    }
+
     next.run(req).await
+}
+
+fn token_rate_limited() -> AxumResponse {
+    let mut resp = json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({ "error": "rate_limited" }).to_string(),
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+    resp
+}
+
+/// Read the token request body so the client id can be counted per client,
+/// then hand the request on unchanged.
+async fn buffer_token_request(req: Request) -> Result<(Request, Option<String>), AxumResponse> {
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, 256 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "invalid_request" }).to_string(),
+            ))
+        }
+    };
+    let client_id = token_client_id(&parts.headers, &bytes);
+    Ok((Request::from_parts(parts, Body::from(bytes)), client_id))
+}
+
+/// Client id from a token request. Prefers HTTP Basic (RFC 6749 client_id is
+/// form-urlencoded in the username), then the form body's `client_id` field.
+fn token_client_id(headers: &HeaderMap, body: &Bytes) -> Option<String> {
+    if let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = value.trim();
+        if let Some(encoded) = trimmed
+            .strip_prefix("Basic ")
+            .or_else(|| trimmed.strip_prefix("basic "))
+        {
+            if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
+                if let Ok(text) = String::from_utf8(raw) {
+                    if let Some((user, _)) = text.split_once(':') {
+                        if !user.is_empty() {
+                            let decoded =
+                                url::form_urlencoded::parse(format!("u={user}").as_bytes())
+                                    .next()
+                                    .map(|(_, v)| v.into_owned())
+                                    .unwrap_or_else(|| user.to_string());
+                            if !decoded.is_empty() {
+                                return Some(decoded);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let is_form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';').next().unwrap_or("").trim() == "application/x-www-form-urlencoded"
+        });
+    if is_form {
+        for (k, v) in url::form_urlencoded::parse(body) {
+            if k == "client_id" && !v.is_empty() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
 }
 
 fn source_key(headers: &HeaderMap) -> String {
@@ -669,7 +834,7 @@ fn source_key(headers: &HeaderMap) -> String {
 /// tools/list, needs a live OAuth access token for the configured client.
 pub async fn require_bearer(
     State(ctx): State<Arc<OAuthContext>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> AxumResponse {
     let Some(token) = bearer_token(req.headers()) else {
@@ -703,6 +868,8 @@ pub async fn require_bearer(
                 && (record.resource.is_empty()
                     || record.resource.iter().any(|r| r == &ctx.cfg.resource_url())) =>
         {
+            req.extensions_mut()
+                .insert(McpClientIdentity(record.client_id.as_str().to_string()));
             next.run(req).await
         }
         Ok(_) => {
@@ -874,6 +1041,90 @@ mod tests {
         headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.10"));
         headers.remove("x-forwarded-for");
         assert_eq!(source_key(&headers), "203.0.113.10");
+    }
+
+    #[test]
+    fn token_client_id_reads_basic_then_form() {
+        let mut headers = HeaderMap::new();
+        let basic = base64::engine::general_purpose::STANDARD.encode("agent%2Dcomms:secret:extra");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {basic}")).unwrap(),
+        );
+        assert_eq!(
+            token_client_id(&headers, &Bytes::from_static(b"")).as_deref(),
+            Some("agent-comms")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        assert_eq!(
+            token_client_id(
+                &headers,
+                &Bytes::from_static(b"grant_type=client_credentials&client_id=rPBX")
+            )
+            .as_deref(),
+            Some("rPBX")
+        );
+        assert_eq!(token_client_id(&HeaderMap::new(), &Bytes::new()), None);
+    }
+
+    #[tokio::test]
+    async fn token_limits_are_per_client_and_failures_per_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(Config {
+            vault_path: dir.path().join("test.vault"),
+            key_file: dir.path().join("test.key"),
+            bind: "127.0.0.1:8791".parse().unwrap(),
+            public_url: "https://mcp.example.test".to_string(),
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            oauth_client_id: "grok-bot".to_string(),
+            oauth_client_secret: "g".repeat(32),
+            agent_clients: vec![
+                ("alice".to_string(), "a".repeat(32)),
+                ("bob".to_string(), "b".repeat(32)),
+            ],
+            oauth_redirect_uris: vec!["http://127.0.0.1:8787/callback".to_string()],
+            operator_name: "operator".to_string(),
+            operator_password_hash: "$argon2id$test".to_string(),
+            oauth_db: dir.path().join("oauth.sqlite"),
+            audit_log: None,
+            author: "Grok Bot".to_string(),
+            sync_read_max_age: Duration::from_secs(30),
+            notify_quiet: Duration::from_secs(90),
+            notify_max_hold: Duration::from_secs(600),
+            notify: None,
+        });
+        let storage = SqliteStorage::open(&cfg.oauth_db).unwrap();
+        let (ctx, _router) = build_oauth(
+            Arc::clone(&cfg),
+            storage,
+            Arc::new(AuditLog::new(None).unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(ctx.is_known_token_client("grok-bot"));
+        assert!(ctx.is_known_token_client("alice"));
+        assert!(!ctx.is_known_token_client("rogue"));
+
+        // Successful grants are counted per client even behind one shared source.
+        for _ in 0..TOKEN_CLIENT_LIMIT {
+            assert!(ctx.allow_source("token_client", "alice", TOKEN_CLIENT_LIMIT));
+        }
+        assert!(!ctx.allow_source("token_client", "alice", TOKEN_CLIENT_LIMIT));
+        assert!(ctx.allow_source("token_client", "bob", TOKEN_CLIENT_LIMIT));
+
+        // Failed attempts are counted per source and block after the limit.
+        let source = "203.33.246.55";
+        for _ in 0..SENSITIVE_ROUTE_LIMIT {
+            assert!(!ctx.source_blocked("token_fail", source, SENSITIVE_ROUTE_LIMIT));
+            ctx.note_source("token_fail", source);
+        }
+        assert!(ctx.source_blocked("token_fail", source, SENSITIVE_ROUTE_LIMIT));
+        assert!(!ctx.source_blocked("token_fail", "203.0.113.9", SENSITIVE_ROUTE_LIMIT));
     }
 
     #[test]

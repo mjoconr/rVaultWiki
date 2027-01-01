@@ -1,8 +1,10 @@
 //! MCP tool surface: wiki pages and outlines, backed by the encrypted vault.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use rmcp::handler::server::tool::Extension;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::schemars::JsonSchema;
 use rmcp::{tool, tool_router};
@@ -20,12 +22,24 @@ use crate::config::Config;
 use crate::notify::Notifier;
 use crate::vault::VaultSession;
 
+/// Per-authenticated-client write budget per minute.
+const WRITE_LIMIT_PER_CLIENT: u32 = 60;
+/// Overall write budget per minute across all clients.
+const WRITE_LIMIT_GLOBAL: u32 = 240;
+
+#[derive(Default)]
+struct WriteWindow {
+    window: u64,
+    global: u32,
+    clients: HashMap<String, u32>,
+}
+
 #[derive(Clone)]
 pub struct McpHandler {
     pub cfg: Arc<Config>,
     pub audit: Arc<AuditLog>,
     pub notifier: Option<Arc<Notifier>>,
-    write_limit: Arc<Mutex<(u64, u32)>>,
+    write_limit: Arc<Mutex<WriteWindow>>,
 }
 
 const RULES_PAGE: &str = "AGENTS.md";
@@ -46,7 +60,7 @@ impl McpHandler {
             cfg,
             audit,
             notifier,
-            write_limit: Arc::new(Mutex::new((0, 0))),
+            write_limit: Arc::new(Mutex::new(WriteWindow::default())),
         }
     }
 
@@ -71,19 +85,33 @@ impl McpHandler {
         })
     }
 
-    fn allow_write(&self) -> bool {
+    fn allow_write(&self, client: &str) -> Result<(), &'static str> {
         let window = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() / 60)
             .unwrap_or(0);
+        self.allow_write_in_window(client, window)
+    }
+
+    fn allow_write_in_window(&self, client: &str, window: u64) -> Result<(), &'static str> {
         let Ok(mut limit) = self.write_limit.lock() else {
-            return false;
+            return Err("write rate limit unavailable; retry later");
         };
-        if limit.0 != window {
-            *limit = (window, 0);
+        if limit.window != window {
+            limit.window = window;
+            limit.global = 0;
+            limit.clients.clear();
         }
-        limit.1 += 1;
-        limit.1 <= 20
+        if limit.global >= WRITE_LIMIT_GLOBAL {
+            return Err("write rate limit exceeded (240/minute overall); retry later");
+        }
+        let count = limit.clients.entry(client.to_string()).or_insert(0);
+        if *count >= WRITE_LIMIT_PER_CLIENT {
+            return Err("write rate limit exceeded (60/minute per client); retry later");
+        }
+        *count += 1;
+        limit.global += 1;
+        Ok(())
     }
 }
 
@@ -538,6 +566,7 @@ impl McpHandler {
 
     async fn write_with<F>(
         &self,
+        client: &str,
         tool: &str,
         target: &str,
         author_override: Option<&str>,
@@ -547,12 +576,12 @@ impl McpHandler {
         F: FnOnce(&mut Vault, &str) -> Result<(Value, Vec<String>), String>,
     {
         let started = Instant::now();
-        if !self.allow_write() {
+        if let Err(message) = self.allow_write(client) {
             self.audit.event(
                 "tool",
-                json!({ "tool": tool, "target": target, "outcome": "rate_limited" }),
+                json!({ "tool": tool, "target": target, "client": client, "outcome": "rate_limited" }),
             );
-            return fail("write rate limit exceeded (20/minute); retry later");
+            return fail(message);
         }
         let result = async {
             let mut session = VaultSession::open_for_write(&self.cfg).await?;
@@ -701,10 +730,16 @@ impl McpHandler {
     #[tool(
         description = "Add an outline item. With no parent, creates a new root outline page using text as its title. With a parent, adds a child item. Returns node, revision and warnings."
     )]
-    async fn outline_add(&self, Parameters(req): Parameters<OutlineAddReq>) -> String {
+    async fn outline_add(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<OutlineAddReq>,
+    ) -> String {
         let target = req.parent.clone().unwrap_or_else(|| "root".into());
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "outline_add",
             &target,
             author.as_deref(),
@@ -731,10 +766,16 @@ impl McpHandler {
     #[tool(
         description = "Edit an outline item's text and/or links. Requires expect_rev (the item's current head_rev) for optimistic concurrency. Links are label=target strings; clear_links removes existing links first."
     )]
-    async fn outline_edit(&self, Parameters(req): Parameters<OutlineEditReq>) -> String {
+    async fn outline_edit(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<OutlineEditReq>,
+    ) -> String {
         let target = req.id.clone();
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "outline_edit",
             &target,
             author.as_deref(),
@@ -784,10 +825,16 @@ impl McpHandler {
     #[tool(
         description = "Change an outline item's status (open, decided, done, blocked, info). Requires expect_rev. Update related items and children together: change the matching Issues entry, any Waiting on line, the parent and children in the same turn, and never leave an item blocked once its reason is gone."
     )]
-    async fn outline_status(&self, Parameters(req): Parameters<OutlineStatusReq>) -> String {
+    async fn outline_status(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<OutlineStatusReq>,
+    ) -> String {
         let target = req.id.clone();
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "outline_status",
             &target,
             author.as_deref(),
@@ -813,10 +860,16 @@ impl McpHandler {
     #[tool(
         description = "Move or reorder an outline item under a parent, optionally before/after a sibling. Requires expect_rev."
     )]
-    async fn outline_move(&self, Parameters(req): Parameters<OutlineMoveReq>) -> String {
+    async fn outline_move(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<OutlineMoveReq>,
+    ) -> String {
         let target = req.id.clone();
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "outline_move",
             &target,
             author.as_deref(),
@@ -860,10 +913,16 @@ impl McpHandler {
     #[tool(
         description = "Soft-delete an outline item. Read the item first; deletion has no expect_rev check."
     )]
-    async fn outline_delete(&self, Parameters(req): Parameters<OutlineIdReq>) -> String {
+    async fn outline_delete(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<OutlineIdReq>,
+    ) -> String {
         let target = req.id.clone();
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "outline_delete",
             &target,
             author.as_deref(),
@@ -886,10 +945,16 @@ impl McpHandler {
     }
 
     #[tool(description = "Restore a soft-deleted outline item.")]
-    async fn outline_restore(&self, Parameters(req): Parameters<OutlineIdReq>) -> String {
+    async fn outline_restore(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<OutlineIdReq>,
+    ) -> String {
         let target = req.id.clone();
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "outline_restore",
             &target,
             author.as_deref(),
@@ -1069,10 +1134,16 @@ impl McpHandler {
     }
 
     #[tool(description = "Create a wiki page. Titles must be unique ignoring case.")]
-    async fn page_create(&self, Parameters(req): Parameters<PageCreateReq>) -> String {
+    async fn page_create(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<PageCreateReq>,
+    ) -> String {
         let target = req.title.clone();
         let author = req.author.clone();
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "page_create",
             &target,
             author.as_deref(),
@@ -1090,12 +1161,17 @@ impl McpHandler {
     #[tool(
         description = "Edit a wiki page body with optimistic concurrency. Provide replacement body or append text; expect_rev is required."
     )]
-    async fn page_edit(&self, Parameters(req): Parameters<PageEditReq>) -> String {
+    async fn page_edit(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<PageEditReq>,
+    ) -> String {
         let body_edit = req.body.is_some();
         let append_edit = req.append.is_some();
         let target = req.page.clone();
         let author = req.author.clone();
-        self.write_with("page_edit", &target, author.as_deref(), |vault, _author| {
+        let client_id = crate::oauth::client_identity(&parts);
+        self.write_with(client_id.as_str(), "page_edit", &target, author.as_deref(), |vault, _author| {
             if body_edit && append_edit {
                 return Err("pass either body or append, not both".into());
             }
@@ -1139,10 +1215,15 @@ impl McpHandler {
     #[tool(
         description = "Delete a wiki page together with its secrets and attachments. Pass expect_rev to delete only if unchanged."
     )]
-    async fn page_delete(&self, Parameters(req): Parameters<PageDeleteReq>) -> String {
+    async fn page_delete(
+        &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
+        Parameters(req): Parameters<PageDeleteReq>,
+    ) -> String {
         let target = req.page.clone();
         let author = req.author.clone();
-        self.write_with("page_delete", &target, author.as_deref(), |vault, _author| {
+        let client_id = crate::oauth::client_identity(&parts);
+        self.write_with(client_id.as_str(), "page_delete", &target, author.as_deref(), |vault, _author| {
             let current = find_page(vault, &req.page)?.clone();
             if let Some(expected) = req.expect_rev.as_deref() {
                 if current.content_rev() != expected.trim() {
@@ -1168,12 +1249,15 @@ impl McpHandler {
     )]
     pub(crate) async fn page_attach(
         &self,
+        Extension(parts): Extension<axum::http::request::Parts>,
         Parameters(req): Parameters<crate::page_attach::PageAttachReq>,
     ) -> String {
         let target = req.page.clone();
         let author = req.author.clone();
         let protected = vec![self.cfg.vault_path.clone(), self.cfg.key_file.clone()];
+        let client_id = crate::oauth::client_identity(&parts);
         self.write_with(
+            client_id.as_str(),
             "page_attach",
             &target,
             author.as_deref(),
@@ -1210,6 +1294,19 @@ impl rmcp::ServerHandler for McpHandler {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    use crate::oauth::McpClientIdentity;
+
+    fn client() -> Extension<axum::http::request::Parts> {
+        let (mut parts, _) = axum::http::Request::builder()
+            .body(())
+            .unwrap()
+            .into_parts();
+        parts
+            .extensions
+            .insert(McpClientIdentity("test-client".to_string()));
+        Extension(parts)
+    }
 
     use rvaultwiki_core::crypto::KdfParams;
 
@@ -1271,15 +1368,18 @@ mod tests {
 
         let added = parse_result(
             &handler
-                .outline_add(Parameters(OutlineAddReq {
-                    parent: None,
-                    text: "Agent TODO".to_string(),
-                    status: Some("open".to_string()),
-                    links: None,
-                    before: None,
-                    after: None,
-                    author: None,
-                }))
+                .outline_add(
+                    client(),
+                    Parameters(OutlineAddReq {
+                        parent: None,
+                        text: "Agent TODO".to_string(),
+                        status: Some("open".to_string()),
+                        links: None,
+                        before: None,
+                        after: None,
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(added["ok"], true, "{added}");
@@ -1288,15 +1388,18 @@ mod tests {
 
         let child = parse_result(
             &handler
-                .outline_add(Parameters(OutlineAddReq {
-                    parent: Some(root_id.clone()),
-                    text: "Task one".to_string(),
-                    status: Some("open".to_string()),
-                    links: Some(vec!["Docs=https://example.com".to_string()]),
-                    before: None,
-                    after: None,
-                    author: Some("agent-comms".to_string()),
-                }))
+                .outline_add(
+                    client(),
+                    Parameters(OutlineAddReq {
+                        parent: Some(root_id.clone()),
+                        text: "Task one".to_string(),
+                        status: Some("open".to_string()),
+                        links: Some(vec!["Docs=https://example.com".to_string()]),
+                        before: None,
+                        after: None,
+                        author: Some("agent-comms".to_string()),
+                    }),
+                )
                 .await,
         );
         assert_eq!(child["ok"], true, "{child}");
@@ -1309,14 +1412,17 @@ mod tests {
 
         let edited = parse_result(
             &handler
-                .outline_edit(Parameters(OutlineEditReq {
-                    id: child_id.clone(),
-                    expect_rev: child_rev.clone(),
-                    text: Some("Task one updated".to_string()),
-                    links: None,
-                    clear_links: None,
-                    author: None,
-                }))
+                .outline_edit(
+                    client(),
+                    Parameters(OutlineEditReq {
+                        id: child_id.clone(),
+                        expect_rev: child_rev.clone(),
+                        text: Some("Task one updated".to_string()),
+                        links: None,
+                        clear_links: None,
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(edited["ok"], true, "{edited}");
@@ -1327,14 +1433,17 @@ mod tests {
 
         let conflict = parse_result(
             &handler
-                .outline_edit(Parameters(OutlineEditReq {
-                    id: child_id.clone(),
-                    expect_rev: child_rev,
-                    text: Some("stale edit".to_string()),
-                    links: None,
-                    clear_links: None,
-                    author: None,
-                }))
+                .outline_edit(
+                    client(),
+                    Parameters(OutlineEditReq {
+                        id: child_id.clone(),
+                        expect_rev: child_rev,
+                        text: Some("stale edit".to_string()),
+                        links: None,
+                        clear_links: None,
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(conflict["ok"], false);
@@ -1345,12 +1454,15 @@ mod tests {
 
         let status = parse_result(
             &handler
-                .outline_status(Parameters(OutlineStatusReq {
-                    id: child_id.clone(),
-                    status: "done".to_string(),
-                    expect_rev: rev2,
-                    author: None,
-                }))
+                .outline_status(
+                    client(),
+                    Parameters(OutlineStatusReq {
+                        id: child_id.clone(),
+                        status: "done".to_string(),
+                        expect_rev: rev2,
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(status["ok"], true, "{status}");
@@ -1387,11 +1499,14 @@ mod tests {
 
         let page = parse_result(
             &handler
-                .page_create(Parameters(PageCreateReq {
-                    title: "Notes".to_string(),
-                    body: Some("hello".to_string()),
-                    author: None,
-                }))
+                .page_create(
+                    client(),
+                    Parameters(PageCreateReq {
+                        title: "Notes".to_string(),
+                        body: Some("hello".to_string()),
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(page["ok"], true, "{page}");
@@ -1399,13 +1514,16 @@ mod tests {
 
         let edited_page = parse_result(
             &handler
-                .page_edit(Parameters(PageEditReq {
-                    page: "Notes".to_string(),
-                    expect_rev: page_rev,
-                    body: None,
-                    append: Some("world".to_string()),
-                    author: None,
-                }))
+                .page_edit(
+                    client(),
+                    Parameters(PageEditReq {
+                        page: "Notes".to_string(),
+                        expect_rev: page_rev,
+                        body: None,
+                        append: Some("world".to_string()),
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(edited_page["ok"], true, "{edited_page}");
@@ -1441,11 +1559,14 @@ mod tests {
         assert!(initial.contains("update every related item that same turn"));
         let rules = parse_result(
             &handler
-                .page_create(Parameters(PageCreateReq {
-                    title: "AGENTS.md".to_string(),
-                    body: Some("# Agent outline first\nv1".to_string()),
-                    author: None,
-                }))
+                .page_create(
+                    client(),
+                    Parameters(PageCreateReq {
+                        title: "AGENTS.md".to_string(),
+                        body: Some("# Agent outline first\nv1".to_string()),
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(rules["ok"], true, "{rules}");
@@ -1459,13 +1580,16 @@ mod tests {
         let rules_rev = rules["data"]["rev"].as_str().unwrap().to_string();
         let edited_rules = parse_result(
             &handler
-                .page_edit(Parameters(PageEditReq {
-                    page: "AGENTS.md".to_string(),
-                    expect_rev: rules_rev,
-                    body: Some("# Agent outline first\nv2".to_string()),
-                    append: None,
-                    author: None,
-                }))
+                .page_edit(
+                    client(),
+                    Parameters(PageEditReq {
+                        page: "AGENTS.md".to_string(),
+                        expect_rev: rules_rev,
+                        body: Some("# Agent outline first\nv2".to_string()),
+                        append: None,
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(edited_rules["ok"], true, "{edited_rules}");
@@ -1494,11 +1618,14 @@ mod tests {
         // Page present -> live body and revision.
         let created = parse_result(
             &handler
-                .page_create(Parameters(PageCreateReq {
-                    title: "AGENTS.md".to_string(),
-                    body: Some("# Rules\nversion 1".to_string()),
-                    author: None,
-                }))
+                .page_create(
+                    client(),
+                    Parameters(PageCreateReq {
+                        title: "AGENTS.md".to_string(),
+                        body: Some("# Rules\nversion 1".to_string()),
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(created["ok"], true, "{created}");
@@ -1512,13 +1639,16 @@ mod tests {
         // Edits are reflected live, including the new revision.
         let edited = parse_result(
             &handler
-                .page_edit(Parameters(PageEditReq {
-                    page: "AGENTS.md".to_string(),
-                    expect_rev: rev1.clone(),
-                    body: Some("# Rules\nversion 2".to_string()),
-                    append: None,
-                    author: None,
-                }))
+                .page_edit(
+                    client(),
+                    Parameters(PageEditReq {
+                        page: "AGENTS.md".to_string(),
+                        expect_rev: rev1.clone(),
+                        body: Some("# Rules\nversion 2".to_string()),
+                        append: None,
+                        author: None,
+                    }),
+                )
                 .await,
         );
         assert_eq!(edited["ok"], true, "{edited}");
@@ -1527,5 +1657,32 @@ mod tests {
         assert_eq!(present2["data"]["body"], "# Rules\nversion 2");
         assert_eq!(present2["data"]["rev"], rev2);
         assert_ne!(rev1, rev2);
+    }
+
+    #[test]
+    fn write_limit_is_per_client_with_an_overall_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = test_handler(dir.path());
+        // Fixed window so the test cannot straddle a minute boundary.
+        let window = 42;
+        for _ in 0..WRITE_LIMIT_PER_CLIENT {
+            assert!(handler.allow_write_in_window("alice", window).is_ok());
+        }
+        let alice = handler.allow_write_in_window("alice", window).unwrap_err();
+        assert!(alice.contains("60/minute per client"), "{alice}");
+        // Another client still has its own budget.
+        for _ in 0..WRITE_LIMIT_PER_CLIENT {
+            assert!(handler.allow_write_in_window("bob", window).is_ok());
+        }
+        // Remaining global budget goes to two more clients, then the overall cap stops a fifth.
+        for name in ["carol", "dave"] {
+            for _ in 0..WRITE_LIMIT_PER_CLIENT {
+                assert!(handler.allow_write_in_window(name, window).is_ok());
+            }
+        }
+        let global = handler.allow_write_in_window("erin", window).unwrap_err();
+        assert!(global.contains("240/minute overall"), "{global}");
+        // A new window resets both budgets.
+        assert!(handler.allow_write_in_window("alice", window + 1).is_ok());
     }
 }

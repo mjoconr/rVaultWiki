@@ -58,7 +58,7 @@ Set the resulting PHC string (starting `$argon2`) as `RVAULTWIKI_MCP_OPERATOR_PA
 | `RVAULTWIKI_MCP_NOTIFY_QUIET_SECS` | Per-outline quiet window before dispatching a combined outline-change notice (default `90`) |
 | `RVAULTWIKI_MCP_NOTIFY_MAX_HOLD_SECS` | Maximum time a notice may be held by continuous edits or an active editing lease (default `600`) |
 
-Limits: MCP request bodies are capped at 30 MiB (raised from 256 KiB so page_attach can take a file of up to 20 MB sent as base64), Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute. `POST /login` and `/token` are limited to 10/minute per source address, and failed operator sign-ins are tracked per source address (20 failures / 15 minutes locks out only that source), using the last `X-Forwarded-For` entry set by the reverse proxy.
+Limits: MCP request bodies are capped at 30 MiB (raised from 256 KiB so page_attach can take a file of up to 20 MB sent as base64), Bearer-authenticated MCP requests at 120/minute per token, and write tools at 60/minute per authenticated OAuth client with an overall ceiling of 240/minute across all clients. `POST /login` and failed `/token` requests are limited to 10/minute per source address; token requests naming a registered client are counted per client at 30/minute so agents sharing one egress address do not exhaust each other's budget. Failed operator sign-ins are tracked per source address (20 failures / 15 minutes locks out only that source), using the last `X-Forwarded-For` entry set by the reverse proxy.
 
 A variable ending `_FILE` names a file whose trimmed contents are used instead of the variable value, so secrets can be delivered as files without entering the environment.
 
