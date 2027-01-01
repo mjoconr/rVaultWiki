@@ -38,6 +38,15 @@ impl McpHandler {
         }
     }
 
+    /// MCP server instructions come from the wiki page `AGENTS.md` in the
+    /// vault, so the operator can update client guidance from the app/wiki.
+    pub fn instructions(&self) -> Option<String> {
+        crate::vault::read_page_body(&self.cfg.vault_path, &self.cfg.key_file, "AGENTS.md")
+            .ok()
+            .flatten()
+            .filter(|body| !body.trim().is_empty())
+    }
+
     fn allow_write(&self) -> bool {
         let window = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -553,7 +562,7 @@ impl McpHandler {
     }
 }
 
-#[tool_router(server_handler)]
+#[tool_router]
 impl McpHandler {
     #[tool(
         description = "Report rVaultWiki MCP vault name, page and outline counts, sync status and configured author. Never returns secrets or key material."
@@ -1044,6 +1053,25 @@ impl McpHandler {
     }
 }
 
+#[rmcp::tool_handler]
+impl rmcp::ServerHandler for McpHandler {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        let mut info = rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+        .with_server_info(rmcp::model::Implementation::new(
+            "rvaultwiki-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ));
+        if let Some(instructions) = self.instructions() {
+            info = info.with_instructions(instructions);
+        }
+        info
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,5 +1286,44 @@ mod tests {
         );
         assert_eq!(search["ok"], true, "{search}");
         assert!(!search["data"]["pages"].as_array().unwrap().is_empty());
+
+        // MCP initialize instructions come from the wiki page AGENTS.md and
+        // follow edits in the vault.
+        assert!(rmcp::ServerHandler::get_info(&handler)
+            .instructions
+            .is_none());
+        let rules = parse_result(
+            &handler
+                .page_create(Parameters(PageCreateReq {
+                    title: "AGENTS.md".to_string(),
+                    body: Some("# Agent outline first\nv1".to_string()),
+                }))
+                .await,
+        );
+        assert_eq!(rules["ok"], true, "{rules}");
+        assert_eq!(
+            rmcp::ServerHandler::get_info(&handler)
+                .instructions
+                .as_deref(),
+            Some("# Agent outline first\nv1")
+        );
+        let rules_rev = rules["data"]["rev"].as_str().unwrap().to_string();
+        let edited_rules = parse_result(
+            &handler
+                .page_edit(Parameters(PageEditReq {
+                    page: "AGENTS.md".to_string(),
+                    expect_rev: rules_rev,
+                    body: Some("# Agent outline first\nv2".to_string()),
+                    append: None,
+                }))
+                .await,
+        );
+        assert_eq!(edited_rules["ok"], true, "{edited_rules}");
+        assert_eq!(
+            rmcp::ServerHandler::get_info(&handler)
+                .instructions
+                .as_deref(),
+            Some("# Agent outline first\nv2")
+        );
     }
 }

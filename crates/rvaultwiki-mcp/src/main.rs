@@ -33,6 +33,7 @@ use crate::config::Config;
 use crate::mcp::McpHandler;
 use crate::notify::Notifier;
 use crate::store::SqliteStorage;
+use crate::vault::VaultSession;
 
 #[derive(Parser)]
 #[command(
@@ -128,6 +129,25 @@ async fn run(cli: Cli) -> Result<(), String> {
             Arc::clone(&oauth_ctx),
             oauth::authorize_login_redirect,
         ));
+
+    // Keep the local copy fresh so the `AGENTS.md` wiki page (served as MCP
+    // initialize instructions) and cached reads follow wiki/app edits without
+    // requiring a tool call first.
+    {
+        let sync_cfg = Arc::clone(&cfg);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            loop {
+                ticker.tick().await;
+                if let Ok(session) = VaultSession::open_for_manual_sync(&sync_cfg).await {
+                    let (_report, warning) = session.sync_explicit().await;
+                    if let Some(warning) = warning {
+                        eprintln!("rvaultwiki-mcp: background sync: {warning}");
+                    }
+                }
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(cfg.bind)
         .await

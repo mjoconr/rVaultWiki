@@ -69,6 +69,19 @@ METHOD\nPATH\nTIMESTAMP\nSHA256(body)\nEVENT_ID
 
 sent as `X-Key-Id`, `X-Timestamp`, `X-Event-Id` and `X-Signature` (lowercase hex HMAC-SHA256). Notifications are coalesced per outline for 5 minutes in the client; the receiver is expected to enforce its own limits and owner mapping.
 
+## Client instructions from the vault (`AGENTS.md`)
+
+If the vault contains a wiki page named **`AGENTS.md`**, its Markdown body is returned as the MCP **`instructions`** field on `initialize`. This is the server's usage guide for connected clients, and it is editable from the wiki/app like any other page: change the `AGENTS.md` page, sync, and new/reconnecting MCP clients receive the updated instructions. The server keeps its local vault copy fresh with a background sync every 30 seconds.
+
+A typical agent workflow for this vault, and the content kept in `AGENTS.md`, is:
+
+- Each assistant keeps one encrypted outline titled **`Agent – <agent name>`**; it is the first place to look for current work and the record to update as work happens.
+- On each turn, read the outline (or `changes_since` / `outline_read` and the saved cursor) before acting. The useful sections are Notes, To-do, Issues, Today, Design & Specifications and Commands.
+- Update the outline before the final reply on any turn where something was done, changed, decided, started or learned: add open work under To-do, mark completed work done, add a dated line under Today, record decisions under Design, and mark blocked items with who/what they wait on.
+- Keep items short (one fact, action or question, roughly 25 words), use one item per fact, and never put passwords, tokens, keys or personal details in outline text; use the sealed-secret flow instead.
+- Every outline write records the configured MCP author label (`RVAULTWIKI_MCP_AUTHOR`) and requires the current `head_rev` (`expect_rev`); on a revision conflict, re-read the item and retry.
+- When updating an outline that belongs to an agent, that agent's outline root ID can be mapped to its duty session in the notifier configuration so update notifications wake only the owner.
+
 ## Tools
 
 Fixed allow-listed surface; no secret drawer access, sealed-secret unsealing, key export, password change, sync-token access, attachments-as-files or shell access.

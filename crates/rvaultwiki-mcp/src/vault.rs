@@ -100,6 +100,22 @@ pub struct VaultSession {
     _lock: VaultLock,
 }
 
+/// Read a wiki page body from the local vault copy without syncing (used for
+/// MCP server instructions). Returns `Ok(None)` when the page does not exist.
+pub fn read_page_body(
+    vault_path: &Path,
+    key_file: &Path,
+    title: &str,
+) -> Result<Option<String>, String> {
+    let lock = VaultLock::acquire(vault_path)?;
+    let key = read_key_file(key_file)?;
+    let vault = Vault::open_with_key(vault_path, &key).map_err(|e| e.to_string())?;
+    let body = vault.page_by_name(title).map(|p| p.body_md.clone());
+    drop(vault);
+    drop(lock);
+    Ok(body)
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
     Read,
