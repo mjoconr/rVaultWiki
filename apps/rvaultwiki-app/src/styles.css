@@ -698,6 +698,7 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 }
 
 .outline-title-group {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1691,19 +1692,31 @@ body.outline-dragging { cursor: grabbing; user-select: none; -webkit-user-select
   vertical-align: middle;
 }
 .outline-updates-pill {
-  position: sticky;
-  top: 6px;
-  z-index: 5;
+  position: absolute;
+  top: 0;
+  left: 0;
   display: block;
-  margin: 6px auto;
-  padding: 3px 12px;
+  height: 20px;
+  min-height: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 0 10px;
   border: 1px solid #2f6fd6;
   border-radius: 999px;
   background: #eaf1fc;
   color: #1d4f9c;
   font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
 }
+.outline-updates-compact { display: none; }
+.outline-updates-pill.is-compact .outline-updates-full { display: none; }
+.outline-updates-pill.is-compact .outline-updates-compact { display: inline; }
+.outline-updates-pill.is-compact { padding: 0 6px; }
+html.phone-layout .outline-updates-pill { padding: 0 6px; }
 
 
 /* ---------- reordering outlines and tabs ---------- */
