@@ -34,7 +34,9 @@ import { VideoLinkDialog } from "./components/VideoLinkDialog";
 import { fileKind, formatSize, videoLinkMarkdown, videoTooLarge } from "./lib/attachmentLimits";
 import { preparePicture } from "./lib/shrinkImage";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
-import { OutlineView } from "./components/OutlineView";
+import { OutlineView, showOutlineItem } from "./components/OutlineView";
+import { FindBar } from "./components/FindBar";
+import { FindButton } from "./components/FindButton";
 import { PageView } from "./components/PageView";
 import { SecretsDrawer, type CandidateReview, type NewSecretDraft } from "./components/SecretsDrawer";
 import { QuickSecretDialog, headingAbove, userBefore, type QuickSecretRequest } from "./components/QuickSecret";
@@ -301,6 +303,58 @@ export default function App() {
   const [unreadableDismissed, setUnreadableDismissed] = useState("");
 
   const editor = useRef<EditorHandle>(null);
+  const [findBar, setFindBar] = useState({ open: false, nonce: 0, initial: "" });
+  const findQuery = useRef("");
+  const findContext = useRef<{ key: string | null }>({ key: null });
+  const findReturnFocus = useRef<HTMLElement | null>(null);
+  const openFind = useCallback(() => {
+    if (!findContext.current.key) return;
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let selected = "";
+    if (active && !active.closest(".find-bar")) {
+      findReturnFocus.current = active.closest(".toolbar .search") ? null : active;
+      if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
+        try {
+          selected = active.value.slice(active.selectionStart ?? 0, active.selectionEnd ?? 0);
+        } catch {
+          selected = "";
+        }
+      } else {
+        selected = window.getSelection()?.toString() ?? "";
+      }
+    }
+    if (selected.length > 200 || /[\r\n]/.test(selected) || active?.closest(".toolbar .search")) selected = "";
+    setFindBar((f) => {
+      if (!f.open) findQuery.current = selected;
+      return { open: true, nonce: f.nonce + 1, initial: f.open ? f.initial : selected };
+    });
+  }, []);
+  const closeFind = useCallback(() => {
+    setFindBar((f) => ({ ...f, open: false, initial: "" }));
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest(".find-bar")) active.blur();
+    const previous = findReturnFocus.current;
+    findReturnFocus.current = null;
+    if (previous?.isConnected && !mobileUserAgent) previous.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!vault) {
+      setFindBar((f) => (f.open ? { ...f, open: false, initial: "" } : f));
+      return;
+    }
+    const onKey = (e: KeyboardEvent) => {
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod || e.altKey || e.shiftKey || e.isComposing || typeof e.key !== "string" || e.key.toLowerCase() !== "f") return;
+      if (isPromptDialogOpen() || document.querySelector('[aria-modal="true"]')) return;
+      if (!findContext.current.key) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openFind();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [vault, openFind]);
   /** The editor selection captured when the 🔑 toolbar button was pressed. */
   const pressedSelection = useRef<EditorSelection | null>(null);
   // Pending "jump to this secret" request from the Secrets drawer (nonce so repeats re-run).
@@ -621,8 +675,8 @@ export default function App() {
   };
 
   const openOutline = useCallback(
-    async (outlineId: string, vaultId?: string, initialTitle?: string) => {
-      if (!(await flush())) return;
+    async (outlineId: string, vaultId?: string, initialTitle?: string): Promise<boolean> => {
+      if (!(await flush())) return false;
       const key = `outline:${vaultId ?? "primary"}:${outlineId}`;
       const lookup = () => {
         const { primary, mounts } = outlineStateRef.current;
@@ -650,6 +704,7 @@ export default function App() {
       );
       pendingActiveExtraKeyRef.current = null;
       setActiveExtraKey(key);
+      return true;
     },
     [flush, refreshMountsAndOutlines],
   );
@@ -2561,6 +2616,22 @@ export default function App() {
   const wikiTabs = tabs.filter((t) => t.kind !== "outline");
   const lastOutline = extraTabs.find((t) => t.kind === "outline") ?? null;
   const viewingOutline = activeExtraTab?.kind === "outline";
+  const findViewKey = viewingOutline
+    ? activeExtraTab!.key
+    : draft
+      ? "page:" + (draft.vaultId ?? "primary") + ":" + draft.id
+      : null;
+  findContext.current = { key: findViewKey };
+  const replaceFindPage = async (expected: string, next: string) => {
+    const d = draftRef.current;
+    if (!d || draft?.id !== d.id || draft.vaultId !== d.vaultId || d.body !== expected) {
+      throw new Error("The page changed. Check the matches and try replacing again.");
+    }
+    const updated = { ...d, body: next };
+    draftRef.current = updated;
+    setDraft((cur) => (cur && cur.id === d.id && cur.vaultId === d.vaultId ? { ...cur, body: next } : cur));
+    if (!(await flush())) throw new Error("The replacement has not been saved yet. Your changes are still in the page.");
+  };
   const lastOutlineTitle = lastOutline
     ? ((lastOutline.vaultId
         ? mountedVaults.find((m) => m.shared_vault_id === lastOutline.vaultId)?.outlines
@@ -2647,6 +2718,12 @@ export default function App() {
         onHome={goHome}
         onNewPage={() => void newPage()}
         onOpen={(id) => void openPage(id)}
+        outlines={primaryOutlines}
+        onOpenOutline={(id, nodeId) => {
+          void openOutline(id).then((opened) => {
+            if (opened && nodeId) showOutlineItem(nodeId);
+          });
+        }}
         onSwitcher={() => setSwitcher(true)}
         sidebar={sidebar}
         onSidebar={setSidebar}
@@ -2697,6 +2774,24 @@ export default function App() {
         }}
         onNew={() => void newPage()}
       />
+      {findBar.open && findViewKey && (
+        <FindBar
+          key={(vault.vault_id ?? "") + ":" + findViewKey}
+          viewKey={findViewKey}
+          outline={viewingOutline}
+          body={draft?.body ?? ""}
+          preview={preview}
+          editor={editor}
+          focusNonce={findBar.nonce}
+          initialQuery={findQuery.current}
+          onQueryChange={(q) => {
+            findQuery.current = q;
+          }}
+          onClose={closeFind}
+          onShowEditor={() => setPreview(false)}
+          replacePage={replaceFindPage}
+        />
+      )}
       <div className="main">
         {sidebar && (
           <Sidebar
@@ -2731,6 +2826,7 @@ export default function App() {
           {activeExtraTab?.kind === "outline" ? (
             <OutlineView
               key={activeExtraTab.key}
+              onFind={openFind}
               seenBeforeOpen={
                 outlineVisitBaseline && outlineVisitBaseline.key === activeExtraTab.key
                   ? outlineVisitBaseline.at
@@ -2830,6 +2926,7 @@ export default function App() {
                     </button>
                   </>
                 )}
+                {phone && <FindButton onClick={openFind} />}
                 <button onClick={() => setShowProps((s) => !s)} title="Aliases & categories" className={showProps ? "active" : ""}>
                   ⋯
                 </button>

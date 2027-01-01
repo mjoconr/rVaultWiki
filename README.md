@@ -19,6 +19,7 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
   `CamelCase` and `ALLCAPS` names all work. Links are never added inside
   code, URLs or existing links. Write `[[New Page]]` to create a page when you
   click the link. Cmd/Ctrl-click follows a link in the editor.
+- **Find and replace in the current view (Cmd+F on Mac, Ctrl+F elsewhere).** The top-bar search finds every page and outline by title or contents. The separate find row under the tabs searches only the current page or outline, highlights matches and can replace one or all of them.
 - **Backlinks, full-text search and a quick switcher (Cmd/Ctrl+K).** Search
   never indexes secret values. Any secret still sitting in page text shows as `••••••`.
 - **Tabs** are for wiki pages and are remembered per computer. Wiki tabs are

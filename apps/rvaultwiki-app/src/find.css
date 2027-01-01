@@ -1,0 +1,80 @@
+/* Global search in the top bar; separate find row directly below the tabs. */
+.toolbar:not(.toolbar-phone) .search { width: 360px; min-width: 160px; flex: 0 1 360px; }
+.toolbar .search .global-search-icon {
+  position: absolute; left: 9px; top: 50%; transform: translateY(-50%);
+  display: flex; color: var(--muted); pointer-events: none;
+}
+.toolbar .search input { padding-left: 31px; border-radius: 16px; }
+.results li.selected { background: var(--accent-soft); }
+.app.phone .results li.selected { background: transparent; }
+.results .tag { white-space: nowrap; }
+
+.find-bar {
+  flex: none; display: flex; flex-direction: column; gap: 6px;
+  padding: 6px 10px; background: var(--bg); border-bottom: 1px solid var(--border);
+  color: var(--text);
+}
+.find-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.find-field { position: relative; flex: 0 1 420px; min-width: 120px; }
+.find-bar .find-field input { padding: 4px 28px 4px 8px; background: var(--panel); }
+.find-bar button { padding: 3px 9px; min-height: 28px; }
+.find-bar .find-clear {
+  position: absolute; right: 3px; top: 50%; transform: translateY(-50%);
+  border: 0; background: transparent; color: var(--muted); padding: 0 6px;
+  min-height: 22px; font-size: 18px; line-height: 1;
+}
+.find-count { min-width: 62px; color: var(--muted); font-size: 12px; text-align: center; white-space: nowrap; }
+.find-nav { display: flex; gap: 2px; }
+.find-bar .find-nav button { min-width: 30px; font-size: 18px; line-height: 1; padding: 1px 7px; }
+.find-bar .find-replace-toggle { flex-direction: row; align-items: center; gap: 5px; margin: 0 4px; white-space: nowrap; }
+.find-bar .find-replace-toggle input { width: auto; margin: 0; }
+.find-bar .find-done { margin-left: auto; }
+.find-bar .find-replacement { flex: 0 1 420px; min-width: 0; padding: 4px 8px; background: var(--panel); }
+.find-message { color: var(--muted); }
+
+html.phone-layout .safe-area.safe-area-find {
+  border-top: 0;
+  border-right: 0;
+  border-left: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 8px;
+  gap: 6px;
+  overscroll-behavior: auto;
+}
+.app.phone .find-bar .find-line:first-child { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
+.app.phone .find-field { grid-column: 1; grid-row: 1; min-width: 0; }
+.app.phone .find-count { grid-column: 1; grid-row: 2; justify-self: start; text-align: left; min-width: 0; line-height: 24px; }
+.app.phone .find-nav { grid-column: 2; grid-row: 1; }
+.app.phone .find-bar .find-done { margin: 0; }
+.app.phone .find-bar button { min-height: 34px; }
+.app.phone .find-bar .find-done, .app.phone .find-done { margin-left: 0; grid-column: 3; grid-row: 1; }
+.app.phone .find-bar .find-replace-toggle { grid-column: 2 / 4; grid-row: 2; justify-self: end; margin: 0; }
+.app.phone .find-bar input[type="text"] { font-size: 16px; padding-top: 5px; padding-bottom: 5px; }
+.app.phone .find-bar .find-replace-line { flex-wrap: wrap; }
+.app.phone .find-bar .find-replacement { flex: 1 1 100%; }
+.app.phone .find-bar .find-clear { min-width: 30px; min-height: 30px; }
+
+html.keyboard-compact .app .safe-area.safe-area-find {
+  border-top: var(--safe-area-top) solid transparent;
+  padding-top: max(2px, calc(4px - var(--safe-area-top)));
+}
+html.keyboard-compact .app .find-bar + .main .page-head { padding-top: 4px; }
+
+.app.phone .page-head .find-open { padding: 4px 6px; min-width: 32px; display: inline-flex; align-items: center; justify-content: center; }
+.find-open svg { display: block; }
+
+.find-highlights { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 10; }
+.find-highlight { position: absolute; background: rgba(255, 214, 0, 0.38); border-radius: 2px; }
+.find-highlight.current { background: rgba(255, 145, 0, 0.42); box-shadow: 0 0 0 1.5px #e87900; }
+
+@media (max-width: 1000px) {
+  .toolbar:not(.toolbar-phone) .search { width: 260px; }
+}
+
+.app.phone .toolbar .search input { padding-left: 30px; }
+.app.phone .outline-toolbar-actions .find-open { min-width: 34px; min-height: 34px; padding: 4px; flex: none; }
+@media (orientation: landscape) and (max-height: 500px) {
+  .app.phone .find-bar .find-line:first-child { display: flex; }
+  .app.phone .find-field { flex: 1 1 auto; }
+  html.phone-layout.keyboard-compact .safe-area.safe-area-find { padding-bottom: 2px; gap: 3px; }
+}
