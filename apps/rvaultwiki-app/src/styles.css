@@ -1791,6 +1791,50 @@ body.nav-reordering * {
   user-select: text;
 }
 
+/* Touch long presses open the item menu instead of selecting displayed text.
+   Desktop mouse selection and text editing keep normal selection. */
+html.mobile-app .outline-tree,
+html.mobile-app .outline-tree .outline-row:not(.editing),
+html.mobile-app .outline-tree .outline-row:not(.editing) *,
+html.mobile-app .ctx-menu,
+html.mobile-app .ctx-menu * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row input,
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row textarea,
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""],
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""] *,
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"],
+html.mobile-app .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"] * {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+@media (pointer: coarse) {
+  html .outline-tree,
+  html .outline-tree .outline-row:not(.editing),
+  html .outline-tree .outline-row:not(.editing) *,
+  html .ctx-menu,
+  html .ctx-menu * {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html .outline-tree.outline-tree .outline-row.outline-row input,
+  html .outline-tree.outline-tree .outline-row.outline-row textarea,
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""],
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable=""] *,
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"],
+  html .outline-tree.outline-tree .outline-row.outline-row [contenteditable="true"] * {
+    -webkit-user-select: text;
+    user-select: text;
+    -webkit-touch-callout: default;
+  }
+}
+
 /* Keep outline controls and content in separate columns. */
 .outline-row > .outline-drag-handle,
 .outline-row > .outline-caret,
