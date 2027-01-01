@@ -28,6 +28,18 @@ pub struct McpHandler {
     write_limit: Arc<Mutex<(u64, u32)>>,
 }
 
+const RULES_PAGE: &str = "AGENTS.md";
+
+/// Short, built-in outline rules used when the vault has no `AGENTS.md` page
+/// and repeated at the top of the MCP server instructions.
+const BUILT_IN_SHORT_RULES: &str = "The vault page \"AGENTS.md\" is the rule set; read it at the start of each session and follow it.\n\n\
+- When the owner unblocks or ticks an item, or writes \"go ahead\", \"done\" or \"fixed\" on it, update every related item that same turn: the Issues entry, any \"Waiting on\" line, and its parent and children. Never leave an item blocked once its reason is gone.\n\
+- When a job is finished, tick the item, its children, the matching Issues line, and the parent once all its children are done. Then re-read the outline and check that nothing open or blocked is left for that job.";
+
+fn built_in_short_rules() -> String {
+    BUILT_IN_SHORT_RULES.to_string()
+}
+
 impl McpHandler {
     pub fn new(cfg: Arc<Config>, audit: Arc<AuditLog>, notifier: Option<Arc<Notifier>>) -> Self {
         Self {
@@ -38,11 +50,12 @@ impl McpHandler {
         }
     }
 
-    /// MCP server instructions come from the wiki page `AGENTS.md` in the
-    /// vault, so the operator can update client guidance from the app/wiki.
+    /// MCP server instructions: the short rules always appear, followed by the
+    /// live `AGENTS.md` page body when the vault has one, so the operator can
+    /// update client guidance from the app/wiki.
     pub fn instructions(&self) -> Option<String> {
         let read =
-            || crate::vault::read_page_body(&self.cfg.vault_path, &self.cfg.key_file, "AGENTS.md");
+            || crate::vault::read_page_body(&self.cfg.vault_path, &self.cfg.key_file, RULES_PAGE);
         // `get_info` is synchronous; move the blocking vault lock wait off the
         // runtime workers when called from a multi-thread Tokio runtime.
         let result = match tokio::runtime::Handle::try_current() {
@@ -51,7 +64,11 @@ impl McpHandler {
             }
             _ => read(),
         };
-        result.ok().flatten().filter(|body| !body.trim().is_empty())
+        let body = result.ok().flatten().filter(|body| !body.trim().is_empty());
+        Some(match body {
+            Some(body) => format!("{}\n\n{body}", built_in_short_rules()),
+            None => built_in_short_rules(),
+        })
     }
 
     fn allow_write(&self) -> bool {
@@ -543,7 +560,7 @@ impl McpHandler {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.cfg.author);
-            let (mut value, outlines) = f(&mut session.vault, author)?;
+            let (mut value, _outlines) = f(&mut session.vault, author)?;
             let (sync_report, sync_warning) = session.sync_after_write().await;
             if let Some(obj) = value.as_object_mut() {
                 if let Some(report) = &sync_report {
@@ -554,13 +571,6 @@ impl McpHandler {
                 }
                 if let Some(warning) = &sync_warning {
                     obj.insert("warning".to_string(), Value::String(warning.clone()));
-                }
-            }
-            if sync_warning.is_none() {
-                if let Some(notifier) = &self.notifier {
-                    for outline in outlines {
-                        notifier.spawn_notify(outline, Arc::clone(&self.audit));
-                    }
                 }
             }
             Ok::<Value, String>(value)
@@ -616,7 +626,30 @@ impl McpHandler {
     }
 
     #[tool(
-        description = "List outline items, optionally filtered by root outline ID, status (open, decided, done, blocked, info) and deleted state. Returns full node records with head_rev."
+        description = "Return the vault's AGENTS.md rule page body and current revision live from the vault. If the page is missing, returns the built-in short outline rules."
+    )]
+    async fn agent_rules(&self, Parameters(_): Parameters<Empty>) -> String {
+        self.read_with("agent_rules", RULES_PAGE, |vault| {
+            match vault.page_by_name(RULES_PAGE) {
+                Some(page) => Ok(json!({
+                    "source": "vault",
+                    "page": RULES_PAGE,
+                    "title": page.display_name,
+                    "rev": page.content_rev(),
+                    "body": page.body_md,
+                })),
+                None => Ok(json!({
+                    "source": "built_in",
+                    "page": RULES_PAGE,
+                    "body": built_in_short_rules(),
+                })),
+            }
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List outline items, optionally filtered by root outline ID, status (open, decided, done, blocked, info) and deleted state. Returns full node records with head_rev. When updating an item, update related items and children together (the Issues entry, Waiting-on lines, parent and children) so no stale blocked item is left."
     )]
     async fn outline_list(&self, Parameters(req): Parameters<OutlineListReq>) -> String {
         let target = req.outline.clone().unwrap_or_else(|| "all".into());
@@ -644,7 +677,7 @@ impl McpHandler {
     }
 
     #[tool(
-        description = "Read the outline tree (or a subtree) with optional depth limit. With no node, returns all root outline pages."
+        description = "Read the outline tree (or a subtree) with optional depth limit. With no node, returns all root outline pages. After reading, update related items and children together when an item changes state or a job finishes; re-read to confirm nothing open or blocked is left."
     )]
     async fn outline_read(&self, Parameters(req): Parameters<OutlineReadReq>) -> String {
         let target = req.node.clone().unwrap_or_else(|| "all".into());
@@ -749,7 +782,7 @@ impl McpHandler {
     }
 
     #[tool(
-        description = "Change an outline item's status (open, decided, done, blocked, info). Requires expect_rev."
+        description = "Change an outline item's status (open, decided, done, blocked, info). Requires expect_rev. Update related items and children together: change the matching Issues entry, any Waiting on line, the parent and children in the same turn, and never leave an item blocked once its reason is gone."
     )]
     async fn outline_status(&self, Parameters(req): Parameters<OutlineStatusReq>) -> String {
         let target = req.id.clone();
@@ -1211,6 +1244,8 @@ mod tests {
             audit_log: None,
             author: "Grok Bot".to_string(),
             sync_read_max_age: Duration::from_secs(30),
+            notify_quiet: Duration::from_secs(90),
+            notify_max_hold: Duration::from_secs(600),
             notify: None,
         };
         McpHandler::new(Arc::new(cfg), Arc::new(AuditLog::new(None).unwrap()), None)
@@ -1397,11 +1432,13 @@ mod tests {
         assert_eq!(search["ok"], true, "{search}");
         assert!(!search["data"]["pages"].as_array().unwrap().is_empty());
 
-        // MCP initialize instructions come from the wiki page AGENTS.md and
-        // follow edits in the vault.
-        assert!(rmcp::ServerHandler::get_info(&handler)
+        // MCP initialize instructions always include the short rules, then
+        // the live AGENTS.md page body when present.
+        let initial = rmcp::ServerHandler::get_info(&handler)
             .instructions
-            .is_none());
+            .expect("built-in short rules are always present");
+        assert!(initial.starts_with(&built_in_short_rules()));
+        assert!(initial.contains("update every related item that same turn"));
         let rules = parse_result(
             &handler
                 .page_create(Parameters(PageCreateReq {
@@ -1412,11 +1449,12 @@ mod tests {
                 .await,
         );
         assert_eq!(rules["ok"], true, "{rules}");
+        let v1 = format!("{}\n\n# Agent outline first\nv1", built_in_short_rules());
         assert_eq!(
             rmcp::ServerHandler::get_info(&handler)
                 .instructions
                 .as_deref(),
-            Some("# Agent outline first\nv1")
+            Some(v1.as_str())
         );
         let rules_rev = rules["data"]["rev"].as_str().unwrap().to_string();
         let edited_rules = parse_result(
@@ -1431,11 +1469,63 @@ mod tests {
                 .await,
         );
         assert_eq!(edited_rules["ok"], true, "{edited_rules}");
+        let v2 = format!("{}\n\n# Agent outline first\nv2", built_in_short_rules());
         assert_eq!(
             rmcp::ServerHandler::get_info(&handler)
                 .instructions
                 .as_deref(),
-            Some("# Agent outline first\nv2")
+            Some(v2.as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn agent_rules_returns_page_or_built_in_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let handler = test_handler(dir.path());
+
+        // Page missing -> built-in short rules, no revision.
+        let missing = parse_result(&handler.agent_rules(Parameters(Empty {})).await);
+        assert_eq!(missing["ok"], true, "{missing}");
+        assert_eq!(missing["data"]["source"], "built_in");
+        assert_eq!(missing["data"]["page"], "AGENTS.md");
+        assert_eq!(missing["data"]["body"], built_in_short_rules());
+        assert!(missing["data"].get("rev").is_none());
+
+        // Page present -> live body and revision.
+        let created = parse_result(
+            &handler
+                .page_create(Parameters(PageCreateReq {
+                    title: "AGENTS.md".to_string(),
+                    body: Some("# Rules\nversion 1".to_string()),
+                    author: None,
+                }))
+                .await,
+        );
+        assert_eq!(created["ok"], true, "{created}");
+        let rev1 = created["data"]["rev"].as_str().unwrap().to_string();
+        let present = parse_result(&handler.agent_rules(Parameters(Empty {})).await);
+        assert_eq!(present["ok"], true, "{present}");
+        assert_eq!(present["data"]["source"], "vault");
+        assert_eq!(present["data"]["body"], "# Rules\nversion 1");
+        assert_eq!(present["data"]["rev"], rev1);
+
+        // Edits are reflected live, including the new revision.
+        let edited = parse_result(
+            &handler
+                .page_edit(Parameters(PageEditReq {
+                    page: "AGENTS.md".to_string(),
+                    expect_rev: rev1.clone(),
+                    body: Some("# Rules\nversion 2".to_string()),
+                    append: None,
+                    author: None,
+                }))
+                .await,
+        );
+        assert_eq!(edited["ok"], true, "{edited}");
+        let rev2 = edited["data"]["rev"].as_str().unwrap().to_string();
+        let present2 = parse_result(&handler.agent_rules(Parameters(Empty {})).await);
+        assert_eq!(present2["data"]["body"], "# Rules\nversion 2");
+        assert_eq!(present2["data"]["rev"], rev2);
+        assert_ne!(rev1, rev2);
     }
 }

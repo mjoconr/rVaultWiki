@@ -33,6 +33,16 @@ import { Modal } from "./components/Modal";
 import { VideoLinkDialog } from "./components/VideoLinkDialog";
 import { fileKind, formatSize, videoLinkMarkdown, videoTooLarge } from "./lib/attachmentLimits";
 import { preparePicture } from "./lib/shrinkImage";
+import {
+  appendAttachmentLink,
+  AttachmentKeptElsewhere,
+  createDropQueue,
+  dropFilesOnOutline,
+  fileDropTarget,
+  resolveOutlinePage,
+  type OutlineDropPage,
+  type OutlineDropTarget,
+} from "./lib/outlineFileDrop";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
 import { OutlineView, showOutlineItem } from "./components/OutlineView";
 import { FindBar } from "./components/FindBar";
@@ -249,6 +259,7 @@ export default function App() {
   // Updated as soon as a refresh returns, before React renders the new state.
   const outlineStateRef = useRef<{ primary: OutlineSummary[]; mounts: MountedVaultView[] }>({ primary: primaryOutlines, mounts: mountedVaults });
   const outlineGeneration = useRef(0);
+  const outlineLinkWrites = useRef(0);
   const [activeExtraKey, setActiveExtraKey] = useState<string | null>(null);
   const pendingActiveExtraKeyRef = useRef<string | null>(null);
   const extraTabsHydratedRef = useRef(false);
@@ -701,7 +712,14 @@ export default function App() {
   };
 
   const loadPage = useCallback(async (id: string, vaultId?: string) => {
-    const b = await backend.getPage(id, vaultId);
+    let writes: number;
+    let b: PageBundle;
+    let tries = 0;
+    do {
+      writes = outlineLinkWrites.current;
+      b = await backend.getPage(id, vaultId);
+      tries++;
+    } while (writes !== outlineLinkWrites.current && tries < 3);
     titleCache.current[id] = b.page.display_name;
     setBundle(b);
     setDraft(draftFrom(b, vaultId));
@@ -2212,7 +2230,7 @@ export default function App() {
   );
 
   /** Videos over 20 MB waiting for the "add as link" dialog (shown one at a time). */
-  const [bigVideos, setBigVideos] = useState<{ pageId: string; filename: string; size: number }[]>([]);
+  const [bigVideos, setBigVideos] = useState<{ pageId: string; filename: string; size: number; outline?: { target: OutlineDropTarget; title: string } }[]>([]);
 
   /**
    * Adds files to the open page (pasted, dropped or picked):
@@ -2292,8 +2310,220 @@ export default function App() {
     await attachPaths([picked]);
   }, [attachPaths]);
 
+  const outlineDropQueue = useRef(createDropQueue());
+
+  const guardOutlineDrop = (target: OutlineDropTarget) => {
+    if (outlineGeneration.current !== target.generation) {
+      throw new Error("The vault was closed, so the file wasn’t added.");
+    }
+  };
+
+  /** Add a link at the end of the outline's page without losing the open editor's text. */
+  const appendOutlineLink = async (page: OutlineDropPage, target: OutlineDropTarget, link: string) => {
+    const matches = (d: Draft | null): d is Draft =>
+      !!d && d.id === page.id && (d.vaultId || undefined) === (target.vaultId || undefined);
+    for (let wait = 0; ; wait++) {
+      guardOutlineDrop(target);
+      if (wait >= 10) throw new Error("The wiki page is busy, so the file wasn’t added.");
+      while (saving.current) await saving.current;
+      guardOutlineDrop(target);
+      const deleting = deletingPage.current;
+      if (deleting && deleting.id === page.id && (deleting.vaultId || undefined) === (target.vaultId || undefined)) {
+        throw new Error("The wiki page is being deleted, so the file wasn’t added.");
+      }
+      const d = draftRef.current;
+      if (matches(d) && isDirty(d)) {
+        if (!(await flush())) throw new Error("Couldn’t save the wiki page, so the file wasn’t added.");
+        continue;
+      }
+      break;
+    }
+
+    const initial = draftRef.current;
+    const job = (async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        guardOutlineDrop(target);
+        const fresh = await backend.getPage(page.id, target.storageVaultId);
+        guardOutlineDrop(target);
+        const saved = await backend.savePage(
+          {
+            id: fresh.page.id,
+            display_name: fresh.page.display_name,
+            body_md: appendAttachmentLink(fresh.page.body_md, link),
+            aliases: fresh.page.aliases,
+            categories: fresh.page.categories,
+            expected_rev: fresh.rev,
+          },
+          target.storageVaultId,
+        );
+        guardOutlineDrop(target);
+        if (saved.conflict_copy) {
+          if (saved.page.id !== page.id) {
+            throw new AttachmentKeptElsewhere("The wiki page was deleted. The file link was kept in “" + saved.conflict_copy.display_name + "”.");
+          }
+          // This copy was made only by our append. Remove it and append to the latest page.
+          await backend.deletePage(saved.conflict_copy.id, target.storageVaultId);
+          continue;
+        }
+        outlineLinkWrites.current++;
+        const cur = draftRef.current;
+        if (matches(cur)) {
+          let next: Draft;
+          const stored = draftFrom(saved, cur.vaultId);
+          const unchanged =
+            matches(initial) &&
+            cur.title === initial.title &&
+            cur.body === initial.body &&
+            cur.aliases === initial.aliases &&
+            cur.categories === initial.categories;
+          if (cur.rev === saved.rev && !isDirty(cur)) {
+            next = stored;
+          } else if (unchanged && !isDirty(cur)) {
+            next = stored;
+          } else if (cur.body === saved.page.body_md && !isDirty(cur)) {
+            next = stored;
+          } else {
+            next = { ...cur, body: appendAttachmentLink(cur.body, link), saved: stored.saved, rev: saved.rev };
+          }
+          draftRef.current = next;
+          setDraft((state) => (matches(state) ? next : state));
+          setBundle((b) => (b && b.page.id === page.id ? saved : b));
+          setScan(scanFrom(saved));
+        }
+        return;
+      }
+      throw new Error("The wiki page kept changing, so the file wasn’t added.");
+    })();
+    const lock: Promise<boolean> = job.then(
+      () => true,
+      () => true,
+    );
+    saving.current = lock;
+    try {
+      await job;
+    } finally {
+      if (saving.current === lock) saving.current = null;
+    }
+  };
+
+  const showOutlineDropToast = (page: OutlineDropPage, target: OutlineDropTarget, message: string) => {
+    toast(
+      <span>
+        {message}{" "}
+        <button
+          className="toast-undo"
+          onClick={(e) => {
+            e.stopPropagation();
+            setToastMsg(null);
+            if (outlineGeneration.current !== target.generation) return;
+            if (target.vaultId) void openMountedPageRef.current?.(page.id, target.vaultId);
+            else void openPageRef.current(page.id, { newTab: true });
+          }}
+        >
+          Open page
+        </button>
+      </span>,
+    );
+  };
+
+  const refreshOutlineDrop = (target: OutlineDropTarget) => {
+    if (outlineGeneration.current !== target.generation) return;
+    if (target.vaultId) void refreshMountsAndOutlines();
+    else void refreshPages().catch((e) => toast(errorText(e)));
+  };
+
+  const dropOnOutline = (target: OutlineDropTarget, files: IncomingFile[]) =>
+    outlineDropQueue.current(async () => {
+      try {
+        const guard = () => guardOutlineDrop(target);
+        guard();
+        const result = await dropFilesOnOutline(
+          {
+            listOutlines: backend.listOutlines,
+            listPages: backend.listPages,
+            createPage: backend.createPage,
+            readAttachmentSource: backend.readAttachmentSource,
+            decode: base64ToBlob,
+            encode: fileToBase64,
+            preparePicture,
+            addAttachmentBytes: backend.addAttachmentBytes,
+            deleteAttachment: backend.deleteAttachment,
+            appendLink: appendOutlineLink,
+            guard,
+            errorText,
+          },
+          target,
+          files,
+        );
+        guard();
+        refreshOutlineDrop(target);
+        if (result.bigVideos.length > 0) {
+          const videos = result.bigVideos.map((v) => ({
+            pageId: result.page?.id ?? "",
+            ...v,
+            outline: { target, title: result.title },
+          }));
+          setBigVideos((q) => [...q, ...videos]);
+        }
+        if (result.page && result.added.length > 0) {
+          const what = result.added.length === 1 ? "“" + result.added[0] + "”" : result.added.length + " files";
+          const message = "Added " + what + " to the " + (result.created ? "new " : "") + "wiki page “" + result.page.title + "”.";
+          showOutlineDropToast(result.page, target, [message, ...result.notes, ...result.errors].join(" "));
+        } else if (result.errors.length > 0) {
+          toast(result.errors.join(" "));
+        }
+      } catch (e) {
+        if (outlineGeneration.current === target.generation) {
+          refreshOutlineDrop(target);
+          toast(errorText(e));
+        }
+      }
+    });
+
+  const addOutlineVideoLink = (outline: { target: OutlineDropTarget; title: string }, pageId: string, link: string) =>
+    outlineDropQueue.current(async () => {
+      const { target } = outline;
+      try {
+        const guard = () => guardOutlineDrop(target);
+        guard();
+        let page: OutlineDropPage;
+        let created = false;
+        if (pageId) {
+          const b = await backend.getPage(pageId, target.storageVaultId);
+          guard();
+          page = { id: b.page.id, title: b.page.display_name };
+        } else {
+          const resolved = await resolveOutlinePage(backend, target, guard, outline.title);
+          page = resolved.page;
+          created = resolved.created;
+        }
+        await appendOutlineLink(page, target, link);
+        guard();
+        refreshOutlineDrop(target);
+        showOutlineDropToast(page, target, "Added the video link to the " + (created ? "new " : "") + "wiki page “" + page.title + "”.");
+      } catch (e) {
+        if (outlineGeneration.current === target.generation) {
+          refreshOutlineDrop(target);
+          toast(errorText(e));
+        }
+      }
+    });
+
+  const outlineDropRef = useRef<(key: string, files: IncomingFile[]) => Promise<void> | void>(() => undefined);
+  outlineDropRef.current = (key, files) => {
+    if (!vault || !activeExtraTab || activeExtraTab.kind !== "outline" || activeExtraTab.key !== key) return;
+    return dropOnOutline(
+      {
+        outlineId: activeExtraTab.id,
+        vaultId: activeExtraTab.vaultId,
+        storageVaultId: activeExtraTab.vaultId ?? vault.vault_id,
+        generation: outlineGeneration.current,
+      },
+      files,
+    );
+  };
   // Files dropped onto the window arrive as paths from Tauri on desktop (the
-  // web view's own drop event doesn't fire there). Only drops over the page count.
+  // web view's own drop event doesn't fire there). Only drops over a page or an outline count.
   const attachPathsRef = useRef(attachPaths);
   attachPathsRef.current = attachPaths;
   const lastHtmlDrop = useRef(0);
@@ -2306,7 +2536,12 @@ export default function App() {
         if (Date.now() - lastHtmlDrop.current < 1500) return;
         const ratio = window.devicePixelRatio || 1;
         const el = document.elementFromPoint(event.payload.position.x / ratio, event.payload.position.y / ratio);
-        if (!el || !el.closest(".editor, .editor-input, .page-view")) return;
+        const dropTarget = fileDropTarget(el);
+        if (!dropTarget) return;
+        if (dropTarget.kind === "outline") {
+          void outlineDropRef.current(dropTarget.key, event.payload.paths.map((path) => ({ name: "", mime: "", size: 0, path })));
+          return;
+        }
         void attachPathsRef.current(event.payload.paths);
       })
       .then((u) => {
@@ -2317,6 +2552,31 @@ export default function App() {
     return () => {
       disposed = true;
       unlisten?.();
+    };
+  }, []);
+
+  // Web-view drops (when Tauri doesn't deliver the files itself).
+  useEffect(() => {
+    const over = (e: DragEvent) => {
+      if (!Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+      const el = e.target instanceof Element ? e.target : null;
+      if (fileDropTarget(el)?.kind === "outline") e.preventDefault();
+    };
+    const drop = (e: DragEvent) => {
+      const el = e.target instanceof Element ? e.target : null;
+      const dropTarget = fileDropTarget(el);
+      if (dropTarget?.kind !== "outline") return;
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      lastHtmlDrop.current = Date.now();
+      void outlineDropRef.current(dropTarget.key, files.map((f) => ({ name: f.name, mime: f.type, size: f.size, blob: f })));
+    };
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
+    return () => {
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
     };
   }, []);
 
@@ -3393,6 +3653,10 @@ export default function App() {
           onAddLink={(url) => {
             const v = bigVideos[0];
             setBigVideos((q) => q.slice(1));
+            if (v.outline) {
+              void addOutlineVideoLink(v.outline, v.pageId, videoLinkMarkdown(v.filename, url));
+              return;
+            }
             if (draftRef.current?.id === v.pageId) insert(videoLinkMarkdown(v.filename, url));
             else toast("The page changed, so the video link wasn’t added.");
           }}

@@ -55,6 +55,8 @@ Set the resulting PHC string (starting `$argon2`) as `RVAULTWIKI_MCP_OPERATOR_PA
 | `RVAULTWIKI_MCP_AUDIT_LOG` | JSON-lines audit log path (default `$STATE_DIR/audit.jsonl`; no page text, secrets or Authorization values) |
 | `RVAULTWIKI_MCP_AUTHOR` | Author label recorded on outline revisions (default `Grok Bot`) |
 | `RVAULTWIKI_MCP_SYNC_READ_MAX_AGE_SECS` | Maximum age of the local copy before a read triggers a sync (default `30`; `0` = every read) |
+| `RVAULTWIKI_MCP_NOTIFY_QUIET_SECS` | Per-outline quiet window before dispatching a combined outline-change notice (default `90`) |
+| `RVAULTWIKI_MCP_NOTIFY_MAX_HOLD_SECS` | Maximum time a notice may be held by continuous edits or an active editing lease (default `600`) |
 
 Limits: MCP request bodies are capped at 30 MiB (raised from 256 KiB so page_attach can take a file of up to 20 MB sent as base64), Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute. `POST /login` and `/token` are limited to 10/minute per source address, and failed operator sign-ins are tracked per source address (20 failures / 15 minutes locks out only that source), using the last `X-Forwarded-For` entry set by the reverse proxy.
 
@@ -62,7 +64,15 @@ A variable ending `_FILE` names a file whose trimmed contents are used instead o
 
 ### Optional update notification
 
-After a successful outline write and sync, and also when the background sync detects new outline revisions pulled from another device (for example edits made in the app), the server can POST a fixed-shape JSON body `{"outline":"node_<uuid>"}` asynchronously to a notifier. The notification carries only the outline root node id; no page text, labels, secrets or vault ids. A notification failure never affects the wiki write. A persisted arrival cursor (`notify-cursor` beside the OAuth database) prevents history replay on restart and catches edits synced while the service was down.
+The background scan watches outline revisions from both sync and MCP writes, and accumulates them per root outline id. A notice is sent once the outline has had no new revisions for the quiet window (90 seconds by default), no synced editing lease for that outline is active, or the maximum hold (10 minutes) expires. One combined notice is sent per outline with the fixed-shape JSON body:
+
+```json
+{"outline":"node_<uuid>","change_count":3,"last_editor":"Owner","single_editor":false}
+```
+
+`single_editor` is true when every revision in the window had the same author, so the receiving notifier can skip notifying an agent about its own edits. `last_editor` is sanitized, bounded metadata (printable, at most 100 characters); no page text, item text, labels, secrets or vault ids are sent. A notification failure never affects the wiki write and is retried after 30 seconds. Persisted state (`notify-cursor` beside the OAuth database; JSON, mode 0600) holds the arrival cursor plus pending per-outline counts so restarts neither replay history nor lose a held notice; an old plain-integer cursor file is read and migrated.
+
+Outline edits can delay notices while the user is typing: the app publishes a synced, encrypted `OutlineEditingMarker` record (`rev_editing_<outline>_<device>`, containing `outline_id`, `device_id`, `author` and `editing_until` Unix ms, refreshed while editing and cleared when editing stops; expired markers are ignored). While an unexpired marker exists for an outline, the MCP server holds that outline's notice; it still sends at the maximum-hold cap if editing continues indefinitely.
 
 | Variable | Meaning |
 |---|---|
@@ -79,11 +89,11 @@ Requests are signed with the canonical string:
 METHOD\nPATH\nTIMESTAMP\nSHA256(body)\nEVENT_ID
 ```
 
-sent as `X-Key-Id`, `X-Timestamp`, `X-Event-Id` and `X-Signature` (lowercase hex HMAC-SHA256). Notifications are coalesced per outline for 5 minutes in the client; the receiver is expected to enforce its own limits and owner mapping.
+sent as `X-Key-Id`, `X-Timestamp`, `X-Event-Id` and `X-Signature` (lowercase hex HMAC-SHA256). The receiver owns the authoritative outline-owner map and direct delivery (local wake or the owner's Grok relay); the client does not choose the recipient or send to any shared broadcast endpoint.
 
 ## Client instructions from the vault (`AGENTS.md`)
 
-If the vault contains a wiki page named **`AGENTS.md`**, its Markdown body is returned as the MCP **`instructions`** field on `initialize`. This is the server's usage guide for connected clients, and it is editable from the wiki/app like any other page: change the `AGENTS.md` page, sync, and new/reconnecting MCP clients receive the updated instructions. The server keeps its local vault copy fresh with a background sync every 30 seconds.
+The MCP **`instructions`** field on `initialize` always starts with a short built-in rule set: the vault page `AGENTS.md` is the rule set to read at the start of each session, and two short rules to update related items and children together (when the owner unblocks or ticks an item, or writes "go ahead", "done" or "fixed"; and when a job finishes, tick the item, its children, the matching Issues line and the parent, then re-read). When the vault contains a wiki page named **`AGENTS.md`**, its Markdown body follows the short rules as the live server guidance for connected clients. The page is editable from the wiki/app like any other page: change `AGENTS.md`, sync, and new/reconnecting clients receive the updated instructions. If the page is missing, the built-in short rules are returned alone. The **`agent_rules`** tool returns the page body and revision live from the vault (or the built-in short rules when the page is missing). The server keeps its local vault copy fresh with a background sync every 30 seconds.
 
 A typical agent workflow for this vault, and the content kept in `AGENTS.md`, is:
 
@@ -92,18 +102,18 @@ A typical agent workflow for this vault, and the content kept in `AGENTS.md`, is
 - Update the outline before the final reply on any turn where something was done, changed, decided, started or learned: add open work under To-do, mark completed work done, add a dated line under Today, record decisions under Design, and mark blocked items with who/what they wait on.
 - Keep items short (one fact, action or question, roughly 25 words), use one item per fact, and never put passwords, tokens, keys or personal details in outline text; use the sealed-secret flow instead.
 - Every outline write records the configured MCP author label (`RVAULTWIKI_MCP_AUTHOR`) and requires the current `head_rev` (`expect_rev`); on a revision conflict, re-read the item and retry.
-- When updating an outline that belongs to an agent, that agent's outline root ID can be mapped to its duty session in the notifier configuration so update notifications wake only the owner.
+- When updating an outline that belongs to an agent, that agent's outline root ID is mapped in the notifier configuration to its owner target, so update notifications go only to the owner.
 
 ## Tools
 
 Fixed allow-listed surface; no secret drawer access, sealed-secret unsealing, key export, password change, sync-token access, attachment downloads or shell access.
 
-- `vault_info`, `vault_sync`, `changes_since`
+- `vault_info`, `vault_sync`, `changes_since`, `agent_rules`
 - `outline_list`, `outline_read`, `outline_add`, `outline_edit`, `outline_status`, `outline_move`, `outline_delete`, `outline_restore`, `outline_timeline`
 - `page_list`, `page_read`, `page_search`, `page_create`, `page_edit`, `page_delete`
 - `page_attach`
 
-Outline writes require the item's current `head_rev` (`expect_rev`) and record the configured author. Page edits require the current `rev`. Every tool returns JSON `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}`.
+Outline writes require the item's current `head_rev` (`expect_rev`) and record the configured author. Page edits require the current `rev`. Every tool returns JSON `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}`. The outline list/read/status tool descriptions also carry the update-related-items-and-children-together rule.
 
 ### page_attach
 

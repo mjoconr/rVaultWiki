@@ -264,6 +264,8 @@ mod tests {
             audit_log: None,
             author: "Test Agent".to_string(),
             sync_read_max_age: Duration::from_secs(30),
+            notify_quiet: Duration::from_secs(90),
+            notify_max_hold: Duration::from_secs(600),
             notify: None,
         };
         McpHandler::new(Arc::new(cfg), Arc::new(AuditLog::new(None).unwrap()), None)

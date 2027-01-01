@@ -632,6 +632,7 @@ pub(crate) fn update_registry<T>(
     let mut reg = vaults::load(&data);
     let before = reg.clone();
     vaults::migrate(&mut reg, &dir);
+    vaults::relocate_moved_container(&mut reg, &dir);
     let out = f(&mut reg, &dir);
     if reg != before {
         vaults::save(&data, &reg).map_err(|e| format!("Could not save the vault list: {e}"))?;
