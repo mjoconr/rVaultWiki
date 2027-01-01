@@ -35,6 +35,10 @@ pub struct Config {
     pub audit_log: Option<PathBuf>,
     pub author: String,
     pub sync_read_max_age: Duration,
+    /// Quiet period per outline before dispatching a combined change notice (90 s).
+    pub notify_quiet: Duration,
+    /// Maximum time an outline notice may be held by continuous edits/lease (10 min).
+    pub notify_max_hold: Duration,
     pub notify: Option<NotifyConfig>,
 }
 
@@ -197,6 +201,12 @@ impl Config {
         let max_age = env_trimmed("RVAULTWIKI_MCP_SYNC_READ_MAX_AGE_SECS")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(30);
+        let notify_quiet_secs = env_trimmed("RVAULTWIKI_MCP_NOTIFY_QUIET_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(90);
+        let notify_max_hold_secs = env_trimmed("RVAULTWIKI_MCP_NOTIFY_MAX_HOLD_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(600);
 
         let notify = match env_trimmed("RVAULTWIKI_MCP_NOTIFY_URL") {
             Some(url) => {
@@ -257,6 +267,8 @@ impl Config {
             audit_log,
             author,
             sync_read_max_age: Duration::from_secs(max_age),
+            notify_quiet: Duration::from_secs(notify_quiet_secs),
+            notify_max_hold: Duration::from_secs(notify_max_hold_secs),
             notify,
         })
     }
