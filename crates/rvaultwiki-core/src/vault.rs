@@ -573,6 +573,9 @@ impl Vault {
                             // Vault directory entries are never indexed in full-text search.
                             self.vault_directory.insert(e.id.clone(), e);
                         }
+                        RecordPayload::OutlineEditing(_) => {
+                            // Editing markers are read on demand from disk.
+                        }
                     }
                 }
                 Ok(Decoded::Unknown(kind)) => {
@@ -779,6 +782,7 @@ impl Vault {
             RecordPayload::SealedSecret(s) => s.id.clone(),
             RecordPayload::VaultMount(m) => m.id.clone(),
             RecordPayload::VaultDirectory(e) => e.id.clone(),
+            RecordPayload::OutlineEditing(m) => m.id.clone(),
         };
         if inner != record_id {
             return Err(Error::Invalid("record id mismatch".into()));
@@ -788,6 +792,13 @@ impl Vault {
         {
             return Err(Error::Invalid(
                 "vault mount id must start with mount_".into(),
+            ));
+        }
+        if matches!(&payload, RecordPayload::OutlineEditing(_))
+            && !record_id.starts_with(OUTLINE_EDITING_PREFIX)
+        {
+            return Err(Error::Invalid(
+                "outline editing marker id must start with rev_editing_".into(),
             ));
         }
         if matches!(&payload, RecordPayload::VaultDirectory(_))
@@ -2289,7 +2300,8 @@ impl Vault {
             | RecordPayload::OutlineRev(_)
             | RecordPayload::SealedSecret(_)
             | RecordPayload::VaultMount(_)
-            | RecordPayload::VaultDirectory(_) => return Ok(false),
+            | RecordPayload::VaultDirectory(_)
+            | RecordPayload::OutlineEditing(_) => return Ok(false),
         };
         let ts = now_ms();
         let payload = match payload {
@@ -4613,6 +4625,112 @@ impl Vault {
             e.zeroize();
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------------ outline editing markers
+
+    /// Mark an outline as being edited on this device for `ttl_ms` from now
+    /// (default `OUTLINE_EDITING_TTL_MS`). Writes or refreshes this device's
+    /// marker record for the outline. Creates no outline revision.
+    pub fn set_outline_editing(
+        &mut self,
+        outline_id: &str,
+        ttl_ms: Option<i64>,
+    ) -> Result<OutlineEditingMarker> {
+        self.check_outline_writable()?;
+        let outline_id = outline_id.trim();
+        match self.outline_nodes.get(outline_id) {
+            Some(n) if n.is_root() => {}
+            Some(_) => {
+                return Err(Error::Invalid(format!(
+                    "{outline_id} is not a root outline"
+                )))
+            }
+            None => return Err(Error::NotFound(format!("outline {outline_id}"))),
+        }
+        let ttl = ttl_ms
+            .unwrap_or(OUTLINE_EDITING_TTL_MS)
+            .clamp(1_000, 10 * 60_000);
+        let id = OutlineEditingMarker::record_id(outline_id, &self.device_id);
+        let ts = self.next_timestamp(&id)?;
+        let marker = OutlineEditingMarker {
+            id: id.clone(),
+            outline_id: outline_id.to_string(),
+            device_id: self.device_id.clone(),
+            author: self.outline_author(),
+            editing_until: now_ms().saturating_add(ttl),
+            updated_at: ts,
+        };
+        self.store_local(&id, &RecordPayload::OutlineEditing(marker.clone()), ts)?;
+        Ok(marker)
+    }
+
+    /// Clear this device's editing marker for an outline (editing stopped or
+    /// the outline closed). Returns `false` when there was nothing to clear.
+    /// The marker stays as an inactive record (`editing_until = 0`) so the
+    /// clear syncs to other devices.
+    pub fn clear_outline_editing(&mut self, outline_id: &str) -> Result<bool> {
+        let outline_id = outline_id.trim();
+        let id = OutlineEditingMarker::record_id(outline_id, &self.device_id);
+        let Some(row) = self.row(&id)? else {
+            return Ok(false);
+        };
+        if row.deleted {
+            return Ok(false);
+        }
+        let Ok(RecordPayload::OutlineEditing(mut marker)) =
+            self.decrypt_payload(&id, &row.ciphertext)
+        else {
+            return Ok(false);
+        };
+        if marker.editing_until == 0 {
+            return Ok(false);
+        }
+        let ts = self.next_timestamp(&id)?;
+        marker.editing_until = 0;
+        marker.updated_at = ts;
+        self.store_local(&id, &RecordPayload::OutlineEditing(marker), ts)?;
+        Ok(true)
+    }
+
+    /// Every stored editing marker (active or not), read straight from disk
+    /// because marker records are skipped when the vault is loaded.
+    fn all_outline_editing_markers(&self) -> Result<Vec<OutlineEditingMarker>> {
+        let rows: Vec<(String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT record_id, ciphertext FROM records WHERE deleted = 0 AND record_id LIKE 'rev_editing_%'",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut out = Vec::new();
+        for (id, ct) in rows {
+            if let Ok(RecordPayload::OutlineEditing(m)) = self.decrypt_payload(&id, &ct) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Editing markers that are active at `now_ms` (not cleared, not expired),
+    /// optionally only for one outline. Sorted by outline, then device.
+    pub fn active_outline_editing(
+        &self,
+        outline_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Vec<OutlineEditingMarker>> {
+        let mut out: Vec<OutlineEditingMarker> = self
+            .all_outline_editing_markers()?
+            .into_iter()
+            .filter(|m| m.is_active(now_ms))
+            .filter(|m| outline_id.is_none_or(|o| m.outline_id == o))
+            .collect();
+        out.sort_by(|a, b| {
+            a.outline_id
+                .cmp(&b.outline_id)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        Ok(out)
     }
 
     /// Deterministic conflict revision when one side tombstoned an `OutlineNode`

@@ -186,6 +186,33 @@ pub async fn add_outline_node(
     .await
 }
 
+/// Mark an outline as being edited on this device (or refresh that marker).
+/// Writes only this device's editing marker: no outline revision, no change dots.
+#[tauri::command]
+pub async fn set_outline_editing(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    outline_id: String,
+) -> CmdResult<rvaultwiki_core::OutlineEditingMarker> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.set_outline_editing(&outline_id, None).map_err(friendly)
+    })
+    .await
+}
+
+/// Clear this device's editing marker for an outline. Returns true if a marker was cleared.
+#[tauri::command]
+pub async fn clear_outline_editing(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    outline_id: String,
+) -> CmdResult<bool> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        v.clear_outline_editing(&outline_id).map_err(friendly)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn edit_outline_node(
     state: State<'_, AppState>,

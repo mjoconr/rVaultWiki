@@ -253,6 +253,16 @@ export const backend = {
     mutates(invoke<void>("unmount_shared_vault", { mountId })),
 
   // outlines
+  /**
+   * Mark an outline as being edited on this device, or refresh that marker.
+   * Deliberately not a mutates call: the caller syncs quietly so the outline
+   * is not redrawn (and no "update waiting" appears) just because of a marker.
+   */
+  setOutlineEditing: (outlineId: string, vaultId?: string) =>
+    invoke<unknown>("set_outline_editing", { vaultId: vaultId ?? null, outlineId }),
+  /** Clear this device's editing marker for an outline (not a mutates call, see above). */
+  clearOutlineEditing: (outlineId: string, vaultId?: string) =>
+    invoke<boolean>("clear_outline_editing", { vaultId: vaultId ?? null, outlineId }),
   listOutlines: (vaultId?: string) =>
     invoke<OutlineSummary[]>("list_outlines", { vaultId: vaultId ?? null }),
   getOutlineTree: (outlineId?: string, vaultId?: string, includeDeleted = false) =>

@@ -213,6 +213,40 @@ rvaultwiki-cli --vault team.vault --key-file team.key changes-since --since 2026
 
 Options: `--since <SINCE>` (ISO-8601 timestamp or Unix milliseconds), `--cursor <CURSOR>` (the cursor returned by the previous call), `--no-sync`. The result includes the new `cursor`; save it and pass it next time.
 
+### editing
+
+List the outlines that are being edited right now. While an outline is open in the app and an item is in edit mode (or the "Add an item" box has text), the app keeps a small synced **editing marker** for that outline. The marker says which outline, which device and author, and an "editing until" time about 2 minutes ahead. The app refreshes it every 45 seconds while editing continues, and clears it when editing stops or the outline closes. A marker that is not refreshed expires by itself, so a crash leaves nothing stuck.
+
+An agent that sends outline-change notices can hold the notices for an outline while that outline has an active marker, so a notice does not arrive in the middle of an edit.
+
+The command pulls from the sync server first, unless `--no-sync` is given.
+
+```bash
+rvaultwiki-cli --vault team.vault --key-file team.key editing --json
+rvaultwiki-cli --vault team.vault --key-file team.key editing --outline node_123 --no-sync --json
+```
+
+Options: `--outline <OUTLINE>` (only markers for this root outline ID), `--no-sync`.
+
+With `--json`, `data` looks like this (`now`, `editing_until` and `updated_at` are Unix milliseconds):
+
+```json
+{
+  "now": 1798800000000,
+  "editing": [
+    {
+      "outline_id": "node_123",
+      "device_id": "5f0c…",
+      "author": "Owner",
+      "editing_until": 1798800120000,
+      "updated_at": 1798800000000
+    }
+  ]
+}
+```
+
+`editing` lists only active markers: cleared or expired markers are left out, and it is empty when nobody is editing. There is one marker per outline and device. Markers are not outline changes: they never appear in `changes-since` or `timeline`, and they do not change blue dots.
+
 ### timeline
 
 Load outline revision history, newest first. The timeline shows each revision's time, operation, author, item, revision ID and a summary, with word differences for edits. Use `--limit` and `--offset` to page through it. See [timeline and diffs](outlines.md#timeline-and-diffs) for the same history in the app.

@@ -35,6 +35,7 @@ import {
   type OutlineMoveRecord,
   type OutlineSpot,
 } from "../lib/outlineUndo";
+import { OutlineEditingFlag, outlineIsBeingEdited } from "../lib/outlineEditingFlag";
 
 interface Props {
   vaultId?: string;
@@ -436,6 +437,30 @@ export function OutlineView(p: Props) {
   } | null>(null);
   const suppressClickRef = useRef(false);
   const [newItemText, setNewItemText] = useState("");
+
+  // Synced "editing" marker: set while an item is in edit mode or the quick-add
+  // box has unadded text, refreshed while that lasts, cleared when editing
+  // stops or the outline closes. Agents hold outline notices while it is active.
+  const editingFlagRef = useRef<OutlineEditingFlag | null>(null);
+  const outlineIdForFlag = p.outlineId;
+  const vaultIdForFlag = p.vaultId;
+  useEffect(() => {
+    const flag = new OutlineEditingFlag({
+      set: () => backend.setOutlineEditing(outlineIdForFlag, vaultIdForFlag),
+      clear: () => backend.clearOutlineEditing(outlineIdForFlag, vaultIdForFlag),
+      sync: () => backend.syncNow(vaultIdForFlag),
+    });
+    editingFlagRef.current = flag;
+    return () => {
+      editingFlagRef.current = null;
+      flag.dispose();
+    };
+  }, [outlineIdForFlag, vaultIdForFlag]);
+  useEffect(() => {
+    editingFlagRef.current?.update(
+      outlineIsBeingEdited({ itemEditing: editingId !== null, quickAddText: newItemText }),
+    );
+  }, [editingId, newItemText, outlineIdForFlag, vaultIdForFlag]);
 
   // Drawers / modals
   const [drawer, setDrawer] = useState<

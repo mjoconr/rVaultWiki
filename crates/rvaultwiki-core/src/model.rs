@@ -25,6 +25,13 @@ pub const SEALED_SECRET_PREFIX: &str = "ssec_";
 pub const VAULT_MOUNT_PREFIX: &str = "mount_";
 /// Record ID prefix for synced vault directory entries stored inside a primary vault.
 pub const VAULT_DIR_PREFIX: &str = "vdir_";
+/// Record ID prefix for outline "editing" markers. It starts with `rev_` on
+/// purpose: older app versions skip `rev_` records when opening a vault and
+/// ignore ones that are not outline revisions, so a marker never shows up as a
+/// record "made by a newer version" there.
+pub const OUTLINE_EDITING_PREFIX: &str = "rev_editing_";
+/// How far ahead an editing marker's `editing_until` is set (2 minutes).
+pub const OUTLINE_EDITING_TTL_MS: i64 = 120_000;
 
 /// Normalised link key for a page name or alias: trimmed, whitespace
 /// collapsed, lowercase. `"  Pop!_OS  Notes "` → `"pop!_os notes"`.
@@ -836,6 +843,42 @@ pub enum RecordPayload {
     SealedSecret(SealedSecretRecord),
     VaultMount(VaultMount),
     VaultDirectory(VaultDirectoryEntry),
+    OutlineEditing(OutlineEditingMarker),
+}
+
+/// A synced "someone is editing this outline right now" marker.
+///
+/// One record per outline and device (`rev_editing_<outline_id>_<device_id>`).
+/// The app refreshes it while an item is being edited and sets
+/// `editing_until` to 0 when editing stops. A marker counts as active only
+/// while `editing_until` is in the future, so a crash or a lost device leaves
+/// nothing stuck. Markers are not outline nodes or revisions: they never show
+/// in outline history, change dots, or count as changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineEditingMarker {
+    /// Record ID: `rev_editing_<outline_id>_<device_id>`.
+    pub id: String,
+    /// Root outline node ID (`node_<uuid>`).
+    pub outline_id: String,
+    /// Device that wrote the marker.
+    pub device_id: String,
+    /// Author name that device writes as ("Owner" unless a member label is set).
+    pub author: String,
+    /// Unix ms until which the outline counts as being edited (0 = not editing).
+    pub editing_until: i64,
+    /// Unix ms when the marker was last written.
+    pub updated_at: i64,
+}
+
+impl OutlineEditingMarker {
+    pub fn record_id(outline_id: &str, device_id: &str) -> String {
+        format!("{OUTLINE_EDITING_PREFIX}{outline_id}_{device_id}")
+    }
+
+    /// Active while editing and not yet expired.
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        self.editing_until > now_ms
+    }
 }
 
 impl RecordPayload {
@@ -851,6 +894,7 @@ impl RecordPayload {
             RecordPayload::SealedSecret(s) => (s.created_at, &s.device_id),
             RecordPayload::VaultMount(m) => (m.modified_at, &m.device_id),
             RecordPayload::VaultDirectory(e) => (e.updated_at, &e.device_id),
+            RecordPayload::OutlineEditing(m) => (m.updated_at, &m.device_id),
         }
     }
 }
