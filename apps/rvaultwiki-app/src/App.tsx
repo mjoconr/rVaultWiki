@@ -3,7 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { backend, errorText, onVaultMutated } from "./api";
-import { orderIds, outlineOrderKey, readOrder, rememberOrder } from "./lib/navOrder";
+import { orderIds, outlineOrderKey, readOrder, rememberOrder, tabOrderKey, writeOrder } from "./lib/navOrder";
+import { isOutlineTabId, readLastOutline, restoreWikiNavigation, withSingleOutline, writeLastOutline } from "./lib/wikiTabs";
 import type {
   ImportSummary,
   LinkSettings,
@@ -248,6 +249,8 @@ export default function App() {
   const [activeExtraKey, setActiveExtraKey] = useState<string | null>(null);
   const pendingActiveExtraKeyRef = useRef<string | null>(null);
   const extraTabsHydratedRef = useRef(false);
+  const [restoreCheck, setRestoreCheck] = useState(0);
+  const restoreReadyRef = useRef(false);
   const loadPageRef = useRef<((id: string, vaultId?: string) => Promise<void>) | null>(null);
   const [outlineRefreshTick, setOutlineRefreshTick] = useState(0);
   const [linkSettings, setLinkSettings] = useState<LinkSettings>({ autolink_camelcase: true, ignored_autolink_words: [] });
@@ -446,8 +449,6 @@ export default function App() {
       outlineStateRef.current = { primary: outs, mounts };
       setMountedVaults(mounts);
       setPrimaryOutlines(outs);
-      let restoredActive: OpenTab | null = null;
-      const pendingKey = pendingActiveExtraKeyRef.current;
       setExtraTabs((prev) => {
         const next: OpenTab[] = [];
         for (const t of prev) {
@@ -456,7 +457,6 @@ export default function App() {
               const found = outs.find((o) => o.id === t.id);
               if (!found) continue;
               const updated = { ...t, title: found.title };
-              if (pendingKey === updated.key) restoredActive = updated;
               next.push(updated);
             } else {
               next.push(t);
@@ -478,25 +478,20 @@ export default function App() {
             const found = mv.outlines.find((o) => o.id === t.id);
             if (!found) continue;
             const updated = { ...t, title: found.title, mountName: mv.display_name };
-            if (pendingKey === updated.key) restoredActive = updated;
             next.push(updated);
           } else {
             const pg = mv.pages.find((p) => p.id === t.id);
             if (!pg) continue;
             const updated = { ...t, title: pg.display_name, mountName: mv.display_name };
-            if (pendingKey === updated.key) restoredActive = updated;
             next.push(updated);
           }
         }
         return next;
       });
-      if (restoredActive) {
-        const target: OpenTab = restoredActive;
-        pendingActiveExtraKeyRef.current = null;
-        setActiveExtraKey(target.key);
-        if (target.kind === "page" && target.vaultId) {
-          void loadPageRef.current?.(target.id, target.vaultId);
-        }
+      // Restore after React has committed the refreshed list.
+      if (pendingActiveExtraKeyRef.current) {
+        restoreReadyRef.current = true;
+        setRestoreCheck((n) => n + 1);
       }
     } catch {
       // ignore when locked
@@ -643,26 +638,17 @@ export default function App() {
         title = found?.title ?? initialTitle;
       }
       const mountName = mv?.display_name;
-      setExtraTabs((prev) => {
-        const existing = prev.find((t) => t.key === key);
-        if (existing) {
-          const nextTitle = title ?? existing.title;
-          const nextMount = mountName ?? existing.mountName;
-          if (nextTitle === existing.title && nextMount === existing.mountName) return prev;
-          return prev.map((t) => (t.key === key ? { ...t, title: nextTitle, mountName: nextMount } : t));
-        }
-        return [
-          ...prev,
-          {
-            key,
-            kind: "outline",
-            id: outlineId,
-            vaultId,
-            title: title ?? "Outline",
-            mountName,
-          },
-        ];
-      });
+      setExtraTabs((prev) =>
+        withSingleOutline(prev, {
+          key,
+          kind: "outline",
+          id: outlineId,
+          vaultId,
+          title: title ?? prev.find((t) => t.key === key)?.title ?? "Outline",
+          mountName,
+        }),
+      );
+      pendingActiveExtraKeyRef.current = null;
       setActiveExtraKey(key);
     },
     [flush, refreshMountsAndOutlines],
@@ -690,6 +676,7 @@ export default function App() {
                 },
               ]
         );
+        pendingActiveExtraKeyRef.current = null;
         setActiveExtraKey(key);
       } catch (e) {
         toast(errorText(e));
@@ -740,6 +727,7 @@ export default function App() {
       // A failed save keeps the draft open (flush already said why).
       if (!(await flush())) return false;
       const current = !activeExtraKey ? (draftRef.current?.id ?? null) : null;
+      pendingActiveExtraKeyRef.current = null;
       setActiveExtraKey(null);
       if (current === id && !draftRef.current?.vaultId) return true;
       try {
@@ -845,19 +833,27 @@ export default function App() {
       }
       const p = await backend.listPages();
       setPages(p);
-      const savedExtras: OpenTab[] = (u.open_extra_tabs ?? [])
-        .filter((t) => t && t.key && t.id && (t.kind === "page" || t.kind === "outline"))
-        .map((t) => ({
-          key: t.key,
-          kind: t.kind,
-          id: t.id,
-          vaultId: t.vault_id ?? undefined,
-          title: t.title || t.id,
-          mountName: t.mount_name ?? undefined,
-        }));
-      setExtraTabs(savedExtras);
-      pendingActiveExtraKeyRef.current = u.active_extra_tab_key ?? null;
+      const restored = restoreWikiNavigation(u, readLastOutline(v.vault_id));
+      setExtraTabs(restored.extras);
+      pendingActiveExtraKeyRef.current = restored.activeKey;
+      restoreReadyRef.current = false;
+      setActiveExtraKey(null);
       extraTabsHydratedRef.current = true;
+      const migratedOrder = readOrder(tabOrderKey(v.vault_id));
+      if (migratedOrder?.some(isOutlineTabId)) {
+        writeOrder(tabOrderKey(v.vault_id), migratedOrder.filter((id) => !isOutlineTabId(id)));
+      }
+      if (restored.migrated) {
+        writeLastOutline(
+          v.vault_id,
+          restored.outline
+            ? { id: restored.outline.id, vaultId: restored.outline.vaultId, active: restored.activeKey === restored.outline.key }
+            : null,
+        );
+      }
+      const wikiExtras = (u.open_extra_tabs ?? []).filter(
+        (t) => t && t.kind === "page" && typeof t.key === "string" && !isOutlineTabId(t.key),
+      );
       backend.recentPages(20).then(setRecent).catch(() => {});
       p.forEach((x) => (titleCache.current[x.id] = x.display_name));
       const exists = new Set(p.map((x) => x.id));
@@ -865,13 +861,17 @@ export default function App() {
       let active = u.active_tab_page_id && exists.has(u.active_tab_page_id) ? u.active_tab_page_id : (tabs[0] ?? v.default_page_id);
       if (!active && p[0]) active = p[0].id;
       if (active && !tabs.includes(active)) tabs.push(active);
-      setUi({
+      const restoredUi: UiState = {
         ...u,
         open_tab_page_ids: tabs,
         active_tab_page_id: active,
-        open_extra_tabs: u.open_extra_tabs ?? [],
-        active_extra_tab_key: u.active_extra_tab_key ?? null,
-      });
+        open_extra_tabs: restored.migrated ? wikiExtras : (u.open_extra_tabs ?? []),
+        active_extra_tab_key: restored.migrated
+          ? (restored.activeKey && isOutlineTabId(restored.activeKey) ? null : restored.activeKey)
+          : (u.active_extra_tab_key ?? null),
+      };
+      setUi(restoredUi);
+      if (restored.migrated) await backend.setUiState(restoredUi).catch(() => {});
       if (active) await loadPage(active).catch((e) => toast(errorText(e)));
       await refreshMountsAndOutlines();
       if (v.unreadable_records > 0 || v.newer_records > 0) toast(unreadableText(v.unreadable_records, v.newer_records));
@@ -1059,10 +1059,37 @@ export default function App() {
 
   // ---------------------------------------------------------------- persistence
 
-  // Keep persisted extra tabs (mounted pages + outlines) synced into UiState.
+  // Restore the saved view once the refreshed pages and outlines have rendered.
+  useEffect(() => {
+    if (!vault || !extraTabsHydratedRef.current || !restoreReadyRef.current) return;
+    const key = pendingActiveExtraKeyRef.current;
+    if (!key) return;
+    const target = extraTabs.find((t) => t.key === key);
+    if (!target) {
+      pendingActiveExtraKeyRef.current = null;
+      return;
+    }
+    if (target.vaultId) {
+      const mv = outlineStateRef.current.mounts.find((m) => m.shared_vault_id === target.vaultId);
+      if (!mv?.open) return;
+    }
+    pendingActiveExtraKeyRef.current = null;
+    setActiveExtraKey(target.key);
+    if (target.kind === "page" && target.vaultId) {
+      void loadPageRef.current?.(target.id, target.vaultId);
+    }
+  }, [vault, extraTabs, restoreCheck]);
+
+  // Saved tabs contain wiki pages only. Remember one outline separately.
   useEffect(() => {
     if (!vault || !extraTabsHydratedRef.current) return;
-    const persisted = extraTabs.map((t) => ({
+    const currentKey = activeExtraKey ?? pendingActiveExtraKeyRef.current ?? null;
+    const outline = extraTabs.find((t) => t.kind === "outline");
+    writeLastOutline(
+      vault.vault_id,
+      outline ? { id: outline.id, vaultId: outline.vaultId, active: currentKey === outline.key } : null,
+    );
+    const persisted = extraTabs.filter((t) => t.kind === "page").map((t) => ({
       key: t.key,
       kind: t.kind,
       id: t.id,
@@ -1070,7 +1097,7 @@ export default function App() {
       title: t.title,
       mount_name: t.mountName ?? null,
     }));
-    const nextActiveKey = activeExtraKey ?? pendingActiveExtraKeyRef.current ?? null;
+    const nextActiveKey = currentKey && !isOutlineTabId(currentKey) ? currentKey : null;
     setUi((u) => {
       const sameKey = (u.active_extra_tab_key ?? null) === nextActiveKey;
       const prev = u.open_extra_tabs ?? [];
@@ -1085,7 +1112,7 @@ export default function App() {
       if (sameKey && sameTabs) return u;
       return { ...u, open_extra_tabs: persisted, active_extra_tab_key: nextActiveKey };
     });
-  }, [vault, extraTabs, activeExtraKey]);
+  }, [vault, extraTabs, activeExtraKey, restoreCheck]);
 
   // Remember open tabs (debounced) in the encrypted vault.
   const dUi = useDebounced(ui, 400);
@@ -1421,6 +1448,33 @@ export default function App() {
     },
     [flush, ui, vault, loadPage],
   );
+
+  /** Return from an outline to the wiki page that was underneath it. */
+  const returnToWiki = useCallback(async () => {
+    if (!(await flush())) return;
+    const d = draftRef.current;
+    if (d?.vaultId) {
+      const shared = extraTabs.find((t) => t.kind === "page" && t.vaultId === d.vaultId && t.id === d.id);
+      if (shared) {
+        pendingActiveExtraKeyRef.current = null;
+        setActiveExtraKey(shared.key);
+        return;
+      }
+    }
+    if (d && !d.vaultId) {
+      pendingActiveExtraKeyRef.current = null;
+      setActiveExtraKey(null);
+      return;
+    }
+    const candidates = [ui.active_tab_page_id, ...ui.open_tab_page_ids, vault?.default_page_id];
+    const target = candidates.find((id): id is string => !!id);
+    if (target) {
+      await openPage(target);
+    } else {
+      pendingActiveExtraKeyRef.current = null;
+      setActiveExtraKey(null);
+    }
+  }, [flush, extraTabs, ui.active_tab_page_id, ui.open_tab_page_ids, vault, openPage]);
 
   const goBack = useCallback(async () => {
     const prev = history.back[history.back.length - 1];
@@ -2133,6 +2187,11 @@ export default function App() {
         goHome();
       } else if (k === "w" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
+        // Closing an outline view must not close the hidden wiki page underneath it.
+        if (activeExtraKey && isOutlineTabId(activeExtraKey)) {
+          void returnToWiki();
+          return;
+        }
         const id = draftRef.current?.id;
         if (id) void closeTab(id);
       } else if (k === "k") {
@@ -2164,7 +2223,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [vault, phone, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret]);
+  }, [vault, phone, flush, newPage, newDatePage, closeTab, goHome, goBack, goForward, lock, startQuickSecret, activeExtraKey, returnToWiki]);
 
   // Desktop sidebar: keyboard shortcut and native View menu share one toggle.
   const unlockedForSidebar = !!vault;
@@ -2499,6 +2558,36 @@ export default function App() {
       };
     }),
   ];
+  const wikiTabs = tabs.filter((t) => t.kind !== "outline");
+  const lastOutline = extraTabs.find((t) => t.kind === "outline") ?? null;
+  const viewingOutline = activeExtraTab?.kind === "outline";
+  const lastOutlineTitle = lastOutline
+    ? ((lastOutline.vaultId
+        ? mountedVaults.find((m) => m.shared_vault_id === lastOutline.vaultId)?.outlines
+        : primaryOutlines
+      )?.find((o) => o.id === lastOutline.id)?.title ?? lastOutline.title)
+    : "";
+  const outlineSwitch = viewingOutline
+    ? {
+        label: phone ? "← Wiki" : "← Back to wiki page",
+        title: "Return to the previous wiki page",
+        active: false,
+        onClick: () => void returnToWiki(),
+      }
+    : lastOutline
+      ? {
+          label: (phone ? "≡ " : "≡ Open outline: ") + lastOutlineTitle,
+          title: "Open outline: " + lastOutlineTitle,
+          active: true,
+          onClick: () => void openOutline(lastOutline.id, lastOutline.vaultId, lastOutlineTitle),
+        }
+      : {
+          label: phone ? "≡ Outlines" : "≡ Choose outline",
+          title: "Show the Pages list to choose an outline",
+          active: false,
+          onClick: () => setSidebar("pages"),
+        };
+
   // Until the debounced rescan lands, carry the last scan's spans over to the
   // text being typed, so link / secret highlights and the banner don't blink.
   const openResolvedLink = (l: LinkSpan, newTab: boolean) => {
@@ -2585,7 +2674,8 @@ export default function App() {
       <TabBar
         key={vault.vault_id}
         vaultId={vault.vault_id}
-        tabs={tabs}
+        tabs={wikiTabs}
+        outlineSwitch={outlineSwitch}
         active={activeExtraTab ? activeExtraTab.key : ui.active_tab_page_id}
         onSelect={(id) => {
           const extra = extraTabs.find((t) => t.key === id);

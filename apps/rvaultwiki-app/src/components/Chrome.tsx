@@ -254,6 +254,8 @@ export function TabBar(p: {
   onNew: () => void;
   /** The open vault: tab order is saved on this device for this vault. */
   vaultId?: string;
+  /** Separate control for switching to the outline or back to the wiki. */
+  outlineSwitch?: { label: string; title: string; active: boolean; onClick: () => void };
 }) {
   useOrderVersion();
   const reorder = useNavReorder("x");
@@ -272,7 +274,9 @@ export function TabBar(p: {
     const removed = new Set(
       prev && prev.key === tabKey ? prev.ids.filter((id) => !ids.includes(id)) : [],
     );
-    const saved = readOrder(tabKey);
+    const stored = readOrder(tabKey);
+    const saved = stored?.filter((id) => !id.startsWith("outline:")) ?? null;
+    if (stored && saved && stored.length !== saved.length) writeOrder(tabKey, saved);
     if (!ids.length && !removed.size) return;
     if (!saved && !ids.length) return;
     const kept = (saved ?? []).filter((id) => !removed.has(id));
@@ -291,8 +295,8 @@ export function TabBar(p: {
   // WKWebView the scrollable .tabbar can leave its own background unpainted (black)
   // until a click repaints it, so that layer stays transparent.
   return (
-    <div className="tabbar-bg">
-      <nav className="tabbar" role="tablist" data-reorder-container={tabGroup}>
+    <div className={p.outlineSwitch ? "tabbar-bg with-outline-switch" : "tabbar-bg"}>
+      <nav className="tabbar" role="tablist" aria-label="Wiki pages" data-reorder-container={tabGroup}>
       {orderedTabs.map((t) => (
         <div
           key={t.id}
@@ -331,6 +335,16 @@ export function TabBar(p: {
       </button>
       <span className="tabbar-fill" aria-hidden="true" />
       </nav>
+      {p.outlineSwitch && (
+        <button
+          type="button"
+          className={p.outlineSwitch.active ? "outline-switch active" : "outline-switch"}
+          onClick={p.outlineSwitch.onClick}
+          title={p.outlineSwitch.title}
+        >
+          <span className="ellipsis">{p.outlineSwitch.label}</span>
+        </button>
+      )}
     </div>
   );
 }
@@ -642,7 +656,8 @@ export function Sidebar(p: {
                       return (
                         <li
                           key={o.id}
-                          className={(key === p.activeOutlineKey ? "active " : "") + reorder.classes("sidebar:" + outlineOrderKey(p.vaultId), o.id)}
+                          aria-current={key === p.activeOutlineKey ? "page" : undefined}
+                          className={(key === p.activeOutlineKey ? "active active-outline " : "") + reorder.classes("sidebar:" + outlineOrderKey(p.vaultId), o.id)}
                           {...outlineReorderHandlers(
                             p.vaultId,
                             (p.outlines ?? []),
@@ -722,7 +737,8 @@ export function Sidebar(p: {
                       return (
                         <li
                           key={o.id}
-                          className={(key === p.activeOutlineKey ? "active " : "") + reorder.classes("sidebar:" + outlineOrderKey(mv.shared_vault_id), o.id)}
+                          aria-current={key === p.activeOutlineKey ? "page" : undefined}
+                          className={(key === p.activeOutlineKey ? "active active-outline " : "") + reorder.classes("sidebar:" + outlineOrderKey(mv.shared_vault_id), o.id)}
                           {...outlineReorderHandlers(
                             mv.shared_vault_id,
                             mv.outlines,
