@@ -56,7 +56,7 @@ Set the resulting PHC string (starting `$argon2`) as `RVAULTWIKI_MCP_OPERATOR_PA
 | `RVAULTWIKI_MCP_AUTHOR` | Author label recorded on outline revisions (default `Grok Bot`) |
 | `RVAULTWIKI_MCP_SYNC_READ_MAX_AGE_SECS` | Maximum age of the local copy before a read triggers a sync (default `30`; `0` = every read) |
 
-Limits: MCP request bodies are capped at 256 KiB, Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute. `POST /login` and `/token` are limited to 10/minute per source address, and failed operator sign-ins are tracked per source address (20 failures / 15 minutes locks out only that source), using the last `X-Forwarded-For` entry set by the reverse proxy.
+Limits: MCP request bodies are capped at 30 MiB (raised from 256 KiB so page_attach can take a file of up to 20 MB sent as base64), Bearer-authenticated MCP requests at 120/minute per token, and write tools at 20/minute. `POST /login` and `/token` are limited to 10/minute per source address, and failed operator sign-ins are tracked per source address (20 failures / 15 minutes locks out only that source), using the last `X-Forwarded-For` entry set by the reverse proxy.
 
 A variable ending `_FILE` names a file whose trimmed contents are used instead of the variable value, so secrets can be delivered as files without entering the environment.
 
@@ -96,13 +96,33 @@ A typical agent workflow for this vault, and the content kept in `AGENTS.md`, is
 
 ## Tools
 
-Fixed allow-listed surface; no secret drawer access, sealed-secret unsealing, key export, password change, sync-token access, attachments-as-files or shell access.
+Fixed allow-listed surface; no secret drawer access, sealed-secret unsealing, key export, password change, sync-token access, attachment downloads or shell access.
 
 - `vault_info`, `vault_sync`, `changes_since`
 - `outline_list`, `outline_read`, `outline_add`, `outline_edit`, `outline_status`, `outline_move`, `outline_delete`, `outline_restore`, `outline_timeline`
 - `page_list`, `page_read`, `page_search`, `page_create`, `page_edit`, `page_delete`
+- `page_attach`
 
 Outline writes require the item's current `head_rev` (`expect_rev`) and record the configured author. Page edits require the current `rev`. Every tool returns JSON `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}`.
+
+### page_attach
+
+Attach a photo or file to a wiki page. It behaves like the CLI command `page attach` and uses the same shared code, so pictures are shrunk the same way: at most 2560 px on the long edge, re-encoded as JPEG or PNG, aiming for under 2 MB. GIF, SVG and HEIC files are stored as they are.
+
+| Field | Meaning |
+|---|---|
+| `page` | Page title or UUID |
+| `path` | Absolute path of a file on the server host. Use either `path` or `data_base64` |
+| `data_base64` | File contents as base64, for clients that can't share files with the server. Up to 20 MB decoded |
+| `filename` | File name with extension for `data_base64`, for example `box1.jpg`. Required with `data_base64` |
+| `insert` | Optional. Also add the Markdown reference at the end of the page body. Needs `expect_rev` |
+| `expect_rev` | Current page `rev` from `page_read`. Required with `insert`; otherwise checked when given |
+| `alt` | Optional alt text for the image reference added by `insert` (defaults to the file name) |
+| `author` | Optional author label (pages do not store an author) |
+
+Limits match the app and CLI: videos and other files over 20 MB are refused, and pictures over 200 MB before shrinking are refused. A picture sent as `data_base64` is also limited to 20 MB; use `path` for a larger picture that is on the server host. `path` must be absolute, and the server's own vault and key files can't be attached.
+
+The result includes `attachment_id`, the Markdown `reference` to insert (`![alt](attachment:<id>)` for pictures, `[name](attachment:<id>)` for other files), `inserted`, `shrunk`, the original size, and `rev`, the page revision after attaching. `page_read` lists a page's attachments (id, file name, type and size). Attachment contents and secret values are never returned.
 
 ## Vault and sync
 

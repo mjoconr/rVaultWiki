@@ -6,11 +6,16 @@
 //! send a fixed-shape notification to the configured notifier after an outline
 //! change.
 
+/// MCP request bodies: large enough for page_attach with a 20 MB file sent as
+/// base64 (base64 adds a third), plus the JSON around it.
+const MAX_REQUEST_BODY_BYTES: usize = 30 * 1024 * 1024;
+
 mod audit;
 mod config;
 mod mcp;
 mod notify;
 mod oauth;
+mod page_attach;
 mod store;
 mod vault;
 
@@ -106,7 +111,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let streamable = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        .with_max_request_body_bytes(256 * 1024)
+        .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
         .with_allowed_hosts(cfg.allowed_hosts.clone());
     let service_state = handler.clone();
     let mcp_service = StreamableHttpService::new(
