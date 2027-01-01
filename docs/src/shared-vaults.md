@@ -114,7 +114,7 @@ What you get:
 
 - Unlocking your primary vault opens its mounted vaults automatically, and mounts added, updated, or unmounted on another device appear, refresh, or close as soon as your primary vault syncs (via live push or manual/background sync) — no lock and unlock needed. Locking the primary vault closes them too.
 - The sidebar shows a **Shared · …** section for each mount, listing its outline pages and normal pages, with **+ Outline** and **+ Page** buttons. If you are viewing backlinks, switch the sidebar back to **Pages**.
-- Shared pages and outlines open in ordinary tabs, marked with a **Shared · …** badge. There is no vault switching. If the item is already open, the app selects its existing tab.
+- Shared pages open in ordinary tabs, marked with a **Shared · …** badge. Shared outlines open from the sidebar, one outline at a time. There is no vault switching. If a page is already open, the app selects its existing tab.
 - Each mount in **Settings → Shared Mounts** shows **● Synced**, **● Local**, or **⚠ Sync error** (with the error message and a **Sync** button to retry), the number of outlines and pages, and how many sealed secrets are waiting. If a mount cannot be opened, its card shows **⚠ Error** and the reason; your primary vault and other mounts still open.
 - **Unmount** removes the mount from your primary vault. It does not delete the shared vault, and it does not revoke anyone's access.
 

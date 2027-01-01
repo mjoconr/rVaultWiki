@@ -21,8 +21,10 @@ MIT licensed · Copyright (c) 2026 Michael O'Connor
   click the link. Cmd/Ctrl-click follows a link in the editor.
 - **Backlinks, full-text search and a quick switcher (Cmd/Ctrl+K).** Search
   never indexes secret values. Any secret still sitting in page text shows as `••••••`.
-- **Tabs** are remembered per computer. They are stored in the encrypted vault
-  and are not synced.
+- **Tabs** are for wiki pages and are remembered per computer. Wiki tabs are
+  stored in the encrypted vault and are not synced. Open outlines from the
+  **Pages** list on the left; one outline opens at a time and is highlighted there.
+  The button at the right end of the tab row switches between the wiki and the outline.
 - **Secrets drawer.** Typed secrets (API key, token, password, private key,
   connection string, generic). The page keeps only a `[[secret:<id>|Label]]`
   reference. Each secret has **Show/Hide**, **Copy** (done in Rust, and the clipboard

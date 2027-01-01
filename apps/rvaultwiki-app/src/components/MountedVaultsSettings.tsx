@@ -195,7 +195,7 @@ export function MountedVaultsSettings(p: Props) {
       <section className="settings-section">
         <h4>Mounted Shared Vaults</h4>
         <p className="muted small">
-          Mount separate encrypted shared vaults so their outlines and pages open in tabs
+          Mount separate encrypted shared vaults to open their outlines from the sidebar and their pages in tabs
           alongside your primary vault — without switching vaults or giving agents access
           to your personal vault.
         </p>
