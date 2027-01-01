@@ -20,13 +20,13 @@ import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/o
 import { resolveSharedLink } from "../lib/outlineLinks";
 import { outlineEditBottomPadding, outlineEditScrollDelta, type OutlineEditGeometry } from "../lib/outlineEditScroll";
 import {
-  dropToMove,
   outdentMove,
   zoneForPointer,
   type DropHint,
   type DropTreeIndex,
 } from "../lib/outlineDrop";
 import { changedDotRows, TITLE_DOT } from "../lib/outlineItemDots";
+import { blockedFirst, displayedDropToMove, displayedVerticalMove } from "../lib/outlineOrder";
 import {
   isTypingTarget,
   isUndoShortcut,
@@ -1392,12 +1392,9 @@ export function OutlineView(p: Props) {
   const handleMoveVertical = async (node: OutlineNode, dir: -1 | 1) => {
     const parentId = flat.parentOf.get(node.id);
     if (!parentId) return;
-    const sibs = flat.siblingsOf.get(node.id) ?? [];
-    const idx = sibs.findIndex((s) => s.node.id === node.id);
-    const targetIdx = idx + dir;
-    if (targetIdx < 0 || targetIdx >= sibs.length) return;
-    const beforeId = dir === -1 ? sibs[targetIdx].node.id : null;
-    const afterId = dir === 1 ? sibs[targetIdx].node.id : null;
+    const req = displayedVerticalMove(flat.siblingsOf.get(node.id) ?? [], parentId, node.id, dir, isHidden);
+    if (!req) return;
+    const { beforeId, afterId } = req;
     const from = spotOf(flat, node.id);
     try {
       const out = await moveKeepingDraft({
@@ -1601,7 +1598,7 @@ export function OutlineView(p: Props) {
     const tn = flat.byId.get(id);
     if (!tn) return [];
     if (collapsed[id] && query === "") return [];
-    return tn.children.filter((c) => !isHidden(c)).map((c) => c.node.id);
+    return blockedFirst(tn.children.filter((c) => !isHidden(c))).map((c) => c.node.id);
   };
 
   const flashNode = (id: string) => {
@@ -1904,7 +1901,7 @@ export function OutlineView(p: Props) {
       hint = { targetId: activeRoot.node.id, zone: "child" };
     }
     if (!hint) return null;
-    return dropToMove(idx, sourceId, hint, visibleDropChildren) ? hint : null;
+    return displayedDropToMove({ ...idx, byId: flat.byId }, sourceId, hint, visibleDropChildren, isHidden) ? hint : null;
   };
 
   const autoScroll = (y: number) => {
@@ -1924,7 +1921,7 @@ export function OutlineView(p: Props) {
     if (!d || !d.active || !commit || !d.hint) return;
     const idx = dropIndex();
     if (!idx) return;
-    const req = dropToMove(idx, d.id, d.hint, visibleDropChildren);
+    const req = displayedDropToMove({ ...idx, byId: flat.byId }, d.id, d.hint, visibleDropChildren, isHidden);
     if (req) void applyMove(d.id, req);
   };
 
@@ -2014,7 +2011,7 @@ export function OutlineView(p: Props) {
     const concisionWarn = isEditing && (words > 25 || hasMultiSentence(editText));
     const menuOpen = itemMenu?.id === node.id;
     const metaTitle = `${node.modified_by} · ${formatRelative(node.modified_at)} (${formatExactLocal(node.modified_at)})`;
-    const visibleChildren = children.filter((c) => !isHidden(c));
+    const visibleChildren = blockedFirst(children.filter((c) => !isHidden(c)));
 
     let sectionCount = "";
     if (section) {
@@ -2520,7 +2517,7 @@ export function OutlineView(p: Props) {
                   No items yet. Add one below — press Enter to add siblings, Tab / Shift+Tab to indent or outdent.
                 </div>
               )}
-              {activeRoot.children.map((child) => renderBranch(child, 0))}
+              {blockedFirst(activeRoot.children).map((child) => renderBranch(child, 0))}
               {activeRoot.children.length > 0 &&
                 activeRoot.children.every((child) => isHidden(child)) && (
                   <div className="muted small outline-empty">

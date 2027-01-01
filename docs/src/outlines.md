@@ -29,6 +29,10 @@ Each item has a small status mark. Click or tap it and choose **Open**, **Blocke
 | ✓ | Done |
 | • | Info |
 
+Blocked items are shown at the top of each list, including sub-items. Other items keep their existing order. Changing an item from **Blocked** to another status returns it to its saved position; sorting by status only changes how the outline is displayed.
+
+Drag and drop, **Move up**, and **Move down** use the displayed order and save a new position for the moved item only. If you drop a blocked item among non-blocked items, it goes to the end of the blocked items. If you drop a non-blocked item among blocked items, it goes to the start of the non-blocked items.
+
 ## Timeline
 
 Choose **Timeline** in the outline **⋯** menu to see who changed what, and when.
