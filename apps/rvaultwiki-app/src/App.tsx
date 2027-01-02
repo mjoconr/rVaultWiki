@@ -40,6 +40,7 @@ import {
   dropFilesOnOutline,
   fileDropTarget,
   resolveOutlinePage,
+  type OutlineDropBackend,
   type OutlineDropPage,
   type OutlineDropTarget,
 } from "./lib/outlineFileDrop";
@@ -2459,6 +2460,8 @@ export default function App() {
             listOutlines: backend.listOutlines,
             listPages: backend.listPages,
             createPage: backend.createPage,
+            linkOutlinePage: (t, pageId) =>
+              backend.setOutlinePage({ vaultId: t.storageVaultId, outlineId: t.outlineId, pageId }, t.vaultId),
             readAttachmentSource: backend.readAttachmentSource,
             decode: base64ToBlob,
             encode: fileToBase64,
@@ -2530,7 +2533,14 @@ export default function App() {
           guard();
           page = { id: b.page.id, title: b.page.display_name };
         } else {
-          const resolved = await resolveOutlinePage(backend, target, guard, outline.title);
+          const dropBackend: OutlineDropBackend = {
+            listOutlines: backend.listOutlines,
+            listPages: backend.listPages,
+            createPage: backend.createPage,
+            linkOutlinePage: (t, id) =>
+              backend.setOutlinePage({ vaultId: t.storageVaultId, outlineId: t.outlineId, pageId: id }, t.vaultId),
+          };
+          const resolved = await resolveOutlinePage(dropBackend, target, guard);
           page = resolved.page;
           created = resolved.created;
         }

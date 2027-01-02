@@ -17,6 +17,12 @@ function fixture() {
   type P = { id: string; display_name: string; body: string; vault: string };
   const pages: P[] = [];
   const attachments: { id: string; page: string; filename: string; vault: string; data: string }[] = [];
+  const outlines = [
+    { id: "o1", title: "Agent - rVaultWiki" },
+    { id: "o2", title: "Another outline" },
+  ];
+  /** Outline-to-page links, keyed by "vault/outline", as synced in each vault. */
+  const links = new Map<string, string>();
   let n = 0;
   const outOfVault = (v?: string) => {
     if (!v) throw new Error("vault must be explicit");
@@ -24,11 +30,13 @@ function fixture() {
   };
   const deps: OutlineDropDeps = {
     listOutlines: async (v) => {
-      outOfVault(v);
-      return [
-        { id: "o1", title: "Agent - rVaultWiki" },
-        { id: "o2", title: "Another outline" },
-      ];
+      const vault = outOfVault(v);
+      return outlines.map((o) => ({ ...o, page_id: links.get(vault + "/" + o.id) ?? null }));
+    },
+    linkOutlinePage: async (t, pageId) => {
+      const vault = outOfVault(t.storageVaultId);
+      if (!pages.some((p) => p.id === pageId && p.vault === vault)) throw new Error("Page not found");
+      links.set(vault + "/" + t.outlineId, pageId);
     },
     listPages: async (v) => pages.filter((p) => p.vault === outOfVault(v)),
     createPage: async (name, body = "", v) => {
@@ -70,7 +78,7 @@ function fixture() {
     guard: () => {},
     errorText: (e) => (e instanceof Error ? e.message : String(e)),
   };
-  return { deps, pages, attachments };
+  return { deps, pages, attachments, outlines, links };
 }
 
 const primary: OutlineDropTarget = { outlineId: "o1", storageVaultId: "main", generation: 0 };
@@ -225,4 +233,100 @@ test("appends attachment links without changing existing text", () => {
   assert.equal(appendAttachmentLink("text\n", "L"), "text\n\nL\n");
   assert.equal(appendAttachmentLink("text\n\n", "L"), "text\n\nL\n");
   assert.equal(appendAttachmentLink("text\r\nmore", "L"), "text\r\nmore\r\n\r\nL\r\n");
+});
+
+test("drop, rename the outline, drop again: files go to the same page by ID", async () => {
+  const f = fixture();
+  const first = await dropFilesOnOutline(f.deps, primary, [file("one.png", "image/png")]);
+  assert.equal(first.created, true);
+  const pageId = first.page!.id;
+  assert.equal(f.links.get("main/o1"), pageId);
+
+  f.outlines[0].title = "Agent - Renamed";
+  const second = await dropFilesOnOutline(f.deps, primary, [file("two.png", "image/png")]);
+  assert.equal(second.created, false);
+  assert.equal(second.page?.id, pageId);
+  assert.equal(f.pages.length, 1);
+  // The page keeps its name, and the earlier picture stays linked on it.
+  assert.equal(f.pages[0].display_name, "Agent - rVaultWiki");
+  assert.ok(f.pages[0].body.includes("(attachment:" + f.attachments[0].id + ")"));
+  assert.ok(f.pages[0].body.includes("(attachment:" + f.attachments[1].id + ")"));
+  assert.deepEqual(f.attachments.map((a) => a.page), [pageId, pageId]);
+});
+
+test("a renamed page still gets the outline's drops", async () => {
+  const f = fixture();
+  const first = await dropFilesOnOutline(f.deps, primary, [file("a.txt", "text/plain")]);
+  f.pages[0].display_name = "Something else";
+  f.pages.push({ id: "other", display_name: "Agent - rVaultWiki", body: "", vault: "main" });
+  const second = await dropFilesOnOutline(f.deps, primary, [file("b.txt", "text/plain")]);
+  assert.equal(second.page?.id, first.page?.id);
+  assert.equal(f.pages[1].body, "");
+});
+
+test("an outline with no link adopts the existing same-title page and keeps it after a rename", async () => {
+  const f = fixture();
+  f.pages.push({ id: "existing", display_name: "agent -  rvaultwiki", body: "Old text", vault: "main" });
+  assert.equal(f.links.size, 0);
+  const first = await dropFilesOnOutline(f.deps, primary, [file("a.txt", "text/plain")]);
+  assert.equal(first.created, false);
+  assert.equal(first.page?.id, "existing");
+  assert.equal(f.links.get("main/o1"), "existing");
+
+  f.outlines[0].title = "New name";
+  const second = await dropFilesOnOutline(f.deps, primary, [file("b.txt", "text/plain")]);
+  assert.equal(second.page?.id, "existing");
+  assert.equal(f.pages.length, 1);
+  assert.equal(f.pages[0].display_name, "agent -  rvaultwiki");
+});
+
+test("a deleted linked page falls back to the title, or a new page, and links that", async () => {
+  const f = fixture();
+  await dropFilesOnOutline(f.deps, primary, [file("a.txt", "text/plain")]);
+  f.pages.splice(0, 1);
+  f.pages.push({ id: "same-title", display_name: "Agent - rVaultWiki", body: "", vault: "main" });
+  const r = await dropFilesOnOutline(f.deps, primary, [file("b.txt", "text/plain")]);
+  assert.equal(r.page?.id, "same-title");
+  assert.equal(f.links.get("main/o1"), "same-title");
+
+  f.pages.splice(0, 1);
+  f.outlines[0].title = "Fresh";
+  const again = await dropFilesOnOutline(f.deps, primary, [file("c.txt", "text/plain")]);
+  assert.equal(again.created, true);
+  assert.equal(again.page?.title, "Fresh");
+  assert.equal(f.links.get("main/o1"), again.page?.id);
+});
+
+test("links are kept per vault, and shared vault drops stay in the shared vault", async () => {
+  const f = fixture();
+  const s = await dropFilesOnOutline(f.deps, shared, [file("a.txt", "text/plain")]);
+  assert.equal(f.links.get("shared/o1"), s.page?.id);
+  assert.equal(f.links.has("main/o1"), false);
+  f.outlines[0].title = "Renamed";
+  const again = await dropFilesOnOutline(f.deps, shared, [file("b.txt", "text/plain")]);
+  assert.equal(again.page?.id, s.page?.id);
+  assert.deepEqual(f.attachments.map((a) => a.vault), ["shared", "shared"]);
+});
+
+test("a drop still works if the link can't be saved", async () => {
+  const f = fixture();
+  f.deps.linkOutlinePage = async () => {
+    throw new Error("offline");
+  };
+  const r = await dropFilesOnOutline(f.deps, primary, [file("a.txt", "text/plain")]);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.added, ["a.txt"]);
+});
+
+test("a drop on an item with a linked page still links the file into the item", async () => {
+  const f = fixture();
+  await dropFilesOnOutline(f.deps, primary, [file("a.txt", "text/plain")]);
+  f.outlines[0].title = "Renamed";
+  const items: string[] = [];
+  f.deps.linkToItem = async (t, a) => {
+    items.push(t.nodeId + ":" + a.id);
+  };
+  const r = await dropFilesOnOutline(f.deps, { ...primary, nodeId: "n1" }, [file("b.txt", "text/plain")]);
+  assert.equal(r.page?.id, f.pages[0].id);
+  assert.deepEqual(items, ["n1:" + f.attachments[1].id]);
 });
