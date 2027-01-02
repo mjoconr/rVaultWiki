@@ -43,6 +43,7 @@ import {
   type OutlineDropPage,
   type OutlineDropTarget,
 } from "./lib/outlineFileDrop";
+import { beginOutlineItemDrop, linkOutlineItemAttachment } from "./lib/outlineAttachmentLinks";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
 import { OutlineView, showOutlineItem } from "./components/OutlineView";
 import { FindBar } from "./components/FindBar";
@@ -2444,8 +2445,11 @@ export default function App() {
     else void refreshPages().catch((e) => toast(errorText(e)));
   };
 
-  const dropOnOutline = (target: OutlineDropTarget, files: IncomingFile[]) =>
-    outlineDropQueue.current(async () => {
+  const dropOnOutline = (target: OutlineDropTarget, files: IncomingFile[]) => {
+    const finish = target.nodeId
+      ? beginOutlineItemDrop({ outlineId: target.outlineId, vaultId: target.vaultId, nodeId: target.nodeId })
+      : () => {};
+    return outlineDropQueue.current(async () => {
       try {
         const guard = () => guardOutlineDrop(target);
         guard();
@@ -2461,6 +2465,21 @@ export default function App() {
             addAttachmentBytes: backend.addAttachmentBytes,
             deleteAttachment: backend.deleteAttachment,
             appendLink: appendOutlineLink,
+            linkToItem: async (item, attachment) => {
+              guard();
+              await linkOutlineItemAttachment(
+                { outlineId: item.outlineId, vaultId: item.vaultId, nodeId: item.nodeId },
+                () => backend.addOutlineAttachmentLink(
+                  {
+                    vaultId: item.storageVaultId,
+                    outlineId: item.outlineId,
+                    id: item.nodeId,
+                    link: { label: attachment.filename, target: "attachment:" + attachment.id },
+                  },
+                  item.vaultId,
+                ),
+              );
+            },
             guard,
             errorText,
           },
@@ -2479,7 +2498,9 @@ export default function App() {
         }
         if (result.page && result.added.length > 0) {
           const what = result.added.length === 1 ? "“" + result.added[0] + "”" : result.added.length + " files";
-          const message = "Added " + what + " to the " + (result.created ? "new " : "") + "wiki page “" + result.page.title + "”.";
+          const message = target.nodeId
+            ? "Added " + what + " to the outline item. The file is also on the " + (result.created ? "new " : "") + "wiki page “" + result.page.title + "”."
+            : "Added " + what + " to the " + (result.created ? "new " : "") + "wiki page “" + result.page.title + "”.";
           showOutlineDropToast(result.page, target, [message, ...result.notes, ...result.errors].join(" "));
         } else if (result.errors.length > 0) {
           toast(result.errors.join(" "));
@@ -2489,10 +2510,13 @@ export default function App() {
           refreshOutlineDrop(target);
           toast(errorText(e));
         }
+      } finally {
+        finish();
       }
     });
+  };
 
-  const addOutlineVideoLink = (outline: { target: OutlineDropTarget; title: string }, pageId: string, link: string) =>
+  const addOutlineVideoLink = (outline: { target: OutlineDropTarget; title: string }, pageId: string, link: string, video: { label: string; target: string }) =>
     outlineDropQueue.current(async () => {
       const { target } = outline;
       try {
@@ -2511,6 +2535,27 @@ export default function App() {
         }
         await appendOutlineLink(page, target, link);
         guard();
+        if (target.nodeId) {
+          const nodeId = target.nodeId;
+          try {
+            await linkOutlineItemAttachment(
+              { outlineId: target.outlineId, vaultId: target.vaultId, nodeId },
+              () => backend.addOutlineAttachmentLink(
+                { vaultId: target.storageVaultId, outlineId: target.outlineId, id: nodeId, link: video },
+                target.vaultId,
+              ),
+            );
+          } catch (e) {
+            guard();
+            refreshOutlineDrop(target);
+            showOutlineDropToast(page, target, "Added the video link to the wiki page “" + page.title + "”, but not to the outline item. " + errorText(e));
+            return;
+          }
+          guard();
+          refreshOutlineDrop(target);
+          showOutlineDropToast(page, target, "Added the video link to the outline item and the wiki page “" + page.title + "”.");
+          return;
+        }
         refreshOutlineDrop(target);
         showOutlineDropToast(page, target, "Added the video link to the " + (created ? "new " : "") + "wiki page “" + page.title + "”.");
       } catch (e) {
@@ -2521,8 +2566,8 @@ export default function App() {
       }
     });
 
-  const outlineDropRef = useRef<(key: string, files: IncomingFile[]) => Promise<void> | void>(() => undefined);
-  outlineDropRef.current = (key, files) => {
+  const outlineDropRef = useRef<(key: string, files: IncomingFile[], nodeId?: string) => Promise<void> | void>(() => undefined);
+  outlineDropRef.current = (key, files, nodeId) => {
     if (!vault || !activeExtraTab || activeExtraTab.kind !== "outline" || activeExtraTab.key !== key) return;
     return dropOnOutline(
       {
@@ -2530,6 +2575,7 @@ export default function App() {
         vaultId: activeExtraTab.vaultId,
         storageVaultId: activeExtraTab.vaultId ?? vault.vault_id,
         generation: outlineGeneration.current,
+        ...(nodeId ? { nodeId } : {}),
       },
       files,
     );
@@ -2551,7 +2597,7 @@ export default function App() {
         const dropTarget = fileDropTarget(el);
         if (!dropTarget) return;
         if (dropTarget.kind === "outline") {
-          void outlineDropRef.current(dropTarget.key, event.payload.paths.map((path) => ({ name: "", mime: "", size: 0, path })));
+          void outlineDropRef.current(dropTarget.key, event.payload.paths.map((path) => ({ name: "", mime: "", size: 0, path })), dropTarget.nodeId);
           return;
         }
         void attachPathsRef.current(event.payload.paths);
@@ -2582,7 +2628,7 @@ export default function App() {
       if (files.length === 0) return;
       e.preventDefault();
       lastHtmlDrop.current = Date.now();
-      void outlineDropRef.current(dropTarget.key, files.map((f) => ({ name: f.name, mime: f.type, size: f.size, blob: f })));
+      void outlineDropRef.current(dropTarget.key, files.map((f) => ({ name: f.name, mime: f.type, size: f.size, blob: f })), dropTarget.nodeId);
     };
     window.addEventListener("dragover", over);
     window.addEventListener("drop", drop);
@@ -3271,6 +3317,7 @@ export default function App() {
                 )?.find((o) => o.id === activeExtraTab.id)?.local_author ?? "Owner"
               }
               vaultId={activeExtraTab.vaultId}
+              storageVaultId={activeExtraTab.vaultId ?? vault.vault_id}
               outlineId={activeExtraTab.id}
               mountName={activeExtraTab.mountName}
               isOwner={
@@ -3281,6 +3328,12 @@ export default function App() {
               phone={phone}
               refreshTick={outlineRefreshTick}
               onOutlineChanged={() => void refreshMountsAndOutlines()}
+              onSaveAttachment={async (id, filename) => {
+                const dest = await save({ defaultPath: filename });
+                if (!dest) return;
+                await backend.exportAttachment(id, dest);
+                toast("Attachment saved.");
+              }}
               onRootTitleChange={(title) => {
                 const tab = activeExtraTab;
                 const state = outlineStateRef.current;
@@ -3666,7 +3719,7 @@ export default function App() {
             const v = bigVideos[0];
             setBigVideos((q) => q.slice(1));
             if (v.outline) {
-              void addOutlineVideoLink(v.outline, v.pageId, videoLinkMarkdown(v.filename, url));
+              void addOutlineVideoLink(v.outline, v.pageId, videoLinkMarkdown(v.filename, url), { label: v.filename || "Video", target: url });
               return;
             }
             if (draftRef.current?.id === v.pageId) insert(videoLinkMarkdown(v.filename, url));
