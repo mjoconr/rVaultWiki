@@ -1,7 +1,7 @@
 /** @ tag completion in outline items.
  * Run: node --test tests/outlineAtTags.test.ts */
 import { descendants, fixture, matches } from "./outlineViewFixture.ts";
-import { buildTagTargets, filterTagTargets, insertTag, resolveTag, tagQueryAt, tagSlug } from "../src/lib/outlineTags.ts";
+import { buildTagTargets, filterTagTargets, insertTag, parseTagLink, resolveTag, resolveTagInItem, tagQueryAt, tagSlug, withTagLinks } from "../src/lib/outlineTags.ts";
 import { splitOutlineText } from "../src/lib/outlineTextLinks.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -27,6 +27,7 @@ async function setup() {
   f.backend.editOutlineNode = async (p: Any) => {
     const n = f.nodes.find((x: Any) => x.id === p.id);
     n.text = p.text;
+    if (p.links) n.links = p.links.map((l: Any) => ({ ...l }));
     n.head_rev = "r" + ++rev;
     return { outcome: "saved", node: { ...n }, rev: {}, warnings: [] };
   };
@@ -196,4 +197,120 @@ test("outline text splits @ tags but not emails or URLs", () => {
   assert.deepEqual(kinds("@a, (@b-c)"), ["tag:@a", "text:, (", "tag:@b-c", "text:)"]);
   assert.deepEqual(kinds("mail a@b.com"), ["text:mail a@b.com"]);
   assert.deepEqual(kinds("see https://x.com/@me"), ["text:see ", "url:https://x.com/@me"]);
+});
+
+test("picking an @ tag saves a link with the target's ID", async () => {
+  const t = await setup();
+  await t.edit("item1");
+  await t.type("Check @weather-f");
+  await t.key("Enter");
+  await t.key("Enter");
+  const n = t.f.nodes.find((x: Any) => x.id === "item1");
+  assert.equal(n.text, "Check @weather-firmware");
+  assert.deepEqual(JSON.parse(JSON.stringify(n.links)), [{ label: "@weather-firmware", target: "page:p1" }]);
+});
+
+test("a picked page tag still opens the page and shows its new name after a rename", async () => {
+  const t = await setup();
+  await t.edit("item1");
+  await t.type("Check @weather-f");
+  await t.key("Enter");
+  await t.key("Enter");
+  PAGES[0].display_name = "Station Firmware";
+  try {
+    await t.key("Escape");
+    await t.f.advance(5000);
+    await t.f.refresh();
+    await t.f.flush();
+    await t.f.advance(20);
+    const tags = descendants(t.f.row("item1")).filter((el: Any) => matches(el, ".outline-tag-link"));
+    assert.deepEqual(tags.map((el: Any) => el.children.join("")), ["@station-firmware"]);
+    assert.equal(descendants(t.f.row("item1")).filter((el: Any) => matches(el, ".outline-link-chip")).length, 0, "The tag link is not shown as a chip");
+    await t.f.click(tags[0]);
+    await t.f.flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(t.opened)), [{ kind: "page", id: "p1" }]);
+  } finally {
+    PAGES[0].display_name = "Weather Firmware";
+  }
+});
+
+test("a picked agent tag still opens the agent outline and shows its new name after a rename", async () => {
+  const t = await setup();
+  await t.edit("item1");
+  await t.type("Ask @rv");
+  await t.key("Tab");
+  await t.key("Enter");
+  const n = t.f.nodes.find((x: Any) => x.id === "item1");
+  assert.deepEqual(JSON.parse(JSON.stringify(n.links)), [{ label: "@rvaultwiki", target: "outline:o2" }]);
+  OUTLINES[1].title = "Agent \u2013 Wiki Keeper";
+  try {
+    await t.key("Escape");
+    await t.f.advance(5000);
+    await t.f.refresh();
+    await t.f.flush();
+    await t.f.advance(20);
+    const tags = descendants(t.f.row("item1")).filter((el: Any) => matches(el, ".outline-tag-link"));
+    assert.deepEqual(tags.map((el: Any) => el.children.join("")), ["@wiki-keeper"]);
+    await t.f.click(tags[0]);
+    await t.f.flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(t.opened)), [{ kind: "outline", id: "o2", title: "Agent \u2013 Wiki Keeper" }]);
+  } finally {
+    OUTLINES[1].title = "Agent \u2013 rVaultWiki";
+  }
+});
+
+test("a picked outline tag survives renaming the outline", async () => {
+  const t = await setup();
+  t.f.nodes.find((x: Any) => x.id === "item2").text = "See @outline";
+  t.f.nodes.find((x: Any) => x.id === "item2").links = [{ label: "@outline", target: "outline:root" }];
+  OUTLINES[0].title = "Project Plan";
+  try {
+    await t.f.refresh();
+    await t.f.flush();
+    await t.f.advance(20);
+    const tags = descendants(t.f.row("item2")).filter((el: Any) => matches(el, ".outline-tag-link"));
+    assert.deepEqual(tags.map((el: Any) => el.children.join("")), ["@project-plan"]);
+    await t.f.click(tags[0]);
+    await t.f.flush();
+    assert.deepEqual(JSON.parse(JSON.stringify(t.opened)), [{ kind: "outline", id: "root", title: "Project Plan" }]);
+  } finally {
+    OUTLINES[0].title = "Outline";
+  }
+});
+
+test("older name-only tags still match by name", async () => {
+  const t = await setup();
+  t.f.nodes.find((x: Any) => x.id === "item2").text = "Ask @rvaultwiki about @weather-firmware";
+  await t.f.refresh();
+  await t.f.flush();
+  const tags = descendants(t.f.row("item2")).filter((el: Any) => matches(el, ".outline-tag-link"));
+  await t.f.click(tags[0]);
+  await t.f.flush();
+  await t.f.click(tags[1]);
+  await t.f.flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(t.opened)).map((o: Any) => o.id), ["o2", "p1"]);
+});
+
+test("removing a tag from the text drops its link and keeps other links", async () => {
+  const t = await setup();
+  const n = t.f.nodes.find((x: Any) => x.id === "item1");
+  n.text = "Check @weather-firmware";
+  n.links = [{ label: "Docs", target: "https://example.com" }, { label: "@weather-firmware", target: "page:p1" }];
+  await t.f.refresh();
+  await t.edit("item1");
+  await t.type("Check done");
+  await t.key("Enter");
+  await t.f.flush();
+  assert.deepEqual(JSON.parse(JSON.stringify(t.f.nodes.find((x: Any) => x.id === "item1").links)), [{ label: "Docs", target: "https://example.com" }]);
+});
+
+test("tag link helpers", () => {
+  const targets = buildTagTargets([{ id: "p1", display_name: "Station Firmware" }], [{ id: "o2", title: "Agent \u2013 Wiki Keeper" }]);
+  const links = [{ label: "@weather-firmware", target: "page:p1" }, { label: "@rvaultwiki", target: "outline:o2" }];
+  assert.deepEqual(resolveTagInItem("weather-firmware", links, targets), { target: targets.find((x) => x.id === "p1"), display: "@station-firmware" });
+  assert.deepEqual(resolveTagInItem("rvaultwiki", links, targets), { target: targets.find((x) => x.id === "o2"), display: "@wiki-keeper" });
+  assert.equal(parseTagLink({ label: "Wiki page", target: "page:p1" }), null);
+  assert.equal(parseTagLink({ label: "Docs", target: "https://example.com" }), null);
+  const next = withTagLinks([{ label: "@a", target: "page:x" }, { label: "@b", target: "page:y" }], "keep @b", new Map());
+  assert.deepEqual(next, [{ label: "@b", target: "page:y" }]);
 });

@@ -259,11 +259,19 @@ pub async fn edit_outline_node(
     text: String,
     author: Option<String>,
     expect_rev: Option<String>,
+    links: Option<Vec<OutlineLink>>,
 ) -> CmdResult<OutlineMutationOutcome> {
     with_target_vault(&state, vault_id.as_deref(), |v| {
         let who = author.unwrap_or_else(|| v.outline_author());
-        v.edit_outline_node(&id, &text, &who, expect_rev.as_deref())
-            .map_err(friendly)
+        match links {
+            // Saving text together with the item's links, e.g. @ tag links.
+            Some(links) => v
+                .set_outline_links(&id, Some(&text), links, &who, expect_rev.as_deref())
+                .map_err(friendly),
+            None => v
+                .edit_outline_node(&id, &text, &who, expect_rev.as_deref())
+                .map_err(friendly),
+        }
     })
     .await
 }

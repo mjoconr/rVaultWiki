@@ -4,6 +4,7 @@
  * hyphens. They are matched against the current page and outline titles when
  * clicked.
  */
+import { splitOutlineText, type OutlineTextPart } from "./outlineTextLinks.ts";
 
 export interface TagTarget {
   kind: "page" | "outline";
@@ -128,4 +129,96 @@ export function resolveTag(tag: string, targets: TagTarget[]): TagTarget | null 
     targets.find((t) => t.agent && tagSlug(t.label) === slug) ??
     null
   );
+}
+
+/**
+ * A picked @ tag remembers its target by ID, stored as a link on the item,
+ * the same way an outline remembers its wiki page as a page:<id> link.
+ * Label "@<tag>", target "page:<page id>" or "outline:<outline id>".
+ * The item text keeps the plain "@tag", so older name-only tags still work.
+ */
+export interface TagLink {
+  tag: string;
+  kind: "page" | "outline";
+  id: string;
+}
+
+type LinkLike = { label: string; target?: string; url?: string };
+
+const linkTarget = (l: LinkLike) => (l.target ?? l.url ?? "").trim();
+
+/** Read a stored @ tag link, or null for any other link. */
+export function parseTagLink(l: LinkLike): TagLink | null {
+  const label = l.label.trim();
+  if (!label.startsWith("@")) return null;
+  const tag = tagSlug(label.slice(1));
+  if (!tag) return null;
+  const target = linkTarget(l);
+  const page = /^page:(.+)$/.exec(target);
+  if (page && page[1].trim()) return { tag, kind: "page", id: page[1].trim() };
+  const outline = /^outline:(.+)$/.exec(target);
+  if (outline && outline[1].trim()) return { tag, kind: "outline", id: outline[1].trim() };
+  return null;
+}
+
+/** The link that remembers which page or outline a picked @ tag points at. */
+export function makeTagLink(tag: string, target: TagTarget): { label: string; target: string } {
+  return { label: "@" + tagSlug(tag), target: target.kind + ":" + target.id };
+}
+
+/** The @ tags written in an item's text. */
+export function tagsInText(text: string): string[] {
+  return splitOutlineText(text)
+    .filter((p): p is Extract<OutlineTextPart, { kind: "tag" }> => p.kind === "tag")
+    .map((p) => p.tag);
+}
+
+/**
+ * Links for an item after saving its text: other links are kept, @ tag links
+ * whose tag is no longer in the text are dropped, and newly picked tags get
+ * a link with their target's ID (replacing an older link for the same tag).
+ */
+export function withTagLinks<L extends LinkLike>(
+  links: L[],
+  text: string,
+  picks: Map<string, TagTarget> | undefined,
+): (L | { label: string; target: string })[] {
+  const present = new Set(tagsInText(text));
+  const picked = new Map<string, TagTarget>();
+  for (const [tag, target] of picks ?? []) if (present.has(tag)) picked.set(tag, target);
+  const out: (L | { label: string; target: string })[] = [];
+  for (const l of links) {
+    const t = parseTagLink(l);
+    if (!t) {
+      out.push(l);
+      continue;
+    }
+    if (!present.has(t.tag) || picked.has(t.tag)) continue;
+    out.push(l);
+  }
+  for (const [tag, target] of picked) out.push(makeTagLink(tag, target));
+  return out;
+}
+
+export function sameLinks(a: LinkLike[], b: LinkLike[]): boolean {
+  return a.length === b.length && a.every((l, i) => l.label === b[i].label && linkTarget(l) === linkTarget(b[i]));
+}
+
+/**
+ * What a saved @ tag points at and what to show for it. A tag link with the
+ * target's ID wins, so a renamed target still opens and shows its new name.
+ * Without a link, or if the linked target is gone, the tag is matched by name.
+ */
+export function resolveTagInItem(
+  tag: string,
+  links: LinkLike[],
+  targets: TagTarget[],
+): { target: TagTarget | null; display: string } {
+  const slug = tagSlug(tag);
+  const linked = links.map(parseTagLink).find((t) => t && t.tag === slug);
+  if (linked) {
+    const hit = targets.find((t) => t.kind === linked.kind && t.id === linked.id);
+    if (hit) return { target: hit, display: "@" + hit.tag };
+  }
+  return { target: resolveTag(slug, targets), display: "@" + slug };
 }

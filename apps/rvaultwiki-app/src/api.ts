@@ -305,6 +305,8 @@ export const backend = {
     text: string;
     author?: string;
     expectRev?: string | null;
+    /** When given, replaces the item's links in the same save. */
+    links?: OutlineLink[];
   }) =>
     mutates(
       invoke<OutlineMutationOutcome>("edit_outline_node", {
@@ -313,6 +315,7 @@ export const backend = {
         text: params.text,
         author: params.author ?? null,
         expectRev: params.expectRev ?? null,
+        links: params.links ?? null,
       }),
       params.vaultId
     ),
