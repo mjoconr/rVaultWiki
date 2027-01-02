@@ -326,6 +326,16 @@ export const backend = {
       }),
       mountedVaultId
     ),
+  /** Remember an outline's wiki page by ID. Stored on the outline, so it syncs with the vault. */
+  setOutlinePage: (params: { vaultId: string; outlineId: string; pageId: string }, mountedVaultId?: string) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("set_outline_page", {
+        vaultId: params.vaultId,
+        outlineId: params.outlineId,
+        pageId: params.pageId,
+      }),
+      mountedVaultId
+    ),
   setOutlineStatus: (params: {
     vaultId?: string;
     id: string;

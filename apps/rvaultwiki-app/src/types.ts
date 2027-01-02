@@ -522,6 +522,8 @@ export interface OutlineSummary {
   latest_other_author?: string | null;
   /** Author name this device writes as in this vault. */
   local_author?: string | null;
+  /** Wiki page that files dropped on this outline go to (kept as a page:<id> link on the outline). */
+  page_id?: string | null;
 }
 
 export type OutlineMutationOutcome =

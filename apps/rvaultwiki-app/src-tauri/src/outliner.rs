@@ -43,6 +43,43 @@ pub struct OutlineSummary {
     pub latest_other_author: Option<String>,
     /// Author name this device writes as in this vault.
     pub local_author: Option<String>,
+    /// Wiki page that files dropped on this outline go to, stored as a
+    /// page:<uuid> link on the outline's root node so it syncs with the vault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+}
+
+/// Prefix of the root-node link that remembers an outline's wiki page by ID.
+pub const OUTLINE_PAGE_LINK_PREFIX: &str = "page:";
+/// Label of that link, as shown by the command line tools.
+pub const OUTLINE_PAGE_LINK_LABEL: &str = "Wiki page";
+
+/// The wiki page ID remembered on an outline's root node, if any.
+pub fn outline_page_id(links: &[OutlineLink]) -> Option<Uuid> {
+    links.iter().find_map(|l| {
+        l.target
+            .strip_prefix(OUTLINE_PAGE_LINK_PREFIX)
+            .and_then(|s| Uuid::parse_str(s.trim()).ok())
+    })
+}
+
+/// Root-node links with the remembered wiki page replaced by page_id.
+/// Other links are kept in order.
+pub fn with_outline_page_link(links: &[OutlineLink], page_id: Uuid) -> Vec<OutlineLink> {
+    let mut out: Vec<OutlineLink> = links
+        .iter()
+        .filter(|l| {
+            !l.target
+                .strip_prefix(OUTLINE_PAGE_LINK_PREFIX)
+                .is_some_and(|s| Uuid::parse_str(s.trim()).is_ok())
+        })
+        .cloned()
+        .collect();
+    out.push(OutlineLink {
+        label: OUTLINE_PAGE_LINK_LABEL.to_string(),
+        target: format!("{OUTLINE_PAGE_LINK_PREFIX}{page_id}"),
+    });
+    out
 }
 
 /// Only the author matters: the local user editing on another device is still the local user.
@@ -98,6 +135,7 @@ pub fn summaries_for_vault(v: &Vault) -> Vec<OutlineSummary> {
                 latest_other_change_at: latest_other,
                 latest_other_author,
                 local_author: Some(local_author.clone()),
+                page_id: outline_page_id(&root.links).map(|id| id.to_string()),
             }
         })
         .collect()
@@ -269,6 +307,37 @@ pub async fn add_outline_attachment_link(
         links.push(link);
         let who = v.outline_author();
         v.set_outline_links(&id, None, links, &who, None)
+            .map_err(friendly)
+    })
+    .await
+}
+
+/// Remember which wiki page files dropped on an outline go to, by page ID.
+/// Stored as a link on the outline's root node, so it syncs with the vault and
+/// survives renaming the outline or the page. Does not rename anything.
+#[tauri::command]
+pub async fn set_outline_page(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    outline_id: String,
+    page_id: String,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        let unavailable = || "This outline is no longer available.".to_string();
+        let root = v.outline_node(&outline_id).ok_or_else(unavailable)?.clone();
+        if !root.is_root() || root.deleted {
+            return Err(unavailable());
+        }
+        let page_id = Uuid::parse_str(page_id.trim()).map_err(|_| "Page not found".to_string())?;
+        if !v.page(page_id).is_some_and(|p| !p.deleted) {
+            return Err("Page not found".to_string());
+        }
+        if outline_page_id(&root.links) == Some(page_id) {
+            return Ok(OutlineMutationOutcome::NoOp { node: root });
+        }
+        let links = with_outline_page_link(&root.links, page_id);
+        let who = v.outline_author();
+        v.set_outline_links(&root.id, None, links, &who, None)
             .map_err(friendly)
     })
     .await
@@ -1025,5 +1094,52 @@ mod changed_author_tests {
         assert_eq!(v.outline_author(), "Alex");
         assert!(!is_other_author("alex", &v.outline_author()));
         assert!(is_other_author("Owner", &v.outline_author()));
+    }
+}
+
+#[cfg(test)]
+mod outline_page_link_tests {
+    use super::*;
+
+    fn link(label: &str, target: &str) -> OutlineLink {
+        OutlineLink {
+            label: label.into(),
+            target: target.into(),
+        }
+    }
+
+    #[test]
+    fn reads_the_remembered_page() {
+        let id = Uuid::new_v4();
+        assert_eq!(outline_page_id(&[]), None);
+        assert_eq!(
+            outline_page_id(&[link("Docs", "https://example.com")]),
+            None
+        );
+        assert_eq!(outline_page_id(&[link("x", "page:not-a-uuid")]), None);
+        assert_eq!(
+            outline_page_id(&[
+                link("Docs", "Design"),
+                link("Wiki page", &format!("page:{id}"))
+            ]),
+            Some(id)
+        );
+    }
+
+    #[test]
+    fn replaces_only_the_page_link() {
+        let old = Uuid::new_v4();
+        let new = Uuid::new_v4();
+        let links = vec![
+            link("Docs", "https://example.com"),
+            link("Wiki page", &format!("page:{old}")),
+            link("Spec", "Design Notes"),
+        ];
+        let out = with_outline_page_link(&links, new);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], links[0]);
+        assert_eq!(out[1], links[2]);
+        assert_eq!(outline_page_id(&out), Some(new));
+        assert_eq!(out[2].target, format!("page:{new}"));
     }
 }

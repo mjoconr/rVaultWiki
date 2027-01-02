@@ -1,4 +1,8 @@
-/** Files dropped onto an outline are attached to the wiki page named after that outline. */
+/**
+ * Files dropped onto an outline are attached to the outline's wiki page.
+ * The page is remembered by ID on the outline (synced with the vault), so later
+ * drops reach the same page after the outline or the page is renamed.
+ */
 import type { AttachmentInfo, AttachmentSource, OutlineSummary, Page, PageRef } from "../types.ts";
 import { fileKind, formatSize, videoTooLarge } from "./attachmentLimits.ts";
 
@@ -58,48 +62,74 @@ export function attachmentMarkdown(a: Pick<AttachmentInfo, "id" | "filename" | "
 }
 
 export interface OutlineDropBackend {
-  listOutlines(vaultId?: string): Promise<Pick<OutlineSummary, "id" | "title">[]>;
+  listOutlines(vaultId?: string): Promise<Pick<OutlineSummary, "id" | "title" | "page_id">[]>;
   listPages(vaultId?: string): Promise<Pick<PageRef, "id" | "display_name">[]>;
   createPage(name: string, bodyMd?: string, vaultId?: string): Promise<Pick<Page, "id" | "display_name">>;
+  /** Remember the outline's page by ID in the outline's own vault. */
+  linkOutlinePage?(target: OutlineDropTarget, pageId: string): Promise<unknown>;
 }
 
-/** Find the page with this title in the outline's own vault, or create it there. */
+export type OutlineDropOutline = Pick<OutlineSummary, "title" | "page_id">;
+
+/**
+ * Use the page this outline is linked to by ID. Without a link (or if that page
+ * was deleted), use the page with the outline's title in the outline's own
+ * vault, or create it there, and link the outline to it. Never renames a page.
+ */
 export async function resolveOutlinePage(
   backend: OutlineDropBackend,
   target: OutlineDropTarget,
   guard: () => void,
-  knownTitle?: string,
+  known?: OutlineDropOutline,
 ): Promise<{ page: OutlineDropPage; created: boolean }> {
   guard();
-  let title = knownTitle;
-  if (title === undefined) {
+  let outline = known;
+  if (outline === undefined) {
     const outlines = await backend.listOutlines(target.storageVaultId);
     guard();
-    const outline = outlines.find((o) => o.id === target.outlineId);
+    outline = outlines.find((o) => o.id === target.outlineId);
     if (!outline) throw new Error("This outline is no longer available, so the file wasn’t added.");
-    title = outline.title;
   }
+  const pages = await backend.listPages(target.storageVaultId);
+  guard();
+  const linkedId = outline.page_id || null;
+  const linked = linkedId ? pages.find((p) => p.id === linkedId) : undefined;
+  if (linked) return { page: { id: linked.id, title: linked.display_name }, created: false };
+
+  const title = outline.title;
   const key = titleKey(title);
   if (!key) throw new Error("Give this outline a title before dropping files onto it.");
-  const find = async () => {
-    const pages = await backend.listPages(target.storageVaultId);
+  const remember = async (page: OutlineDropPage) => {
+    if (!backend.linkOutlinePage || page.id === linkedId) return;
+    try {
+      await backend.linkOutlinePage(target, page.id);
+    } catch {
+      // The file still goes to this page; the next drop tries to link it again.
+    }
     guard();
-    return pages.find((p) => titleKey(p.display_name) === key);
   };
-  const existing = await find();
-  if (existing) return { page: { id: existing.id, title: existing.display_name }, created: false };
+  const byTitle = (list: Pick<PageRef, "id" | "display_name">[]) => list.find((p) => titleKey(p.display_name) === key);
+  const found = async (p: Pick<PageRef, "id" | "display_name">, created: boolean) => {
+    const page = { id: p.id, title: p.display_name };
+    await remember(page);
+    return { page, created };
+  };
+  const existing = byTitle(pages);
+  if (existing) return found(existing, false);
+  let made: Pick<Page, "id" | "display_name">;
   try {
-    const created = await backend.createPage(title.trim(), "", target.storageVaultId);
-    guard();
-    return { page: { id: created.id, title: created.display_name }, created: true };
+    made = await backend.createPage(title.trim(), "", target.storageVaultId);
   } catch (e) {
     // Another writer may have created the same page in the meantime.
     guard();
-    const raced = await find().catch(() => undefined);
+    const again = await backend.listPages(target.storageVaultId).catch(() => []);
     guard();
-    if (raced) return { page: { id: raced.id, title: raced.display_name }, created: false };
+    const raced = byTitle(again);
+    if (raced) return found(raced, false);
     throw e;
   }
+  guard();
+  return found(made, true);
 }
 
 /** The original page was deleted and the attachment is still linked from another page. */
@@ -185,7 +215,7 @@ export async function dropFilesOnOutline(
       const encoded = await deps.encode(data);
       deps.guard();
       if (!result.page) {
-        const resolved = await resolveOutlinePage(deps, target, deps.guard, outline.title);
+        const resolved = await resolveOutlinePage(deps, target, deps.guard, outline);
         result.page = resolved.page;
         result.created = resolved.created;
       }
