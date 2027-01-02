@@ -91,7 +91,11 @@ afterEach(() => {
   for (const f of fixtures.splice(0)) f.close();
 });
 
-async function fixture(options: { collapsed?: Record<string, boolean> } = {}) {
+async function fixture(options: {
+  collapsed?: Record<string, boolean>;
+  storage?: Map<string, string>;
+  props?: Record<string, Any>;
+} = {}) {
   const nodes = [
     makeNode("root", null, "Outline"),
     makeNode("a", "root", "Alpha"),
@@ -108,7 +112,7 @@ async function fixture(options: { collapsed?: Record<string, boolean> } = {}) {
   let now = 100000;
   let timerId = 0;
   const timers = new Map<number, { fn: () => void; at: number }>();
-  const storage = new Map<string, string>();
+  const storage = options.storage ?? new Map<string, string>();
   if (options.collapsed) storage.set("rvw.outline.collapsed.primary.root", JSON.stringify(options.collapsed));
   const scrolls: { id: string; options: Any }[] = [];
   const focusCalls: Any[] = [];
@@ -116,7 +120,7 @@ async function fixture(options: { collapsed?: Record<string, boolean> } = {}) {
   let treeElement: Any = null;
   let all: Any[] = [];
   let pendingEffects: Any[] = [];
-  let props: Any = { outlineId: "root", isOwner: true, refreshTick: 0 };
+  let props: Any = { outlineId: "root", isOwner: true, refreshTick: 0, ...options.props };
 
   const same = (a?: Any[], b?: Any[]) => !!a && !!b && a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
   const hook = (init: () => Any) => {
@@ -423,6 +427,7 @@ async function fixture(options: { collapsed?: Record<string, boolean> } = {}) {
       await flush();
     },
     nodes, scrolls, focusCalls, storage, document, find, row, main, flush, advance,
+    async setProps(next: Record<string, Any>) { props = { ...props, ...next }; dirty = true; await flush(); },
     failAdding() { failAdd = true; },
     async click(el: Any) { await el.props.onClick(event()); await flush(); },
     async menu(id: string, label: string) {
