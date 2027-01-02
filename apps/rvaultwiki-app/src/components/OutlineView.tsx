@@ -37,7 +37,13 @@ import {
   type OutlineSpot,
 } from "../lib/outlineUndo";
 import { OutlineEditingFlag, outlineIsBeingEdited } from "../lib/outlineEditingFlag";
-import { onlyMovesSince } from "../lib/outlineMoveDraft";
+import { onlyMovesOrAttachmentsSince, onlyMovesSince } from "../lib/outlineMoveDraft";
+import {
+  attachmentLinkId,
+  outlineItemReceivedAttachment,
+  pendingOutlineItemDrops,
+  registerOutlineAttachmentView,
+} from "../lib/outlineAttachmentLinks";
 
 interface EditSession {
   id: string;
@@ -84,6 +90,7 @@ interface Props {
   /** Author name this device writes as in this vault ("Owner" unless a member label is set). */
   localAuthor?: string;
   onFind?: () => void;
+  onSaveAttachment?: (id: string, filename: string) => Promise<void>;
 }
 
 export type LinkedTarget =
@@ -273,6 +280,52 @@ interface FlatIndex {
   siblingsOf: Map<string, OutlineTreeNode[]>;
   allIds: string[];
   childrenOf: Map<string, string[]>;
+}
+
+function useAttachmentData(id: string, load: boolean) {
+  const [data, setData] = useState<{ id: string; url: string | null; error: string | null } | null>(null);
+  useEffect(() => {
+    if (!load) return;
+    let alive = true;
+    void backend.attachmentDataUrl(id).then((url) => {
+      if (alive) setData({ id, url, error: null });
+    }).catch((e) => {
+      if (alive) setData({ id, url: null, error: errorText(e) });
+    });
+    return () => { alive = false; };
+  }, [id, load]);
+  return data?.id === id ? data : { id, url: null, error: null };
+}
+
+function OutlineAttachmentThumbnail({ id, label }: { id: string; label: string }) {
+  const { url } = useAttachmentData(id, /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i.test(label));
+  return url?.startsWith("data:image/") ? <img className="outline-attachment-thumb" src={url} alt="" draggable={false} /> : <>📎</>;
+}
+
+function OutlineAttachmentPreview({ id, label, onClose, onSave }: {
+  id: string;
+  label: string;
+  onClose: () => void;
+  onSave?: (id: string, filename: string) => Promise<void>;
+}) {
+  const { url, error } = useAttachmentData(id, true);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  return (
+    <Modal title={label} onClose={onClose} wide>
+      {error || saveError ? <p className="error">{error || saveError}</p> : null}
+      {url?.startsWith("data:image/") ? <img className="outline-attachment-preview" src={url} alt={label} /> :
+        !error && <p>{url ? "Save this file to open it." : "Loading…"}</p>}
+      <div className="row gap-sm">
+        {onSave && (
+          <button type="button" onClick={() => {
+            setSaveError(null);
+            void onSave(id, label).catch((e) => setSaveError(errorText(e)));
+          }}>Save As…</button>
+        )}
+        <button type="button" onClick={onClose}>Close</button>
+      </div>
+    </Modal>
+  );
 }
 
 function indexTree(roots: OutlineTreeNode[]): FlatIndex {
@@ -516,6 +569,10 @@ export function OutlineView(p: Props) {
   const structuralMoves = useRef<Promise<void> | null>(null);
   /** Revisions produced by this view's own edits and moves, keyed by item and previous revision. */
   const localChanges = useRef(new Map<string, OutlineNode>());
+  const attachmentWrites = useRef(new Set<Promise<unknown>>());
+  const attachmentRevisions = useRef(new Map<string, string>());
+  const [attachmentPreview, setAttachmentPreview] = useState<{ id: string; label: string } | null>(null);
+  const attachmentHandler = useRef<((id: string, write: () => Promise<OutlineMutationOutcome>) => Promise<OutlineMutationOutcome>) | null>(null);
   const [highlightId, setHighlightId] = useState<string | null>(null);
   /** A successful local addition to reveal after React has rendered the new row. */
   const [addedItem, setAddedItem] = useState<{
@@ -996,6 +1053,50 @@ export function OutlineView(p: Props) {
     return next;
   };
 
+  const waitForAttachmentWrites = async () => {
+    while (attachmentWrites.current.size > 0) await Promise.all(Array.from(attachmentWrites.current));
+  };
+
+  const afterAttachmentChanges = (id: string, rev: string): string => {
+    let current = rev;
+    const seen = new Set<string>();
+    while (!seen.has(current)) {
+      seen.add(current);
+      const next = attachmentRevisions.current.get(id + ":" + current);
+      if (!next) break;
+      current = next;
+    }
+    return current;
+  };
+
+  attachmentHandler.current = (id, write) => {
+    const earlierMoves = structuralMoves.current;
+    const earlierEdits = Array.from(pendingOutlineEdits.current);
+    const job = (async () => {
+      if (earlierMoves) await earlierMoves.catch(() => undefined);
+      await Promise.all(earlierEdits);
+      const out = await write();
+      if (out.outcome === "saved") {
+        rememberLocalChange(id, out.rev.base_rev, out);
+        if (out.rev.base_rev) attachmentRevisions.current.set(id + ":" + out.rev.base_rev, out.node.head_rev);
+        if (editSession.current?.id === id && editBaseRev.current) {
+          editBaseRev.current = afterAttachmentChanges(id, editBaseRev.current);
+        }
+      }
+      return out;
+    })();
+    const settled = job.then(() => undefined, () => undefined);
+    attachmentWrites.current.add(settled);
+    void settled.then(() => attachmentWrites.current.delete(settled));
+    return (async () => {
+      const out = await job;
+      // Show a local drop straight away, including while the item is being edited.
+      await reloadKeepingPlace();
+      p.onOutlineChanged?.();
+      return out;
+    })();
+  };
+
   const startEdit = (node: OutlineNode) => {
     lastTypedAt.current = Date.now();
     setItemMenu(null);
@@ -1008,9 +1109,19 @@ export function OutlineView(p: Props) {
     setTimeout(() => editInputRef.current?.focus(), 0);
   };
 
-  /** Save text, allowing it through only when the intervening changes were just moves. */
-  const saveEditedText = async (id: string, text: string, base: string): Promise<OutlineMutationOutcome> => {
+  useEffect(
+    () => registerOutlineAttachmentView(p.outlineId, p.vaultId, attachmentHandler),
+    [p.outlineId, p.vaultId],
+  );
+
+  /** Save text, allowing it through when the intervening changes were only moves or added attachments. */
+  const saveEditedText = async (id: string, text: string, base: string, fromMove = false): Promise<OutlineMutationOutcome> => {
+    // A move has waited for earlier attachment writes; later ones wait for this move.
+    if (!fromMove && attachmentWrites.current.size > 0) await waitForAttachmentWrites();
+    const originalBase = base;
+    base = afterAttachmentChanges(id, base);
     let out = await backend.editOutlineNode({ vaultId: p.vaultId, id, text, expectRev: base });
+    if (originalBase !== base) rememberLocalChange(id, originalBase, out);
     if (out.outcome === "saved") {
       rememberLocalChange(id, base, out);
       return out;
@@ -1020,7 +1131,9 @@ export function OutlineView(p: Props) {
     if (current.text === text) return { outcome: "no_op", node: current };
     try {
       const page = await backend.getOutlineTimeline({ vaultId: p.vaultId, nodeId: id, limit: 200 });
-      if (onlyMovesSince(page.entries.map((entry) => entry.rev), base, current.head_rev)) {
+      const revisions = page.entries.map((entry) => entry.rev);
+      if (onlyMovesSince(revisions, base, current.head_rev) ||
+          onlyMovesOrAttachmentsSince(revisions, originalBase, current.head_rev)) {
         out = await backend.editOutlineNode({
           vaultId: p.vaultId,
           id,
@@ -1036,8 +1149,19 @@ export function OutlineView(p: Props) {
     return out;
   };
 
-  const discardDraft = async (id: string) => {
+  const discardDraft = async (id: string, waited = false): Promise<void> => {
     draftNewIds.current.delete(id);
+    const address = { outlineId: p.outlineId, vaultId: p.vaultId, nodeId: id };
+    const pending = pendingOutlineItemDrops(address);
+    if (pending.length > 0) {
+      // Don't hold up the editor: the drop itself may be waiting for this edit to finish.
+      void Promise.all(pending).then(() => discardDraft(id, true));
+      return;
+    }
+    if (outlineItemReceivedAttachment(address) || (flat.byId.get(id)?.node.links.length ?? 0) > 0) {
+      if (waited) await reloadKeepingPlace();
+      return;
+    }
     try {
       await backend.deleteOutlineNode(id, p.vaultId);
     } catch {
@@ -1169,6 +1293,7 @@ export function OutlineView(p: Props) {
   ): Promise<OutlineMutationOutcome> => {
     const previous = structuralMoves.current;
     const earlierSaves = Array.from(finishingEdits.current);
+    const earlierAttachments = Array.from(attachmentWrites.current);
     let finish!: () => void;
     const done = new Promise<void>((resolve) => {
       finish = resolve;
@@ -1179,6 +1304,7 @@ export function OutlineView(p: Props) {
       try {
         if (previous) await previous;
         if (earlierSaves.length) await Promise.all(earlierSaves);
+      if (earlierAttachments.length) await Promise.all(earlierAttachments);
 
         const session = editSession.current;
         if (session) {
@@ -1192,7 +1318,7 @@ export function OutlineView(p: Props) {
           if (text && base && text !== session.savedText) {
             let saved: OutlineMutationOutcome;
             try {
-              saved = await saveEditedText(session.id, text, base);
+              saved = await saveEditedText(session.id, text, base, true);
             } catch (e) {
               session.needsReview = true;
               setErr(conflictMessage(null, session.text, editSession.current === session, errorText(e)));
@@ -1901,7 +2027,12 @@ export function OutlineView(p: Props) {
     }
   };
 
-  const openStoredLink = (raw: string) => {
+  const openStoredLink = (raw: string, label?: string) => {
+    const attachment = attachmentLinkId(raw);
+    if (attachment) {
+      setAttachmentPreview({ id: attachment, label: label || "Attachment" });
+      return;
+    }
     const c = classifyLinkTarget(raw);
     if (c.kind === "url") void backend.openUrl(c.target).catch((e) => p.onToast?.(errorText(e)));
     else if (c.kind === "node") void jumpToNode(c.target);
@@ -2338,24 +2469,27 @@ export function OutlineView(p: Props) {
             {!section && !isEditing && node.status === "blocked" && (
               <span className="status-word status-word-blocked">Blocked</span>
             )}
-            {!isEditing &&
-              node.links.map((lnk, i) => {
+            {node.links.map((lnk, i) => {
                 const target = storedLinkTarget(lnk);
+                const attachment = attachmentLinkId(target);
+                if (isEditing && !attachment) return null;
                 const kind = classifyLinkTarget(target).kind;
                 return (
                   <button
                     key={i}
                     type="button"
-                    className={`outline-link-chip outline-link-chip-${kind}`}
+                    className={`outline-link-chip outline-link-chip-${attachment ? "attachment" : kind}`}
                     onPointerDown={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => { if (attachment && isEditing) e.preventDefault(); }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      openStoredLink(target);
+                      openStoredLink(target, lnk.label);
                     }}
                     title={target}
                     aria-label={`Open link ${lnk.label || target}`}
                   >
-                    {kind === "url" ? "↗" : kind === "node" ? "↳" : "▤"} {lnk.label || target}
+                    {attachment ? <OutlineAttachmentThumbnail id={attachment} label={lnk.label} /> :
+                      kind === "url" ? "↗" : kind === "node" ? "↳" : "▤"} {lnk.label || target}
                   </button>
                 );
               })}
@@ -2724,7 +2858,7 @@ export function OutlineView(p: Props) {
                         key={i}
                         type="button"
                         className="link-btn small"
-                        onClick={() => openStoredLink(target)}
+                        onClick={() => openStoredLink(target, lnk.label)}
                         title={target}
                       >
                         ↗ {lnk.label || target}
@@ -2890,6 +3024,15 @@ export function OutlineView(p: Props) {
             </div>
           </div>
         </Modal>
+      )}
+      {attachmentPreview && (
+        <OutlineAttachmentPreview
+          key={attachmentPreview.id}
+          id={attachmentPreview.id}
+          label={attachmentPreview.label}
+          onClose={() => setAttachmentPreview(null)}
+          onSave={p.onSaveAttachment}
+        />
       )}
     </div>
   );

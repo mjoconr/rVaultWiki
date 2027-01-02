@@ -3138,6 +3138,7 @@ pub fn run() {
             outliner::set_outline_editing,
             outliner::clear_outline_editing,
             outliner::edit_outline_node,
+            outliner::add_outline_attachment_link,
             outliner::set_outline_status,
             outliner::move_outline_node,
             outliner::delete_outline_node,
