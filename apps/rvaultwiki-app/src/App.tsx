@@ -44,6 +44,7 @@ import {
   type OutlineDropTarget,
 } from "./lib/outlineFileDrop";
 import { beginOutlineItemDrop, linkOutlineItemAttachment } from "./lib/outlineAttachmentLinks";
+import { pickImageForOutline } from "./lib/outlineImagePicker";
 import { Editor, type EditorHandle, type EditorJump, type EditorSelection, type WikiLinkSuggestion } from "./components/Editor";
 import { OutlineView, showOutlineItem } from "./components/OutlineView";
 import { FindBar } from "./components/FindBar";
@@ -2566,6 +2567,36 @@ export default function App() {
       }
     });
 
+  const pickingOutlineImage = useRef(false);
+  const pickOutlineImage = async (nodeId: string) => {
+    if (!vault || !activeExtraTab || activeExtraTab.kind !== "outline" || pickingOutlineImage.current) return;
+    pickingOutlineImage.current = true;
+    const target = {
+      outlineId: activeExtraTab.id,
+      vaultId: activeExtraTab.vaultId,
+      storageVaultId: activeExtraTab.vaultId ?? vault.vault_id,
+      generation: outlineGeneration.current,
+      nodeId,
+    };
+    try {
+      await pickImageForOutline(target, {
+        open: () => open({
+          multiple: false,
+          directory: false,
+          pickerMode: "image",
+          filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff", "svg"] }],
+        }),
+        guard: () => guardOutlineDrop(target),
+        attach: dropOnOutline,
+        onError: (e) => {
+          if (outlineGeneration.current === target.generation) toast(errorText(e));
+        },
+      });
+    } finally {
+      pickingOutlineImage.current = false;
+    }
+  };
+
   const outlineDropRef = useRef<(key: string, files: IncomingFile[], nodeId?: string) => Promise<void> | void>(() => undefined);
   outlineDropRef.current = (key, files, nodeId) => {
     if (!vault || !activeExtraTab || activeExtraTab.kind !== "outline" || activeExtraTab.key !== key) return;
@@ -3327,6 +3358,7 @@ export default function App() {
                   : vault.sync_role !== "member"
               }
               phone={phone}
+              onAddImage={pickOutlineImage}
               refreshTick={outlineRefreshTick}
               onOutlineChanged={() => void refreshMountsAndOutlines()}
               onSaveAttachment={async (id, filename) => {

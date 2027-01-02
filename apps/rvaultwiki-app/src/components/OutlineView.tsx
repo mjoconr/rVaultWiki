@@ -99,6 +99,7 @@ interface Props {
   localAuthor?: string;
   onFind?: () => void;
   onSaveAttachment?: (id: string, filename: string) => Promise<void>;
+  onAddImage?: (nodeId: string) => Promise<void>;
 }
 
 export type LinkedTarget =
@@ -2947,6 +2948,19 @@ export function OutlineView(p: Props) {
         >
           <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleOutdent(editingNode)} aria-label="Outdent">⇤</button>
           <button type="button" onPointerDown={keepFocus} onMouseDown={keepFocus} onClick={() => handleIndent(editingNode)} aria-label="Indent">⇥</button>
+          {p.onAddImage && (
+            <button
+              type="button"
+              className="outline-add-image"
+              onPointerDown={keepFocus}
+              onMouseDown={keepFocus}
+              onClick={() => void p.onAddImage?.(editingNode.id)}
+              aria-label="Add image"
+              title="Add image"
+            >
+              +
+            </button>
+          )}
           <button
             type="button"
             onPointerDown={keepFocus}
