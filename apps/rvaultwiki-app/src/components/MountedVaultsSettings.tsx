@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { backend, errorText } from "../api";
 import type { MountedVaultView, SealedKeyStatus } from "../types";
 import { PasswordInput } from "./PasswordInput";
+import { DropboxPublishSettings } from "./DropboxPublishSettings";
 
 interface Props {
   isMemberVault: boolean;
@@ -77,7 +78,8 @@ export function MountedVaultsSettings(p: Props) {
   if (p.isMemberVault) {
     return (
       <div className="muted small">
-        Mounted shared vaults are managed from your primary personal vault.
+        <div>Mounted shared vaults are managed from your primary personal vault.</div>
+        <DropboxPublishSettings mounts={[]} keyStatus={null} isMemberVault onPublish={() => {}} />
       </div>
     );
   }
@@ -192,6 +194,52 @@ export function MountedVaultsSettings(p: Props) {
 
   return (
     <div className="stack gap-md">
+      {err && <div className="error small" role="alert">{err}</div>}
+      <section className="settings-section">
+        <h4>Sealed Secret Drop-Box Keypair</h4>
+        <p className="muted small">
+          Agents encrypt deposited passwords to your X25519 public key. Your private key is
+          stored passphrase-wrapped inside this primary vault so it syncs encrypted to your
+          other devices.
+        </p>
+
+        {keyStatus?.has_private_key ? (
+          <div className="stack gap-sm">
+            <div className="small">
+              <strong>Key fingerprint (pin this on agents):</strong>
+            </div>
+            <div className="row gap-sm">
+              <code className="fingerprint-code">{keyStatus.key_id}</code>
+              <button type="button" className="small" onClick={copyFingerprint}>
+                Copy
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form className="stack gap-sm" onSubmit={handleInitKey}>
+            <PasswordInput
+              value={keyPassphrase}
+              onChange={(e) => setKeyPassphrase(e.target.value)}
+              placeholder="Passphrase to protect your sealed-secret private key"
+            />
+            <button
+              type="submit"
+              className="primary small"
+              disabled={keyBusy || !keyPassphrase}
+            >
+              {keyBusy ? "Generating…" : "Initialize Sealed Secret Keypair"}
+            </button>
+          </form>
+        )}
+
+        <DropboxPublishSettings
+          mounts={mounts}
+          keyStatus={keyStatus}
+          loading={loading}
+          onPublish={(id, name) => void handlePublishKey(id, name)}
+        />
+      </section>
+
       <section className="settings-section">
         <h4>Mounted Shared Vaults</h4>
         <p className="muted small">
@@ -200,7 +248,6 @@ export function MountedVaultsSettings(p: Props) {
           to your personal vault.
         </p>
 
-        {err && <div className="error small">{err}</div>}
         {loading && <div className="muted small">Loading mounts…</div>}
 
         {mounts.length === 0 && !loading && (
@@ -362,67 +409,6 @@ export function MountedVaultsSettings(p: Props) {
             {busy ? "Mounting…" : "Mount Shared Vault"}
           </button>
         </form>
-      </section>
-
-      <section className="settings-section">
-        <h4>Sealed Secret Drop-Box Keypair</h4>
-        <p className="muted small">
-          Agents encrypt deposited passwords to your X25519 public key. Your private key is
-          stored passphrase-wrapped inside this primary vault so it syncs encrypted to your
-          other devices.
-        </p>
-
-        {keyStatus?.has_private_key ? (
-          <div className="stack gap-sm">
-            <div className="small">
-              <strong>Key fingerprint (pin this on agents):</strong>
-            </div>
-            <div className="row gap-sm">
-              <code className="fingerprint-code">{keyStatus.key_id}</code>
-              <button type="button" className="small" onClick={copyFingerprint}>
-                Copy
-              </button>
-            </div>
-            {(() => {
-              const unpublished = mounts.filter((m) => m.open && m.sealed_key_id !== keyStatus.key_id);
-              if (unpublished.length === 0) return null;
-              return (
-                <div className="dropbox-publish-hint stack gap-sm">
-                  <div className="small">
-                    <strong>Publish to your mounted shared vaults:</strong> agents need this public key published in each mounted vault before they can drop sealed secrets.
-                  </div>
-                  <div className="row gap-sm wrap">
-                    {unpublished.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className="primary small"
-                        onClick={() => handlePublishKey(m.shared_vault_id, m.display_name)}
-                      >
-                        Publish key to {m.display_name}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
-        ) : (
-          <form className="stack gap-sm" onSubmit={handleInitKey}>
-            <PasswordInput
-              value={keyPassphrase}
-              onChange={(e) => setKeyPassphrase(e.target.value)}
-              placeholder="Passphrase to protect your sealed-secret private key"
-            />
-            <button
-              type="submit"
-              className="primary small"
-              disabled={keyBusy || !keyPassphrase}
-            >
-              {keyBusy ? "Generating…" : "Initialize Sealed Secret Keypair"}
-            </button>
-          </form>
-        )}
       </section>
     </div>
   );

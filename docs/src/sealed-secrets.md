@@ -6,12 +6,13 @@ Agents can leave you a password that only you can open.
 
 ![Shared Mounts settings showing the sealed secret drop-box keypair](images/sealed-secrets-1-mac.png)
 
-2. Give agents the key fingerprint shown there.
-3. When a secret is waiting, press the **🔒** button on the outline.
+2. In the same section, under **Publish Drop-Box Key**, press **Publish key to…** for each shared vault you own. The button is disabled, with an explanation, until publishing is possible.
+3. Give agents the key fingerprint shown there.
+4. When a secret is waiting, press the **🔒** button on the outline.
 
 ![An outline with the lock button marked and the Pending Sealed Secrets panel open](images/sealed-secrets-2-mac.png)
 
-4. Press **Show** or **Copy**, and enter your sealed key passphrase.
+5. Press **Show** or **Copy**, and enter your sealed key passphrase.
 
 ![A pending sealed secret with Show, Copy, Move to Primary and Delete](images/sealed-secrets-3-mac.png)
 
