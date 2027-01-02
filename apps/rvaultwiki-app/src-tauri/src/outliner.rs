@@ -230,6 +230,50 @@ pub async fn edit_outline_node(
     .await
 }
 
+/// Add a dropped file to an item without changing its text or existing links.
+#[tauri::command]
+pub async fn add_outline_attachment_link(
+    state: State<'_, AppState>,
+    vault_id: Option<String>,
+    outline_id: String,
+    id: String,
+    link: OutlineLink,
+) -> CmdResult<OutlineMutationOutcome> {
+    with_target_vault(&state, vault_id.as_deref(), |v| {
+        let unavailable = || "This outline item is no longer available.".to_string();
+        let current = v.outline_node(&id).ok_or_else(unavailable)?;
+        if current.outline_id != outline_id {
+            return Err(unavailable());
+        }
+        let mut cursor = Some(id.as_str());
+        let mut seen = std::collections::HashSet::new();
+        while let Some(node_id) = cursor {
+            if !seen.insert(node_id) {
+                return Err(unavailable());
+            }
+            let node = v.outline_node(node_id).ok_or_else(unavailable)?;
+            if node.deleted {
+                return Err(unavailable());
+            }
+            cursor = node.parent_id.as_deref();
+        }
+        let attachment = link
+            .target
+            .strip_prefix("attachment:")
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let web_link = link.target.starts_with("https://") || link.target.starts_with("http://");
+        if !web_link && !attachment.is_some_and(|attachment| v.attachment(attachment).is_some()) {
+            return Err("Attachment not found".to_string());
+        }
+        let mut links = current.links.clone();
+        links.push(link);
+        let who = v.outline_author();
+        v.set_outline_links(&id, None, links, &who, None)
+            .map_err(friendly)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn set_outline_status(
     state: State<'_, AppState>,
