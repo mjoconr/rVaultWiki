@@ -2045,3 +2045,18 @@ html.phone-layout .outline-row > .outline-caret:not(.leaf)::after {
 .outline-row-main:has(.outline-link-chip-attachment) {
   align-items: center;
 }
+
+/* Desktop: drag the sidebar's right edge to change its width. */
+.app:not(.phone) .sidebar.resizable { position: relative; flex: none; min-width: 160px; max-width: max(160px, calc(100vw - 360px)); }
+.sidebar-resize {
+  position: absolute; top: 0; bottom: 0; right: -4px; width: 8px; z-index: 5;
+  cursor: col-resize; touch-action: none; background: transparent;
+}
+.sidebar-resize::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 3px; width: 2px;
+  background: transparent; transition: background 0.12s;
+}
+.sidebar-resize:hover::after, .sidebar-resize:focus-visible::after, body.sidebar-resizing .sidebar-resize::after { background: var(--accent); }
+.sidebar-resize:focus-visible { outline: none; }
+body.sidebar-resizing, body.sidebar-resizing * { cursor: col-resize !important; -webkit-user-select: none; user-select: none; }
+.app.phone .sidebar-resize { display: none; }

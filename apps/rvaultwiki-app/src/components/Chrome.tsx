@@ -1,6 +1,6 @@
 import type React from "react";
 // Toolbar, tab bar and sidebar.
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type TouchEvent as ReactTouchEvent } from "react";
 import { backend } from "../api";
 import type { MountedVaultView, OutlineSearchHit, OutlineSummary, PageRef, SearchHit } from "../types";
 import { MagnifierIcon } from "./FindButton";
@@ -8,6 +8,7 @@ import { modKey, sidebarShortcut, useDebounced } from "../hooks";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { moveInOrder, orderIds, outlineOrderKey, readOrder, rememberOrder, tabOrderKey, writeOrder } from "../lib/navOrder";
 import { useNavReorder, useOrderVersion } from "../lib/useNavReorder";
+import { SIDEBAR_KEY_STEP, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, clampSidebarWidth, dragSidebarWidth, readSidebarWidth, writeSidebarWidth } from "../lib/sidebarWidth";
 
 export type SyncState = "off" | "idle" | "syncing" | "error";
 
@@ -486,8 +487,59 @@ export function Sidebar(p: {
   onClose?: () => void;
   /** Phones: the vault dropdown at the top of the Pages drawer. */
   vaultSwitcher?: ReactNode;
+  /** Desktop: the right edge can be dragged to change the width. */
+  resizable?: boolean;
 }) {
   const [filter, setFilter] = useState("");
+  const asideRef = useRef<HTMLElement | null>(null);
+  const [width, setWidth] = useState<number | null>(() => (p.resizable ? readSidebarWidth() : null));
+  const resizeDrag = useRef<{ pointerId: number; startX: number; startWidth: number; width: number; moved: boolean } | null>(null);
+
+  useEffect(() => {
+    setWidth(p.resizable ? readSidebarWidth() : null);
+  }, [p.resizable]);
+  useEffect(() => () => document.body.classList.remove("sidebar-resizing"), []);
+
+  const shownWidth = () => asideRef.current?.getBoundingClientRect().width || width || 230;
+  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startWidth = shownWidth();
+    resizeDrag.current = { pointerId: e.pointerId, startX: e.clientX, startWidth, width: startWidth, moved: false };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // capture is best effort
+    }
+    document.body.classList.add("sidebar-resizing");
+  };
+  const onResizePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = resizeDrag.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    d.width = dragSidebarWidth(d.startWidth, d.startX, e.clientX, window.innerWidth);
+    d.moved = true;
+    setWidth(d.width);
+  };
+  const endResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = resizeDrag.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    resizeDrag.current = null;
+    document.body.classList.remove("sidebar-resizing");
+    if (d.moved) writeSidebarWidth(d.width);
+  };
+  const onResizeKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const step = e.key === "ArrowLeft" ? -SIDEBAR_KEY_STEP : e.key === "ArrowRight" ? SIDEBAR_KEY_STEP : 0;
+    if (!step) return;
+    e.preventDefault();
+    const next = clampSidebarWidth(shownWidth() + step, window.innerWidth);
+    setWidth(next);
+    writeSidebarWidth(next);
+  };
+  const resetWidth = () => {
+    setWidth(null);
+    writeSidebarWidth(null);
+  };
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() =>
     readCollapsedSections(p.vaultId),
   );
@@ -660,7 +712,11 @@ export function Sidebar(p: {
     : [];
 
   return (
-    <aside className="sidebar safe-area">
+    <aside
+      ref={asideRef}
+      className={p.resizable ? "sidebar safe-area resizable" : "sidebar safe-area"}
+      style={p.resizable && width !== null ? { width } : undefined}
+    >
       {p.onClose && (
         <div className="drawer-head sidebar-head">
           <h3>Pages</h3>
@@ -917,6 +973,26 @@ export function Sidebar(p: {
         )}
       </div>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems} onClose={() => setMenu(null)} />}
+      {p.resizable && (
+        <div
+          className="sidebar-resize"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize sidebar"
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={width ?? undefined}
+          tabIndex={0}
+          title="Drag to change the sidebar width. Double-click for the default width."
+          onPointerDown={onResizePointerDown}
+          onPointerMove={onResizePointerMove}
+          onPointerUp={endResize}
+          onPointerCancel={endResize}
+          onLostPointerCapture={endResize}
+          onDoubleClick={resetWidth}
+          onKeyDown={onResizeKey}
+        />
+      )}
     </aside>
   );
 }

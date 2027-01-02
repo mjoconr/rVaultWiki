@@ -3298,6 +3298,7 @@ export default function App() {
             onMode={setSidebar}
             onClose={phone ? () => setSidebar(null) : undefined}
             vaultSwitcher={phone ? vaultSwitcher : undefined}
+            resizable={!phone}
           />
         )}
         <section className="content">
