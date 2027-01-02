@@ -17,6 +17,8 @@ export interface OutlineDropTarget {
   /** Explicit vault id, so a vault switch can't send the file to another vault. */
   storageVaultId: string;
   generation: number;
+  /** The outline item under the pointer when the file was dropped. */
+  nodeId?: string;
 }
 
 export interface OutlineDropPage {
@@ -29,13 +31,17 @@ interface DropElement {
   getAttribute(name: string): string | null;
 }
 
-export function fileDropTarget(el: DropElement | null): { kind: "page" } | { kind: "outline"; key: string } | null {
+export function fileDropTarget(el: DropElement | null): { kind: "page" } | { kind: "outline"; key: string; nodeId?: string } | null {
   if (!el) return null;
   if (el.closest(".editor, .editor-input, .page-view")) return { kind: "page" };
   const outline = el.closest("[data-outline-file-drop]");
   if (!outline || el.closest('.modal-backdrop, [role="dialog"], [role="menu"]')) return null;
   const key = outline.getAttribute("data-outline-file-drop");
-  return key ? { kind: "outline", key } : null;
+  if (!key) return null;
+  const row = el.closest("[data-node-id]");
+  const rowOutline = row?.closest("[data-outline-file-drop]");
+  const nodeId = row && rowOutline && rowOutline.getAttribute("data-outline-file-drop") === key ? row.getAttribute("data-node-id") : null;
+  return nodeId ? { kind: "outline", key, nodeId } : { kind: "outline", key };
 }
 
 const titleKey = (s: string) => s.split(/\s+/u).filter(Boolean).join(" ").toLowerCase();
@@ -107,6 +113,7 @@ export interface OutlineDropDeps extends OutlineDropBackend {
   addAttachmentBytes(pageId: string, filename: string, data: string, vaultId?: string): Promise<AttachmentInfo>;
   deleteAttachment(id: string, vaultId?: string): Promise<void>;
   appendLink(page: OutlineDropPage, target: OutlineDropTarget, link: string): Promise<void>;
+  linkToItem?(target: OutlineDropTarget & { nodeId: string }, attachment: AttachmentInfo): Promise<void>;
   guard(): void;
   errorText(e: unknown): string;
 }
@@ -193,6 +200,17 @@ export async function dropFilesOnOutline(
           await deps.deleteAttachment(a.id, target.storageVaultId).catch(() => undefined);
         }
         throw e;
+      }
+      if (target.nodeId && deps.linkToItem) {
+        deps.guard();
+        try {
+          await deps.linkToItem({ ...target, nodeId: target.nodeId }, a);
+        } catch (e) {
+          deps.guard();
+          // The file is already linked from the wiki page, so keep it there.
+          result.errors.push("“" + filename + "” was saved to the wiki page “" + result.page.title + "”, but wasn’t added to the outline item. " + deps.errorText(e));
+          continue;
+        }
       }
       result.added.push(filename);
       if (note) result.notes.push(note);

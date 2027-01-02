@@ -407,6 +407,13 @@ async function fixture(options: {
 
   const f = {
     backend, toasts,
+    async dropModules() {
+      const result: Any = {};
+      for (const [file, exports] of modules) {
+        if (file.endsWith("/outlineAttachmentLinks.ts")) Object.assign(result, exports);
+      }
+      return result;
+    },
     setPhone(phone: boolean) { props = { ...props, phone }; dirty = true; },
     async drag(sourceId: string, targetId: string) {
       const target = row(targetId);

@@ -25,7 +25,7 @@ Pasting gives plain text by default. **Cmd/Ctrl+Shift+V** converts copied HTML t
 
 **Attachments:** drop or paste images and files into a page. Images show inline; other files have **Save As…**. Every attachment is encrypted inside the vault.
 
-**Dropping files onto an outline:** the file is attached to the wiki page with the same title as the outline, in the same vault. For example, dropping a file onto **Agent - rVaultWiki** adds it to the wiki page **Agent - rVaultWiki**. The page is created if it doesn't exist. A short message says where the file went and lets you open that page.
+**Dropping files onto an outline:** dropping a file onto an item adds a link to that item and shows a small preview for pictures. Select the link to view the picture or save the file. The file is also attached to the wiki page with the same title as the outline, in the same vault. For example, dropping a file onto **Agent - rVaultWiki** adds it to the wiki page **Agent - rVaultWiki**. Dropping onto empty space in the outline adds the file only to that wiki page. The page is created if it doesn't exist. A short message says where the file went and lets you open that page.
 
 **Size limits:** pictures are shrunk automatically when added (paste, drop or **Attach File…**): at most 2560 px on the long edge, re-encoded as JPEG, WebP or PNG, aiming for under 2 MB. Videos over 20 MB aren't stored in the vault; a short message offers to add the video as a link instead. Animated GIFs and SVGs are kept as they are.
 
