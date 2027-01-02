@@ -810,6 +810,7 @@ button.danger-outline:hover:not(:disabled) { background: #fdecea; border-color: 
 }
 
 .outline-edit-wrap {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -2061,3 +2062,15 @@ html.phone-layout .outline-row > .outline-caret:not(.leaf)::after {
 .sidebar-resize:focus-visible { outline: none; }
 body.sidebar-resizing, body.sidebar-resizing * { cursor: col-resize !important; -webkit-user-select: none; user-select: none; }
 .app.phone .sidebar-resize { display: none; }
+
+/* @ tag suggestions open just below the outline item being edited. */
+html .outline-edit-wrap .wiki-autocomplete.outline-tag-autocomplete {
+  top: calc(100% + 2px);
+  bottom: auto;
+  left: 0;
+  right: auto;
+  width: min(420px, 100%);
+  min-width: min(240px, 100%);
+  max-height: min(240px, 45vh);
+}
+.outline-tag-link { text-decoration-style: dotted; font-weight: 500; }

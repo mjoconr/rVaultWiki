@@ -1,6 +1,6 @@
 /**
  * Splitting outline item text into plain text, web links, wiki links,
- * node references and sealed-secret chips, for clickable rendering.
+ * node references, @ tags and sealed-secret chips, for clickable rendering.
  */
 
 export type OutlineTextPart =
@@ -8,10 +8,12 @@ export type OutlineTextPart =
   | { kind: "url"; value: string }
   | { kind: "wiki"; value: string; target: string }
   | { kind: "node"; value: string }
+  /** `@weather-firmware`: points at a page or agent outline by its title. */
+  | { kind: "tag"; value: string; tag: string }
   | { kind: "secret"; id: string; label: string };
 
 const TOKEN =
-  /\[\[secret:([^|\]]+)(?:\|([^\]]*))?\]\]|\[\[([^\]\n]+)\]\]|(https?:\/\/[^\s<>"'\]\)]+)|\bnode_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
+  /\[\[secret:([^|\]]+)(?:\|([^\]]*))?\]\]|\[\[([^\]\n]+)\]\]|(https?:\/\/[^\s<>"'\]\)]+)|\bnode_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|(^|[^A-Za-z0-9_@./-])@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)/g;
 
 /** Trim trailing punctuation that is not part of a URL, keeping balanced brackets. */
 function trimUrl(raw: string): string {
@@ -38,9 +40,14 @@ export function splitOutlineText(text: string): OutlineTextPart[] {
   TOKEN.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = TOKEN.exec(text)) !== null) {
+    let start = m.index;
     let end = m.index + m[0].length;
     let part: OutlineTextPart;
-    if (m[1] !== undefined) {
+    if (m[6] !== undefined) {
+      // The character before the @ (group 5) stays plain text.
+      start = m.index + m[5].length;
+      part = { kind: "tag", value: "@" + m[6], tag: m[6].toLowerCase() };
+    } else if (m[1] !== undefined) {
       part = { kind: "secret", id: m[1], label: (m[2] ?? "Sealed secret").trim() || "Sealed secret" };
     } else if (m[3] !== undefined) {
       const target = m[3].split("|")[0].trim();
@@ -52,7 +59,7 @@ export function splitOutlineText(text: string): OutlineTextPart[] {
     } else {
       part = { kind: "node", value: m[0] };
     }
-    if (m.index > last) parts.push({ kind: "text", value: text.slice(last, m.index) });
+    if (start > last) parts.push({ kind: "text", value: text.slice(last, start) });
     parts.push(part);
     last = end;
     TOKEN.lastIndex = end;

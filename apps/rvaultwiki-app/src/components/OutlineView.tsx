@@ -19,6 +19,7 @@ import { OutlineStatusPopup, STATUS_MARKS } from "./OutlineStatusPopup";
 import { confirmDialog, isPromptDialogOpen } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
 import { resolveSharedLink } from "../lib/outlineLinks";
+import { buildTagTargets, filterTagTargets, insertTag, resolveTag, tagQueryAt, type TagTarget } from "../lib/outlineTags";
 import { outlineEditBottomPadding, outlineEditScrollDelta, type OutlineEditGeometry } from "../lib/outlineEditScroll";
 import {
   outdentMove,
@@ -195,6 +196,7 @@ function NodeTextDisplay({
   onOpenUrl,
   onOpenWiki,
   onOpenNode,
+  onOpenTag,
 }: {
   text: string;
   onClickText: () => void;
@@ -202,6 +204,7 @@ function NodeTextDisplay({
   onOpenUrl: (url: string) => void;
   onOpenWiki: (target: string) => void;
   onOpenNode: (nodeId: string) => void;
+  onOpenTag?: (tag: string) => void;
 }) {
   const parts = splitOutlineText(text);
   const stop = (e: React.SyntheticEvent) => {
@@ -254,6 +257,22 @@ function NodeTextDisplay({
                 onClick={(e) => {
                   e.stopPropagation();
                   onOpenWiki(part.target);
+                }}
+              >
+                {part.value}
+              </button>
+            );
+          case "tag":
+            return (
+              <button
+                key={idx}
+                type="button"
+                className="outline-inline-link outline-tag-link"
+                title={`Open ${part.value}`}
+                onPointerDown={stop}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenTag?.(part.tag);
                 }}
               >
                 {part.value}
@@ -574,6 +593,20 @@ export function OutlineView(p: Props) {
   } | null>(null);
 
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
+  // @ tag completion while editing an item.
+  const [tagAc, setTagAc] = useState<{ start: number; end: number; query: string; idx: number } | null>(null);
+  const [tagTargets, setTagTargets] = useState<TagTarget[] | null>(null);
+  const tagLoad = useRef<Promise<TagTarget[]> | null>(null);
+  /** A suggestion is being tapped; the editor's blur must not save and close. */
+  const tagPicking = useRef(false);
+  const tagMatches = useMemo(
+    () => (tagAc && tagTargets ? filterTagTargets(tagTargets, tagAc.query) : []),
+    [tagAc, tagTargets],
+  );
+  useEffect(() => {
+    setTagAc(null);
+    tagPicking.current = false;
+  }, [editingId]);
   const mainRef = useRef<HTMLDivElement | null>(null);
   /** Scroll anchor: rows visible before a reload, top-most first. */
   const anchorRef = useRef<{ id: string; offset: number }[] | null>(null);
@@ -1994,6 +2027,70 @@ export function OutlineView(p: Props) {
     return () => setOutlineFindAdapter(null, adapter);
   }, [tree, rootTreeNode, flat, p.outlineId, p.vaultId]);
 
+  const loadTagTargets = (fresh = false): Promise<TagTarget[]> => {
+    if (!tagLoad.current || fresh) {
+      const load: Promise<TagTarget[]> = Promise.all([backend.listPages(p.vaultId), backend.listOutlines(p.vaultId)])
+        .then(([pages, outlines]) => {
+          const targets = buildTagTargets(pages, outlines);
+          if (tagLoad.current === load) setTagTargets(targets);
+          return targets;
+        })
+        .catch((e) => {
+          if (tagLoad.current === load) tagLoad.current = null;
+          p.onToast?.(errorText(e));
+          return [] as TagTarget[];
+        });
+      tagLoad.current = load;
+    }
+    return tagLoad.current;
+  };
+
+  const updateTagAc = (value: string, caret: number) => {
+    const q = tagQueryAt(value, caret);
+    if (!q) {
+      if (tagAc) setTagAc(null);
+      return;
+    }
+    if (!tagAc) void loadTagTargets(true);
+    setTagAc({ ...q, idx: tagAc && tagAc.start === q.start && tagAc.query === q.query ? tagAc.idx : 0 });
+  };
+
+  const applyTag = (target: TagTarget) => {
+    const ac = tagAc;
+    tagPicking.current = false;
+    setTagAc(null);
+    if (!ac) return;
+    const current = editSession.current?.text ?? editText;
+    const next = insertTag(current, ac.start, ac.end, target.tag);
+    const ta = editInputRef.current;
+    noteTyping();
+    if (ta) changeEditText(ta, next.text);
+    else {
+      if (editSession.current) editSession.current.text = next.text;
+      setEditText(next.text);
+    }
+    window.setTimeout(() => {
+      const el = editInputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      try {
+        el.setSelectionRange(next.caret, next.caret);
+      } catch {
+        // ignore
+      }
+    }, 0);
+  };
+
+  const openTag = async (tag: string) => {
+    const hit = resolveTag(tag, await loadTagTargets(true));
+    if (!hit) {
+      p.onToast?.(`No page or agent matches @${tag}.`);
+      return;
+    }
+    if (hit.kind === "outline") p.onOpenLinked?.({ kind: "outline", id: hit.id, vaultId: p.vaultId, title: hit.title });
+    else p.onOpenLinked?.({ kind: "page", id: hit.id, vaultId: p.vaultId });
+  };
+
   const jumpToNode = async (nodeId: string) => {
     if (flat.byId.has(nodeId)) {
       revealNode(nodeId);
@@ -2396,12 +2493,39 @@ export function OutlineView(p: Props) {
                   onChange={(e) => {
                     noteTyping();
                     changeEditText(e.currentTarget, e.target.value);
+                    updateTagAc(e.target.value, e.currentTarget.selectionStart ?? e.target.value.length);
                   }}
                   onFocus={() => {
                     lastTypedAt.current = Date.now();
                   }}
-                  onBlur={() => commitEdit(node, false)}
+                  onBlur={() => {
+                    if (tagPicking.current) return;
+                    setTagAc(null);
+                    void commitEdit(node, false);
+                  }}
                   onKeyDown={(e) => {
+                    if (tagAc && !e.nativeEvent?.isComposing) {
+                      const n = tagMatches.length;
+                      if (n > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.altKey && !e.metaKey && !e.ctrlKey) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const step = e.key === "ArrowDown" ? 1 : -1;
+                        setTagAc({ ...tagAc, idx: (tagAc.idx + step + n) % n });
+                        return;
+                      }
+                      if (n > 0 && (e.key === "Enter" || e.key === "Tab")) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        applyTag(tagMatches[tagAc.idx] ?? tagMatches[0]);
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setTagAc(null);
+                        return;
+                      }
+                    }
                     if (e.key === "Enter") {
                       // Items are single bullets, so Enter saves. Shift+Enter does the same.
                       e.preventDefault();
@@ -2463,6 +2587,46 @@ export function OutlineView(p: Props) {
                     }
                   }}
                 />
+                {tagAc && tagMatches.length > 0 && (
+                  <div
+                    className="wiki-autocomplete outline-tag-autocomplete"
+                    role="listbox"
+                    aria-label="Page and agent suggestions"
+                    onPointerDown={(e) => {
+                      // Keep the editor open while a suggestion is tapped or clicked.
+                      e.stopPropagation();
+                      tagPicking.current = true;
+                      window.setTimeout(() => {
+                        tagPicking.current = false;
+                      }, 800);
+                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                  >
+                    {tagMatches.map((t, i) => (
+                      <button
+                        key={`${t.kind}:${t.id}`}
+                        type="button"
+                        role="option"
+                        aria-selected={i === tagAc.idx}
+                        className={`wiki-ac-item ${i === tagAc.idx ? "active" : ""}`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          applyTag(t);
+                        }}
+                      >
+                        <span className="wiki-ac-label">
+                          {t.kind === "outline" ? "≡ " : ""}
+                          {t.label}
+                        </span>
+                        <span className="wiki-ac-group tiny muted">
+                          @{t.tag} · {t.agent ? "Agent" : t.kind === "outline" ? "Outline" : "Page"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {concisionWarn && (
                   <div className="outline-concision-hint">
                     {words}w · keep bullets concise (≤25w, 1 sentence)
@@ -2488,6 +2652,7 @@ export function OutlineView(p: Props) {
                 onOpenUrl={(url) => void backend.openUrl(url).catch((e) => p.onToast?.(errorText(e)))}
                 onOpenWiki={(target) => void openWikiTarget(target)}
                 onOpenNode={(id) => void jumpToNode(id)}
+                onOpenTag={(tag) => void openTag(tag)}
               />
             )}
             {!section && !isEditing && node.status === "blocked" && (
