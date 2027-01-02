@@ -1372,9 +1372,12 @@ export function OutlineView(p: Props) {
 
   const handleIndent = async (node: OutlineNode) => {
     const sibs = flat.siblingsOf.get(node.id) ?? [];
-    const idx = sibs.findIndex((s) => s.node.id === node.id);
+    // Indent under the sibling shown just above this item. Blocked items are
+    // displayed first, so the saved sibling order can differ from the screen.
+    const displayed = blockedFirst(sibs.filter((s) => s.node.id === node.id || !isHidden(s)));
+    const idx = displayed.findIndex((s) => s.node.id === node.id);
     if (idx <= 0) return;
-    const prevSibling = sibs[idx - 1].node;
+    const prevSibling = displayed[idx - 1].node;
     const from = spotOf(flat, node.id);
     try {
       const out = await moveKeepingDraft({
