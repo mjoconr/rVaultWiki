@@ -54,14 +54,14 @@ Your outline shows one line per item, with its status mark.
 - **Tab** indents the item; **Shift+Tab** outdents it.
 - While editing, **Option+Shift+Up** and **Option+Shift+Down** (Mac), or **Alt+Shift+Up** and **Alt+Shift+Down**, move the item up or down. You can also drag the item you are editing by its drag handle.
 - **Escape** cancels the edit.
-- Hover over an item to use **↑**, **↓** and **＋** (add child).
+- Hover over an item to use **↑**, **↓** and **＋** (add child). Section headings such as **To-do** also show **＋**, which adds a new item to that section and puts the cursor in it.
 - The item **⋯** menu also has **Edit**, **Details**, **Add child**, **Add sibling**, **Indent**, **Outdent**, **Move up**, **Move down**, **Zoom in**, **History**, **Archive branch** and **Delete**.
 
 **Zoom in** shows one branch on its own.
 
 ### Editing on iPhone and iPad
 
-Full outline editing works on iPhone and iPad. Use the **⋯** menu on each item. The Timeline and Secrets views open as sheets with a **Done** button.
+Full outline editing works on iPhone and iPad. Tap **＋** on a section heading to add an item to that section and start typing. Use the **⋯** menu on each item. The Timeline and Secrets views open as sheets with a **Done** button.
 
 ### Short items
 

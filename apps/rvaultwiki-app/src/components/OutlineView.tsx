@@ -2065,7 +2065,7 @@ export function OutlineView(p: Props) {
     if (editingId && editingId !== id) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     const target = e.target as HTMLElement;
-    if (target.closest("input, textarea, .sealed-chip, .outline-inline-link, .outline-link-chip, .outline-caret, .status-mark, .outline-row-actions")) return;
+    if (target.closest("input, textarea, .sealed-chip, .outline-inline-link, .outline-link-chip, .outline-caret, .status-mark, .outline-section-phone-add, .outline-row-actions")) return;
     const touch = e.pointerType === "touch" || e.pointerType === "pen";
     dragRef.current = {
       id,
@@ -2371,6 +2371,25 @@ export function OutlineView(p: Props) {
             {(section || !isEditing) && dotRows.has(node.id) && changedDot}
           </span>
 
+          {p.phone && section && (
+            <button
+              type="button"
+              className="icon-btn tiny outline-section-phone-add"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                cancelLongPress();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleAddChild(node.id);
+              }}
+              title="Add child"
+              aria-label="Add child"
+            >
+              ＋
+            </button>
+          )}
+
           <div className="outline-row-actions">
             {!p.phone && !section && (
               <>
@@ -2394,16 +2413,18 @@ export function OutlineView(p: Props) {
                 >
                   ⇥
                 </button>
-                <button
-                  type="button"
-                  className="icon-btn tiny"
-                  onClick={() => handleAddChild(node.id)}
-                  title="Add child"
-                  tabIndex={-1}
-                >
-                  ＋
-                </button>
               </>
+            )}
+            {!p.phone && (
+              <button
+                type="button"
+                className="icon-btn tiny"
+                onClick={() => handleAddChild(node.id)}
+                title="Add child"
+                tabIndex={-1}
+              >
+                ＋
+              </button>
             )}
             <button
               type="button"
