@@ -3,6 +3,7 @@ import { backend, errorText } from "../api";
 import { setOutlineFindAdapter } from "../lib/find";
 import { FindButton } from "./FindButton";
 import type {
+  OutlineLink,
   OutlineNode,
   OutlinePruneReport,
   OutlineMutationOutcome,
@@ -19,6 +20,18 @@ import { OutlineStatusPopup, STATUS_MARKS } from "./OutlineStatusPopup";
 import { confirmDialog, isPromptDialogOpen } from "./PromptDialog";
 import { splitOutlineText, classifyLinkTarget, storedLinkTarget } from "../lib/outlineTextLinks";
 import { resolveSharedLink } from "../lib/outlineLinks";
+import {
+  buildTagTargets,
+  filterTagTargets,
+  insertTag,
+  parseTagLink,
+  resolveTagInItem,
+  sameLinks,
+  tagSlug,
+  tagQueryAt,
+  withTagLinks,
+  type TagTarget,
+} from "../lib/outlineTags";
 import { outlineEditBottomPadding, outlineEditScrollDelta, type OutlineEditGeometry } from "../lib/outlineEditScroll";
 import {
   outdentMove,
@@ -195,6 +208,9 @@ function NodeTextDisplay({
   onOpenUrl,
   onOpenWiki,
   onOpenNode,
+  onOpenTag,
+  tagLinks,
+  tagTargets,
 }: {
   text: string;
   onClickText: () => void;
@@ -202,6 +218,11 @@ function NodeTextDisplay({
   onOpenUrl: (url: string) => void;
   onOpenWiki: (target: string) => void;
   onOpenNode: (nodeId: string) => void;
+  onOpenTag?: (tag: string) => void;
+  /** The item's stored links, which can hold @ tag links with the target's ID. */
+  tagLinks?: OutlineLink[];
+  /** Current pages and outlines, so a renamed @ tag target shows its new name. */
+  tagTargets?: TagTarget[] | null;
 }) {
   const parts = splitOutlineText(text);
   const stop = (e: React.SyntheticEvent) => {
@@ -259,6 +280,24 @@ function NodeTextDisplay({
                 {part.value}
               </button>
             );
+          case "tag": {
+            const shown = tagTargets ? resolveTagInItem(part.tag, tagLinks ?? [], tagTargets).display : part.value;
+            return (
+              <button
+                key={idx}
+                type="button"
+                className="outline-inline-link outline-tag-link"
+                title={`Open ${shown}`}
+                onPointerDown={stop}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenTag?.(part.tag);
+                }}
+              >
+                {shown}
+              </button>
+            );
+          }
           case "node":
             return (
               <button
@@ -574,6 +613,22 @@ export function OutlineView(p: Props) {
   } | null>(null);
 
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
+  // @ tag completion while editing an item.
+  const [tagAc, setTagAc] = useState<{ start: number; end: number; query: string; idx: number } | null>(null);
+  const [tagTargets, setTagTargets] = useState<TagTarget[] | null>(null);
+  const tagLoad = useRef<Promise<TagTarget[]> | null>(null);
+  /** A suggestion is being tapped; the editor's blur must not save and close. */
+  const tagPicking = useRef(false);
+  /** Targets picked from the @ list while editing, by item and tag, saved as links with the text. */
+  const pickedTags = useRef(new Map<string, Map<string, TagTarget>>());
+  const tagMatches = useMemo(
+    () => (tagAc && tagTargets ? filterTagTargets(tagTargets, tagAc.query) : []),
+    [tagAc, tagTargets],
+  );
+  useEffect(() => {
+    setTagAc(null);
+    tagPicking.current = false;
+  }, [editingId]);
   const mainRef = useRef<HTMLDivElement | null>(null);
   /** Scroll anchor: rows visible before a reload, top-most first. */
   const anchorRef = useRef<{ id: string; offset: number }[] | null>(null);
@@ -1134,6 +1189,7 @@ export function OutlineView(p: Props) {
     editBaseRev.current = latest.head_rev;
     const text = draftNewIds.current.has(node.id) ? "" : latest.text;
     editSession.current = { id: node.id, text, savedText: latest.text };
+    pickedTags.current.delete(node.id);
     setEditText(text);
     setTimeout(() => editInputRef.current?.focus(), 0);
   };
@@ -1143,13 +1199,23 @@ export function OutlineView(p: Props) {
     [p.outlineId, p.vaultId],
   );
 
+  /** The item's links after this save, with @ tag links updated, or undefined if they do not change. */
+  const tagLinksForSave = (id: string, text: string, base: string): OutlineLink[] | undefined => {
+    const node = latestLocal(id, base) ?? flat.byId.get(id)?.node;
+    if (!node) return undefined;
+    const next = withTagLinks(node.links ?? [], text, pickedTags.current.get(id)) as OutlineLink[];
+    return sameLinks(next, node.links ?? []) ? undefined : next;
+  };
+
   /** Save text, allowing it through when the intervening changes were only moves or added attachments. */
   const saveEditedText = async (id: string, text: string, base: string, fromMove = false): Promise<OutlineMutationOutcome> => {
     // A move has waited for earlier attachment writes; later ones wait for this move.
     if (!fromMove && attachmentWrites.current.size > 0) await waitForAttachmentWrites();
     const originalBase = base;
     base = afterAttachmentChanges(id, base);
-    let out = await backend.editOutlineNode({ vaultId: p.vaultId, id, text, expectRev: base });
+    // Read the links after attachment writes, so a file dropped while editing is kept.
+    const links = tagLinksForSave(id, text, base);
+    let out = await backend.editOutlineNode({ vaultId: p.vaultId, id, text, expectRev: base, links });
     if (originalBase !== base) rememberLocalChange(id, originalBase, out);
     if (out.outcome === "saved") {
       rememberLocalChange(id, base, out);
@@ -1168,6 +1234,7 @@ export function OutlineView(p: Props) {
           id,
           text,
           expectRev: current.head_rev,
+          links,
         });
         rememberLocalChange(id, current.head_rev, out);
         rememberLocalChange(id, base, out);
@@ -1279,7 +1346,9 @@ export function OutlineView(p: Props) {
       return false;
     }
     if (isDraft) draftNewIds.current.delete(node.id);
-    if (!trimmed || trimmed === session.savedText) {
+    const linksOnly = !!trimmed && trimmed === session.savedText && tagLinksForSave(node.id, trimmed, base) !== undefined;
+    if ((!trimmed || trimmed === session.savedText) && !linksOnly) {
+      pickedTags.current.delete(node.id);
       if (addSiblingAfter) {
         await handleAddSibling(node);
       }
@@ -1296,6 +1365,7 @@ export function OutlineView(p: Props) {
       if (out.outcome === "saved" && out.warnings.length > 0) {
         p.onToast?.(out.warnings[0]);
       }
+      pickedTags.current.delete(node.id);
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
       if (addSiblingAfter) {
@@ -1344,7 +1414,7 @@ export function OutlineView(p: Props) {
           }
           const text = session.text.trim();
           const base = editBaseRev.current;
-          if (text && base && text !== session.savedText) {
+          if (text && base && (text !== session.savedText || tagLinksForSave(session.id, text, base) !== undefined)) {
             let saved: OutlineMutationOutcome;
             try {
               saved = await saveEditedText(session.id, text, base, true);
@@ -1994,6 +2064,85 @@ export function OutlineView(p: Props) {
     return () => setOutlineFindAdapter(null, adapter);
   }, [tree, rootTreeNode, flat, p.outlineId, p.vaultId]);
 
+  const loadTagTargets = (fresh = false): Promise<TagTarget[]> => {
+    if (!tagLoad.current || fresh) {
+      const load: Promise<TagTarget[]> = Promise.all([backend.listPages(p.vaultId), backend.listOutlines(p.vaultId)])
+        .then(([pages, outlines]) => {
+          const targets = buildTagTargets(pages, outlines);
+          if (tagLoad.current === load) setTagTargets(targets);
+          return targets;
+        })
+        .catch((e) => {
+          if (tagLoad.current === load) tagLoad.current = null;
+          p.onToast?.(errorText(e));
+          return [] as TagTarget[];
+        });
+      tagLoad.current = load;
+    }
+    return tagLoad.current;
+  };
+
+  useEffect(() => {
+    if (!tree) return;
+    const hasTags = (nodes: OutlineTreeNode[]): boolean =>
+      nodes.some((tn) => /@[A-Za-z0-9]/.test(tn.node.text) || (tn.node.links ?? []).some((l) => parseTagLink(l)) || hasTags(tn.children));
+    if (hasTags(tree.roots) || hasTags(tree.orphans ?? [])) void loadTagTargets(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tree, p.outlineId, p.vaultId]);
+
+  const updateTagAc = (value: string, caret: number) => {
+    const q = tagQueryAt(value, caret);
+    if (!q) {
+      if (tagAc) setTagAc(null);
+      return;
+    }
+    if (!tagAc) void loadTagTargets(true);
+    setTagAc({ ...q, idx: tagAc && tagAc.start === q.start && tagAc.query === q.query ? tagAc.idx : 0 });
+  };
+
+  const applyTag = (target: TagTarget) => {
+    const ac = tagAc;
+    tagPicking.current = false;
+    setTagAc(null);
+    if (!ac) return;
+    const current = editSession.current?.text ?? editText;
+    const next = insertTag(current, ac.start, ac.end, target.tag);
+    const sessionId = editSession.current?.id;
+    if (sessionId) {
+      const picks = pickedTags.current.get(sessionId) ?? new Map<string, TagTarget>();
+      picks.set(tagSlug(target.tag), target);
+      pickedTags.current.set(sessionId, picks);
+    }
+    const ta = editInputRef.current;
+    noteTyping();
+    if (ta) changeEditText(ta, next.text);
+    else {
+      if (editSession.current) editSession.current.text = next.text;
+      setEditText(next.text);
+    }
+    window.setTimeout(() => {
+      const el = editInputRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      try {
+        el.setSelectionRange(next.caret, next.caret);
+      } catch {
+        // ignore
+      }
+    }, 0);
+  };
+
+  const openTag = async (tag: string, nodeId?: string) => {
+    const links = (nodeId && flat.byId.get(nodeId)?.node.links) || [];
+    const hit = resolveTagInItem(tag, links, await loadTagTargets(true)).target;
+    if (!hit) {
+      p.onToast?.(`No page or agent matches @${tag}.`);
+      return;
+    }
+    if (hit.kind === "outline") p.onOpenLinked?.({ kind: "outline", id: hit.id, vaultId: p.vaultId, title: hit.title });
+    else p.onOpenLinked?.({ kind: "page", id: hit.id, vaultId: p.vaultId });
+  };
+
   const jumpToNode = async (nodeId: string) => {
     if (flat.byId.has(nodeId)) {
       revealNode(nodeId);
@@ -2396,12 +2545,39 @@ export function OutlineView(p: Props) {
                   onChange={(e) => {
                     noteTyping();
                     changeEditText(e.currentTarget, e.target.value);
+                    updateTagAc(e.target.value, e.currentTarget.selectionStart ?? e.target.value.length);
                   }}
                   onFocus={() => {
                     lastTypedAt.current = Date.now();
                   }}
-                  onBlur={() => commitEdit(node, false)}
+                  onBlur={() => {
+                    if (tagPicking.current) return;
+                    setTagAc(null);
+                    void commitEdit(node, false);
+                  }}
                   onKeyDown={(e) => {
+                    if (tagAc && !e.nativeEvent?.isComposing) {
+                      const n = tagMatches.length;
+                      if (n > 0 && (e.key === "ArrowDown" || e.key === "ArrowUp") && !e.altKey && !e.metaKey && !e.ctrlKey) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const step = e.key === "ArrowDown" ? 1 : -1;
+                        setTagAc({ ...tagAc, idx: (tagAc.idx + step + n) % n });
+                        return;
+                      }
+                      if (n > 0 && (e.key === "Enter" || e.key === "Tab")) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        applyTag(tagMatches[tagAc.idx] ?? tagMatches[0]);
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setTagAc(null);
+                        return;
+                      }
+                    }
                     if (e.key === "Enter") {
                       // Items are single bullets, so Enter saves. Shift+Enter does the same.
                       e.preventDefault();
@@ -2463,6 +2639,46 @@ export function OutlineView(p: Props) {
                     }
                   }}
                 />
+                {tagAc && tagMatches.length > 0 && (
+                  <div
+                    className="wiki-autocomplete outline-tag-autocomplete"
+                    role="listbox"
+                    aria-label="Page and agent suggestions"
+                    onPointerDown={(e) => {
+                      // Keep the editor open while a suggestion is tapped or clicked.
+                      e.stopPropagation();
+                      tagPicking.current = true;
+                      window.setTimeout(() => {
+                        tagPicking.current = false;
+                      }, 800);
+                    }}
+                    onMouseDown={(e) => e.preventDefault()}
+                  >
+                    {tagMatches.map((t, i) => (
+                      <button
+                        key={`${t.kind}:${t.id}`}
+                        type="button"
+                        role="option"
+                        aria-selected={i === tagAc.idx}
+                        className={`wiki-ac-item ${i === tagAc.idx ? "active" : ""}`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          applyTag(t);
+                        }}
+                      >
+                        <span className="wiki-ac-label">
+                          {t.kind === "outline" ? "≡ " : ""}
+                          {t.label}
+                        </span>
+                        <span className="wiki-ac-group tiny muted">
+                          @{t.tag} · {t.agent ? "Agent" : t.kind === "outline" ? "Outline" : "Page"}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {concisionWarn && (
                   <div className="outline-concision-hint">
                     {words}w · keep bullets concise (≤25w, 1 sentence)
@@ -2488,12 +2704,16 @@ export function OutlineView(p: Props) {
                 onOpenUrl={(url) => void backend.openUrl(url).catch((e) => p.onToast?.(errorText(e)))}
                 onOpenWiki={(target) => void openWikiTarget(target)}
                 onOpenNode={(id) => void jumpToNode(id)}
+                onOpenTag={(tag) => void openTag(tag, node.id)}
+                tagLinks={node.links}
+                tagTargets={tagTargets}
               />
             )}
             {!section && !isEditing && node.status === "blocked" && (
               <span className="status-word status-word-blocked">Blocked</span>
             )}
             {node.links.map((lnk, i) => {
+                if (parseTagLink(lnk)) return null;
                 const target = storedLinkTarget(lnk);
                 const attachment = attachmentLinkId(target);
                 if (isEditing && !attachment) return null;
@@ -2892,11 +3112,11 @@ export function OutlineView(p: Props) {
             </dd>
             <dt>Created</dt>
             <dd>{formatExactLocal(detailsNode.created_at)}</dd>
-            {detailsNode.links.length > 0 && (
+            {detailsNode.links.some((lnk) => !parseTagLink(lnk)) && (
               <>
                 <dt>Links</dt>
                 <dd className="outline-details-links">
-                  {detailsNode.links.map((lnk, i) => {
+                  {detailsNode.links.filter((lnk) => !parseTagLink(lnk)).map((lnk, i) => {
                     const target = storedLinkTarget(lnk);
                     return (
                       <button
