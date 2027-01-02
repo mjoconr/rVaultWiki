@@ -3317,6 +3317,7 @@ export default function App() {
                 )?.find((o) => o.id === activeExtraTab.id)?.local_author ?? "Owner"
               }
               vaultId={activeExtraTab.vaultId}
+              storageVaultId={activeExtraTab.vaultId ?? vault.vault_id}
               outlineId={activeExtraTab.id}
               mountName={activeExtraTab.mountName}
               isOwner={

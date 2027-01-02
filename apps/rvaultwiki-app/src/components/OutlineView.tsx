@@ -27,6 +27,12 @@ import {
   type DropTreeIndex,
 } from "../lib/outlineDrop";
 import { changedDotRows, TITLE_DOT } from "../lib/outlineItemDots";
+import {
+  outlineCollapseKeys,
+  readOutlineCollapse,
+  writeOutlineCollapse,
+  type CollapseState,
+} from "../lib/outlineCollapse";
 import { blockedFirst, displayedDropToMove, displayedVerticalMove } from "../lib/outlineOrder";
 import {
   isTypingTarget,
@@ -68,6 +74,8 @@ function isMoveShortcut(e: {
 
 interface Props {
   vaultId?: string;
+  /** Actual vault id, including when the vault is opened directly. */
+  storageVaultId?: string;
   outlineId: string;
   mountName?: string;
   isOwner: boolean;
@@ -473,7 +481,8 @@ function OutlineUpdatesPill({ count, onApply }: { count: number; onApply: () => 
 }
 
 export function OutlineView(p: Props) {
-  const collapseKey = `rvw.outline.collapsed.${p.vaultId ?? "primary"}.${p.outlineId}`;
+  const collapseKeys = outlineCollapseKeys(p.outlineId, p.vaultId, p.storageVaultId);
+  const collapseIdentity = JSON.stringify(collapseKeys);
   const [tree, setTree] = useState<OutlineTree | null>(null);
   // Same tree with deleted items, used only to place dots for deletions by others.
   const [fullTree, setFullTree] = useState<OutlineTree | null>(null);
@@ -481,14 +490,26 @@ export function OutlineView(p: Props) {
   const [err, setErr] = useState<string | null>(null);
   const [pendingSecretsCount, setPendingSecretsCount] = useState(0);
 
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
-    try {
-      const raw = localStorage.getItem(collapseKey);
-      return raw ? JSON.parse(raw) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [collapseData, setCollapseData] = useState(() => ({
+    identity: collapseIdentity,
+    value: readOutlineCollapse(collapseKeys),
+  }));
+  let shownCollapseData = collapseData;
+  if (collapseData.identity !== collapseIdentity) {
+    shownCollapseData = { identity: collapseIdentity, value: readOutlineCollapse(collapseKeys) };
+    setCollapseData(shownCollapseData);
+  }
+  const collapsed = shownCollapseData.value;
+  // Actions that wait for a save must update the latest state, not the copy
+  // from the render in which they started.
+  const latestCollapse = useRef(shownCollapseData);
+  if (latestCollapse.current.identity !== collapseIdentity) {
+    latestCollapse.current = shownCollapseData;
+  }
+  const currentCollapsed = (): CollapseState =>
+    latestCollapse.current.identity === collapseIdentity
+      ? latestCollapse.current.value
+      : readOutlineCollapse(collapseKeys);
   const [zoomNodeId, setZoomNodeId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState("");
@@ -966,12 +987,18 @@ export function OutlineView(p: Props) {
   };
 
   const persistCollapsed = (next: Record<string, boolean>) => {
-    setCollapsed(next);
-    try {
-      localStorage.setItem(collapseKey, JSON.stringify(next));
-    } catch {
-      // ignore storage quota errors
+    if (latestCollapse.current.identity === collapseIdentity) {
+      const data = { identity: collapseIdentity, value: next };
+      latestCollapse.current = data;
+      setCollapseData(data);
     }
+    writeOutlineCollapse(collapseKeys, next);
+  };
+
+  const expandParent = (parentId: string | null | undefined) => {
+    if (!parentId) return;
+    const current = currentCollapsed();
+    if (current[parentId]) persistCollapsed({ ...current, [parentId]: false });
   };
 
   const rootTreeNode = useMemo(() => {
@@ -1007,7 +1034,8 @@ export function OutlineView(p: Props) {
   }, [zoomNodeId, flat, rootTreeNode]);
 
   const toggleCollapse = (id: string) => {
-    persistCollapsed({ ...collapsed, [id]: !collapsed[id] });
+    const current = currentCollapsed();
+    persistCollapsed({ ...current, [id]: !current[id] });
   };
 
   const expandAll = () => persistCollapsed({});
@@ -1383,9 +1411,7 @@ export function OutlineView(p: Props) {
         text: initialText,
       });
       if (out.outcome === "saved") draftNewIds.current.add(out.node.id);
-      if (collapsed[parentId]) {
-        persistCollapsed({ ...collapsed, [parentId]: false });
-      }
+      expandParent(parentId);
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
       if (out.outcome === "saved") {
@@ -1480,9 +1506,7 @@ export function OutlineView(p: Props) {
         p.onToast?.("Could not undo the move: the item was changed elsewhere — see Timeline");
       } else {
         p.onToast?.("Move undone");
-        if (collapsed[plan.req.newParentId]) {
-          persistCollapsed({ ...collapsed, [plan.req.newParentId]: false });
-        }
+        expandParent(plan.req.newParentId);
       }
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
@@ -1512,9 +1536,7 @@ export function OutlineView(p: Props) {
         newParentId: prevSibling.id,
         expectRev: node.head_rev,
       });
-      if (collapsed[prevSibling.id]) {
-        persistCollapsed({ ...collapsed, [prevSibling.id]: false });
-      }
+      expandParent(prevSibling.id);
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
       noteMove(node, from, out);
@@ -1783,7 +1805,7 @@ export function OutlineView(p: Props) {
 
   const revealNode = (id: string) => {
     // Expand every ancestor and clear filters so the target row is visible.
-    const next = { ...collapsed };
+    const next = { ...currentCollapsed() };
     let cur = flat.parentOf.get(id);
     while (cur) {
       next[cur] = false;
@@ -1835,7 +1857,7 @@ export function OutlineView(p: Props) {
       needRender = true;
     }
     const stopAt = outsideZoom ? rootTreeNode?.node.id : activeRoot?.node.id;
-    const next = { ...collapsed };
+    const next = { ...currentCollapsed() };
     let expand = false;
     let cur: string | null | undefined = id;
     const visited = new Set<string>();
@@ -2055,9 +2077,7 @@ export function OutlineView(p: Props) {
         afterId: req.afterId,
         expectRev: node.head_rev,
       });
-      if (req.newParentId && collapsed[req.newParentId]) {
-        persistCollapsed({ ...collapsed, [req.newParentId]: false });
-      }
+      expandParent(req.newParentId);
       await reloadKeepingPlace();
       p.onOutlineChanged?.();
       noteMove(node, from, out);
