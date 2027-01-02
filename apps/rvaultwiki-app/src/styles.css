@@ -2004,6 +2004,26 @@ html.phone-layout .outline-row > .outline-caret:not(.leaf)::after {
   .outline-status-key-list dd:last-child { color: #b0b8c5; }
 }
 
+/* Phones have no hover, so section headings always show their add-child button. */
+.outline-row > .outline-section-phone-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 36px;
+  width: 36px;
+  min-width: 36px;
+  height: 36px;
+  min-height: 36px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 20px;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .outline-attachment-thumb {
   width: 48px;
   height: 36px;
