@@ -1,5 +1,6 @@
 // Typed wrappers around the Tauri commands in src-tauri/src/lib.rs.
 import { invoke } from "@tauri-apps/api/core";
+import type { OutlineAttachmentLinkParams } from "./lib/outlineAttachmentLinks";
 import type {
   AvailableVaultView,
   AttachmentInfo,
@@ -314,6 +315,16 @@ export const backend = {
         expectRev: params.expectRev ?? null,
       }),
       params.vaultId
+    ),
+  addOutlineAttachmentLink: (params: OutlineAttachmentLinkParams, mountedVaultId?: string) =>
+    mutates(
+      invoke<OutlineMutationOutcome>("add_outline_attachment_link", {
+        vaultId: params.vaultId,
+        outlineId: params.outlineId,
+        id: params.id,
+        link: params.link,
+      }),
+      mountedVaultId
     ),
   setOutlineStatus: (params: {
     vaultId?: string;
